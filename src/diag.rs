@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, Order, Pos2, Rect, RichText};
+use eframe::egui::{self, Color32, Order, Pos2, Rect, Stroke, StrokeKind};
 
 #[derive(Clone, Default, Debug)]
 struct ProcessStats {
@@ -103,60 +103,78 @@ impl DebugHud {
         );
         let text = Color32::from_rgb(0xF2, 0xF2, 0xF4);
         let dim = Color32::from_rgb(0xA9, 0xA9, 0xB2);
-        let font = crate::widgets::font(12.0);
-        let title_font = crate::widgets::font(11.0);
-        let frame = egui::Frame::new()
-            .fill(Color32::from_rgba_unmultiplied(0x10, 0x10, 0x14, 0xE8))
-            .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 0x26)))
-            .corner_radius(egui::CornerRadius::same(8))
-            .inner_margin(egui::Margin::same(10));
-        // The HUD is paint-only: non-movable and non-interactable so clicks
-        // pass through to the shell underneath.
-        egui::Area::new(egui::Id::new("aura_debug_hud"))
-            .order(Order::Foreground)
-            .fixed_pos(pos)
-            .movable(false)
-            .interactable(false)
-            .constrain(false)
-            .show(ctx, |ui| {
-                ui.set_clip_rect(area);
-                frame.show(ui, |ui| {
-                    let inner_w = (box_w - 20.0).max(40.0);
-                    ui.set_min_width(inner_w);
-                    ui.set_max_width(inner_w);
-                    if let (Some(backend), Some(adapter)) = (&self.backend, &self.adapter) {
-                        ui.label(
-                            RichText::new(format!("{} · {}", backend, adapter))
-                                .font(title_font.clone())
-                                .color(dim),
-                        );
-                    }
-                    ui.label(
-                        RichText::new(format!("FPS {:.1} · {:.2} ms", self.fps, self.frame_ms))
-                            .font(font.clone())
-                            .color(text)
-                            .strong(),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "CPU {}   RAM {}",
-                            fmt_pct(stats.cpu_pct),
-                            fmt_bytes(stats.ram_bytes)
-                        ))
-                        .font(font.clone())
-                        .color(text),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "GPU {}   VRAM {}",
-                            fmt_pct(stats.gpu_pct),
-                            fmt_bytes(stats.vram_bytes)
-                        ))
-                        .font(font)
-                        .color(text),
-                    );
-                });
-            });
+        let regular = crate::widgets::font(12.0);
+        let bold = crate::widgets::bold_font(12.0);
+        let title = crate::widgets::font(11.0);
+        let painter = ctx
+            .layer_painter(egui::LayerId::new(
+                Order::Foreground,
+                egui::Id::new("aura_debug_hud"),
+            ))
+            .with_clip_rect(area);
+
+        // Paint-only layer with no egui widgets: pointer input is hit-tested
+        // against the shell underneath and passes straight through the HUD.
+        let mut rows = Vec::new();
+        let mut rows_h = 0.0_f32;
+        let mut add_row = |text: String, font: egui::FontId, color: Color32| {
+            let galley = painter.layout_no_wrap(text, font, color);
+            rows_h += galley.size().y;
+            rows.push(galley);
+        };
+        if let (Some(backend), Some(adapter)) = (&self.backend, &self.adapter) {
+            add_row(format!("{} · {}", backend, adapter), title, dim);
+        }
+        add_row(
+            format!("FPS {:.1} · {:.2} ms", self.fps, self.frame_ms),
+            bold,
+            text,
+        );
+        add_row(
+            format!(
+                "CPU {}   RAM {}",
+                fmt_pct(stats.cpu_pct),
+                fmt_bytes(stats.ram_bytes)
+            ),
+            regular.clone(),
+            text,
+        );
+        add_row(
+            format!(
+                "GPU {}   VRAM {}",
+                fmt_pct(stats.gpu_pct),
+                fmt_bytes(stats.vram_bytes)
+            ),
+            regular,
+            text,
+        );
+        drop(add_row);
+
+        const PAD: f32 = 10.0;
+        const LINE_GAP: f32 = 2.0;
+        let box_h = PAD * 2.0 + rows_h + LINE_GAP * rows.len().saturating_sub(1) as f32;
+        let pos = Pos2::new(
+            (area.right() - HUD_MARGIN - box_w).max(area.left() + HUD_MARGIN),
+            area.top() + HUD_TOP,
+        );
+        let box_rect = Rect::from_min_size(pos, egui::Vec2::new(box_w, box_h));
+        painter.rect_filled(
+            box_rect,
+            egui::CornerRadius::same(8),
+            Color32::from_rgba_unmultiplied(0x10, 0x10, 0x14, 0xE8),
+        );
+        painter.rect_stroke(
+            box_rect,
+            egui::CornerRadius::same(8),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 0x26)),
+            StrokeKind::Inside,
+        );
+        let mut y = box_rect.top() + PAD;
+        for galley in rows {
+            let h = galley.size().y;
+            painter.galley(Pos2::new(box_rect.left() + PAD, y), galley, text);
+            y += h + LINE_GAP;
+        }
         // Keep the HUD live while it is open, even on light/reduced-motion pages,
         // but do not add repaints inside a native window move loop.
         let active_move = crate::platform::window_move_in_progress();
