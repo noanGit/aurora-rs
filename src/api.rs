@@ -1,3 +1,4 @@
+use std::error::Error as _;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,258 @@ const CACHE_TTL_SECS: f64 = 20.0 * 60.0;
 const LYRICS_USER_AGENT: &str =
     concat!("Aurora/", env!("CARGO_PKG_VERSION"), " (https://github.com/noanGit/aurora-rs)");
 
+// For reqwest's blocking client, `timeout` bounds each connect/read/write
+// operation (not a whole transfer), so large downloads are not cut off as long
+// as data keeps flowing, while stalled connections still fail promptly.
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const COVER_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_GET_ATTEMPTS: u32 = 3;
+const RETRY_BACKOFF_BASE_MS: u64 = 150;
+const RETRY_BACKOFF_MAX_MS: u64 = 600;
+const LYRICS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const LRCLIB_REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
+const MUSIXMATCH_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn build_http_client(connect_timeout: Duration, read_timeout: Duration) -> reqwest::blocking::Client {
+    reqwest::blocking::Client::builder()
+        .connect_timeout(connect_timeout)
+        .timeout(read_timeout)
+        .build()
+        .unwrap_or_else(|_| reqwest::blocking::Client::new())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApiErrorKind {
+    Timeout,
+    Dns,
+    Connect,
+    ConnectionReset,
+    Network,
+    Auth,
+    Http(u16),
+    Api,
+    Protocol,
+}
+
+impl ApiErrorKind {
+    fn from_http_status(status: u16) -> Self {
+        match status {
+            401 | 403 | 407 => Self::Auth,
+            code => Self::Http(code),
+        }
+    }
+
+    fn from_subsonic_code(code: i64) -> Self {
+        match code {
+            40..=44 | 50 => Self::Auth,
+            _ => Self::Api,
+        }
+    }
+
+    /// True when the request failed before getting a usable HTTP response.
+    fn is_network_unavailable(self) -> bool {
+        matches!(
+            self,
+            Self::Timeout | Self::Dns | Self::Connect | Self::ConnectionReset | Self::Network
+        )
+    }
+
+    /// Only idempotent reads use this; mutations are never retried.
+    fn is_retryable(self) -> bool {
+        self.is_network_unavailable()
+            || matches!(
+                self,
+                Self::Http(408 | 425 | 429 | 500 | 502 | 503 | 504)
+            )
+    }
+}
+
+#[derive(Debug)]
+struct ApiError {
+    kind: ApiErrorKind,
+    message: String,
+}
+
+impl ApiError {
+    fn network(err: &reqwest::Error) -> Self {
+        let kind = classify_reqwest_error(err);
+        Self {
+            kind,
+            message: network_error_message(kind),
+        }
+    }
+
+    fn protocol(message: impl Into<String>) -> Self {
+        Self {
+            kind: ApiErrorKind::Protocol,
+            message: message.into(),
+        }
+    }
+
+    fn from_http_status(status: reqwest::StatusCode, body: &[u8]) -> Self {
+        let code = status.as_u16();
+        let kind = ApiErrorKind::from_http_status(code);
+        let reason = status.canonical_reason().unwrap_or("");
+        let status_text = if reason.is_empty() {
+            format!("HTTP {}", code)
+        } else {
+            format!("HTTP {} {}", code, reason)
+        };
+        let body = trim_body(body);
+        let detail = if body.is_empty() {
+            String::new()
+        } else {
+            format!(" - {}", body)
+        };
+        let message = if kind == ApiErrorKind::Auth {
+            format!("Authentication failed ({}){}", status_text, detail)
+        } else if kind.is_retryable() {
+            format!("Server temporarily unavailable ({}){}", status_text, detail)
+        } else {
+            format!("Server returned {}{}", status_text, detail)
+        };
+        Self { kind, message }
+    }
+
+    fn from_subsonic_error(resp: &Value) -> Self {
+        let err = resp.get("error");
+        let code = err
+            .and_then(|e| e.get("code"))
+            .and_then(Value::as_i64);
+        let kind = code
+            .map(ApiErrorKind::from_subsonic_code)
+            .unwrap_or(ApiErrorKind::Api);
+        let msg = err
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let message = if !msg.is_empty() {
+            msg.to_string()
+        } else if let Some(code) = code {
+            if kind == ApiErrorKind::Auth {
+                format!("Authentication failed (Subsonic code {})", code)
+            } else {
+                format!("Subsonic request failed (code {})", code)
+            }
+        } else {
+            "Subsonic request failed.".to_string()
+        };
+        Self { kind, message }
+    }
+}
+
+fn network_error_message(kind: ApiErrorKind) -> String {
+    match kind {
+        ApiErrorKind::Timeout => "Network timeout while contacting the server.".into(),
+        ApiErrorKind::Dns => "Could not resolve the server address (DNS lookup failed).".into(),
+        ApiErrorKind::Connect => "Could not connect to the server.".into(),
+        ApiErrorKind::ConnectionReset => "The connection to the server was reset.".into(),
+        _ => "Network error while contacting the server.".into(),
+    }
+}
+
+fn is_dns_message(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("dns error")
+        || lower.contains("failed to lookup address")
+        || lower.contains("failed to resolve")
+        || lower.contains("name or service not known")
+        || lower.contains("nodename nor servname")
+        || lower.contains("temporary failure in name resolution")
+        || lower.contains("no such host")
+}
+
+fn classify_reqwest_error(err: &reqwest::Error) -> ApiErrorKind {
+    if err.is_timeout() {
+        return ApiErrorKind::Timeout;
+    }
+    let mut timeout = false;
+    let mut reset = false;
+    let mut dns = is_dns_message(&err.to_string());
+    let mut source = err.source();
+    while let Some(inner) = source {
+        if let Some(io) = inner.downcast_ref::<std::io::Error>() {
+            match io.kind() {
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => timeout = true,
+                std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::UnexpectedEof => reset = true,
+                _ => {}
+            }
+        }
+        if is_dns_message(&inner.to_string()) {
+            dns = true;
+        }
+        source = inner.source();
+    }
+    if timeout {
+        ApiErrorKind::Timeout
+    } else if reset {
+        ApiErrorKind::ConnectionReset
+    } else if dns {
+        ApiErrorKind::Dns
+    } else if err.is_connect() {
+        ApiErrorKind::Connect
+    } else if err.is_decode() || err.is_redirect() || err.is_builder() {
+        ApiErrorKind::Protocol
+    } else {
+        ApiErrorKind::Network
+    }
+}
+
+fn classify_io_error(err: &std::io::Error) -> ApiErrorKind {
+    if let Some(inner) = err.get_ref() {
+        if let Some(req) = inner.downcast_ref::<reqwest::Error>() {
+            return classify_reqwest_error(req);
+        }
+    }
+    match err.kind() {
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => ApiErrorKind::Timeout,
+        std::io::ErrorKind::ConnectionReset
+        | std::io::ErrorKind::ConnectionAborted
+        | std::io::ErrorKind::BrokenPipe
+        | std::io::ErrorKind::UnexpectedEof => ApiErrorKind::ConnectionReset,
+        _ => ApiErrorKind::Network,
+    }
+}
+
+fn download_read_error(err: &std::io::Error) -> String {
+    format!(
+        "Download failed: {}",
+        network_error_message(classify_io_error(err))
+    )
+}
+
+fn retry_backoff(attempt: u32) -> Duration {
+    let millis = RETRY_BACKOFF_BASE_MS
+        .saturating_mul(1u64 << attempt.min(3))
+        .min(RETRY_BACKOFF_MAX_MS);
+    Duration::from_millis(millis)
+}
+
+fn with_retries<T, F, S>(max_attempts: u32, mut request: F, mut sleep: S) -> Result<T, ApiError>
+where
+    F: FnMut() -> Result<T, ApiError>,
+    S: FnMut(Duration),
+{
+    let attempts = max_attempts.max(1);
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match request() {
+            Ok(value) => return Ok(value),
+            Err(err) if attempt < attempts && err.kind.is_retryable() => {
+                sleep(retry_backoff(attempt - 1));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SubsonicClient {
     pub server: Server,
@@ -27,10 +280,7 @@ pub struct SubsonicClient {
 
 impl SubsonicClient {
     pub fn new(server: Server, cache_dir: Option<PathBuf>) -> Self {
-        let http = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .unwrap_or_else(|_| reqwest::blocking::Client::new());
+        let http = build_http_client(HTTP_CONNECT_TIMEOUT, API_REQUEST_TIMEOUT);
         Self { server, cache_dir, http }
     }
 
@@ -95,18 +345,7 @@ impl SubsonicClient {
     }
 
     fn read_cache(&self, path: &Path) -> Option<Value> {
-        let data = fs::read(path).ok()?;
-        let entry: Value = serde_json::from_slice(&data).ok()?;
-        let fetched_at = entry.get("fetched_at")?.as_f64()?;
-        let now = now_secs();
-        if now - fetched_at >= CACHE_TTL_SECS {
-            return None;
-        }
-        let resp = entry.get("response")?;
-        if resp.is_null() {
-            return None;
-        }
-        Some(resp.clone())
+        read_fresh_cache(path)
     }
 
     fn write_cache(&self, path: &Path, response: &Value) {
@@ -148,14 +387,14 @@ impl SubsonicClient {
     }
 
     fn get_json(&self, endpoint: &str, params: &[(&str, String)]) -> Result<Value, String> {
-        self.get_json_inner(endpoint, params, true)
+        self.get_json_inner(endpoint, params, true, true)
     }
 
     /// Like [`Self::get_json`] but always hits the server (used for incremental
     /// library sync so freshly added albums/tracks are not hidden by the short
     /// response cache). The fresh response still refreshes the cache file.
     fn get_json_fresh(&self, endpoint: &str, params: &[(&str, String)]) -> Result<Value, String> {
-        self.get_json_inner(endpoint, params, false)
+        self.get_json_inner(endpoint, params, false, true)
     }
 
     fn get_json_inner(
@@ -163,6 +402,7 @@ impl SubsonicClient {
         endpoint: &str,
         params: &[(&str, String)],
         allow_cached: bool,
+        retry: bool,
     ) -> Result<Value, String> {
         let cache_path = if is_cacheable(endpoint) {
             self.cache_path(endpoint, params)
@@ -177,62 +417,65 @@ impl SubsonicClient {
             }
         }
 
-        let url = self.build_url(endpoint, params)?;
-        let mut req = self.http.get(&url);
+        let result = if retry {
+            with_retries(
+                MAX_GET_ATTEMPTS,
+                || self.send_api_request(endpoint, params),
+                std::thread::sleep,
+            )
+        } else {
+            self.send_api_request(endpoint, params)
+        };
+        match result {
+            Ok(resp_obj) => {
+                if let Some(path) = &cache_path {
+                    self.write_cache(path, &resp_obj);
+                }
+                Ok(resp_obj)
+            }
+            Err(err) => stale_cache_or_error(cache_path.as_deref(), err),
+        }
+    }
+
+    fn send_api_request(
+        &self,
+        endpoint: &str,
+        params: &[(&str, String)],
+    ) -> Result<Value, ApiError> {
+        let url = self.build_url(endpoint, params).map_err(ApiError::protocol)?;
+        let mut req = self.http.get(&url).timeout(API_REQUEST_TIMEOUT);
         for (k, v) in &self.server.headers {
             req = req.header(k.as_str(), v.as_str());
         }
-        let resp = req
-            .send()
-            .map_err(|e| format!("subsonic: {}", e))?;
+        let resp = req.send().map_err(|e| ApiError::network(&e))?;
         let status = resp.status();
-        let body = resp
-            .bytes()
-            .map_err(|e| format!("subsonic: {}", e))?;
+        let body = resp.bytes().map_err(|e| ApiError::network(&e))?;
         if !status.is_success() {
-            return Err(format!(
-                "subsonic: HTTP {}: {}",
-                status.as_u16(),
-                trim_body(&body)
-            ));
+            return Err(ApiError::from_http_status(status, &body));
         }
-        let root: Value = serde_json::from_slice(&body)
-            .map_err(|e| format!("subsonic: decode envelope: {}", e))?;
+        let root: Value = serde_json::from_slice(&body).map_err(|e| {
+            ApiError::protocol(format!("subsonic: invalid response from server: {}", e))
+        })?;
         let resp_obj = root
             .get("subsonic-response")
-            .ok_or_else(|| "subsonic: empty response".to_string())?;
+            .ok_or_else(|| ApiError::protocol("subsonic: empty response"))?;
         if !resp_obj.is_object() {
-            return Err("subsonic: empty response".into());
+            return Err(ApiError::protocol("subsonic: empty response"));
         }
         let status_str = resp_obj
             .get("status")
             .and_then(Value::as_str)
             .unwrap_or("");
         if status_str != "ok" {
-            if let Some(err) = resp_obj.get("error") {
-                let msg = err
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
-                if !msg.is_empty() {
-                    return Err(msg.to_string());
-                }
-                if let Some(code) = err.get("code").and_then(Value::as_i64) {
-                    return Err(format!("subsonic: request failed (code {})", code));
-                }
-            }
-            return Err("subsonic: request failed".into());
-        }
-
-        if let Some(path) = &cache_path {
-            self.write_cache(path, resp_obj);
+            return Err(ApiError::from_subsonic_error(resp_obj));
         }
         Ok(resp_obj.clone())
     }
 
     fn mutation(&self, endpoint: &str, params: &[(&str, String)]) -> Result<Value, String> {
-        let value = self.get_json(endpoint, params)?;
+        // Subsonic mutations use GET query parameters, but they are not
+        // idempotent: never retry them automatically.
+        let value = self.get_json_inner(endpoint, params, false, false)?;
         self.invalidate_cache();
         Ok(value)
     }
@@ -458,7 +701,9 @@ impl SubsonicClient {
                 if submission { "true" } else { "false" }.to_string(),
             ),
         ];
-        self.get_json("scrobble", &params).map(|_| ())
+        // Scrobbling is a mutation: send once, never retry automatically.
+        self.get_json_inner("scrobble", &params, false, false)
+            .map(|_| ())
     }
 
     pub fn create_playlist(
@@ -635,16 +880,16 @@ impl SubsonicClient {
     ) -> Result<(), String> {
         let url = self.cover_url(cover_id, size)?;
         let remote = is_remote_url(&url);
-        let mut req = self.http.get(&url).timeout(Duration::from_secs(20));
+        let mut req = self.http.get(&url).timeout(COVER_REQUEST_TIMEOUT);
         if !remote {
             for (k, v) in &self.server.headers {
                 req = req.header(k.as_str(), v.as_str());
             }
         }
-        let resp = req.send().map_err(|e| format!("subsonic: {}", e))?;
+        let resp = req.send().map_err(|e| ApiError::network(&e).message)?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(format!("subsonic: HTTP {}", status.as_u16()));
+            return Err(ApiError::from_http_status(status, &[]).message);
         }
         let content_type = resp
             .headers()
@@ -659,7 +904,7 @@ impl SubsonicClient {
                 content_type
             ));
         }
-        let data = resp.bytes().map_err(|e| format!("subsonic: {}", e))?;
+        let data = resp.bytes().map_err(|e| ApiError::network(&e).message)?;
         if data.is_empty() {
             return Err("subsonic: empty cover response".into());
         }
@@ -698,14 +943,14 @@ impl SubsonicClient {
         use std::io::{Read, Write as IoWrite};
         let _ = max_bitrate;
         let url = self.download_url_for_quality(song_id, suffix, quality)?;
-        let mut req = self.http.get(&url);
+        let mut req = self.http.get(&url).timeout(DOWNLOAD_READ_TIMEOUT);
         for (k, v) in &self.server.headers {
             req = req.header(k.as_str(), v.as_str());
         }
-        let mut resp = req.send().map_err(|e| format!("subsonic: {}", e))?;
+        let mut resp = req.send().map_err(|e| ApiError::network(&e).message)?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(format!("subsonic: HTTP {}", status.as_u16()));
+            return Err(ApiError::from_http_status(status, &[]).message);
         }
         let total = resp.content_length().unwrap_or(0);
         let parent = dest
@@ -724,11 +969,20 @@ impl SubsonicClient {
                 if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                     return Err("cancelled".into());
                 }
-                let n = resp.read(&mut buf).map_err(|e| format!("subsonic: download failed: {}", e))?;
+                let n = resp
+                    .read(&mut buf)
+                    .map_err(|e| download_read_error(&e))?;
                 if n == 0 { break; }
-                file.write_all(&buf[..n]).map_err(|e| format!("subsonic: download failed: {}", e))?;
+                file.write_all(&buf[..n])
+                    .map_err(|e| format!("subsonic: write failed: {}", e))?;
                 done += n as u64;
                 on_progress(done, total);
+            }
+            if total > 0 && done < total {
+                return Err(format!(
+                    "subsonic: download incomplete ({} of {} bytes)",
+                    done, total
+                ));
             }
             file.flush()
                 .map_err(|e| format!("subsonic: flush failed: {}", e))?;
@@ -772,18 +1026,28 @@ impl SubsonicClient {
         use std::io::{Read, Write as IoWrite};
         let _ = max_bitrate;
         let url = self.download_url_for_quality(song_id, suffix, quality)?;
-        let existing = fs::metadata(partial).map(|m| m.len()).unwrap_or(0);
-        let mut req = self.http.get(&url);
-        for (k, v) in &self.server.headers {
-            req = req.header(k.as_str(), v.as_str());
+        let mut existing = fs::metadata(partial).map(|m| m.len()).unwrap_or(0);
+        let send = |range_from: u64| -> Result<reqwest::blocking::Response, ApiError> {
+            let mut req = self.http.get(&url).timeout(DOWNLOAD_READ_TIMEOUT);
+            for (k, v) in &self.server.headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
+            if range_from > 0 {
+                req = req.header(reqwest::header::RANGE, format!("bytes={}-", range_from));
+            }
+            req.send().map_err(|e| ApiError::network(&e))
+        };
+        let mut resp = send(existing).map_err(|e| e.message)?;
+        let mut status = resp.status();
+        if status.as_u16() == 416 && existing > 0 {
+            // The server rejected our stale partial range: restart cleanly.
+            let _ = fs::remove_file(partial);
+            existing = 0;
+            resp = send(0).map_err(|e| e.message)?;
+            status = resp.status();
         }
-        if existing > 0 {
-            req = req.header(reqwest::header::RANGE, format!("bytes={}-", existing));
-        }
-        let mut resp = req.send().map_err(|e| format!("subsonic: {}", e))?;
-        let status = resp.status();
         if !status.is_success() && status.as_u16() != 206 {
-            return Err(format!("subsonic: HTTP {}", status.as_u16()));
+            return Err(ApiError::from_http_status(status, &[]).message);
         }
         if let Some(parent) = partial.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| format!("subsonic: create dir {}: {}", parent.display(), e))?;
@@ -803,21 +1067,33 @@ impl SubsonicClient {
         };
         on_progress(done, total);
         let mut buf = [0u8; 64 * 1024];
-        loop {
-            if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-                let _ = file.flush();
-                let _ = file.sync_all();
-                return Err("cancelled".into());
+        let result = (|| -> Result<u64, String> {
+            loop {
+                if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err("cancelled".into());
+                }
+                let n = resp
+                    .read(&mut buf)
+                    .map_err(|e| download_read_error(&e))?;
+                if n == 0 { break; }
+                file.write_all(&buf[..n])
+                    .map_err(|e| format!("subsonic: write failed: {}", e))?;
+                done += n as u64;
+                on_progress(done, total);
             }
-            let n = resp.read(&mut buf).map_err(|e| format!("subsonic: download failed: {}", e))?;
-            if n == 0 { break; }
-            file.write_all(&buf[..n]).map_err(|e| format!("subsonic: download failed: {}", e))?;
-            done += n as u64;
-            on_progress(done, total);
-        }
-        file.flush().map_err(|e| format!("subsonic: flush failed: {}", e))?;
+            if total > 0 && done < total {
+                return Err(format!(
+                    "subsonic: download incomplete ({} of {} bytes)",
+                    done, total
+                ));
+            }
+            Ok(done)
+        })();
+        // Keep the partial file on failure/cancel so a later resume can continue.
+        let _ = file.flush();
         let _ = file.sync_all();
         drop(file);
+        let done = result?;
         if done == 0 {
             let _ = fs::remove_file(partial);
             return Err("subsonic: empty stream".into());
@@ -842,6 +1118,41 @@ fn now_secs() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+struct CacheEntry {
+    response: Value,
+    fresh: bool,
+}
+
+fn read_cache_entry(path: &Path) -> Option<CacheEntry> {
+    let data = fs::read(path).ok()?;
+    let entry: Value = serde_json::from_slice(&data).ok()?;
+    let fetched_at = entry.get("fetched_at")?.as_f64()?;
+    let fresh = now_secs() - fetched_at < CACHE_TTL_SECS;
+    let response = entry.get("response")?;
+    if response.is_null() {
+        return None;
+    }
+    Some(CacheEntry {
+        response: response.clone(),
+        fresh,
+    })
+}
+
+fn read_fresh_cache(path: &Path) -> Option<Value> {
+    read_cache_entry(path)
+        .filter(|entry| entry.fresh)
+        .map(|entry| entry.response)
+}
+
+fn stale_cache_or_error(cache_path: Option<&Path>, err: ApiError) -> Result<Value, String> {
+    if err.kind.is_network_unavailable() {
+        if let Some(entry) = cache_path.and_then(read_cache_entry) {
+            return Ok(entry.response);
+        }
+    }
+    Err(err.message)
 }
 
 fn is_cacheable(endpoint: &str) -> bool {
@@ -1247,11 +1558,13 @@ fn musixmatch_request(
         .header("Accept-Language", "en-US,en;q=0.9")
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| ApiError::network(&e).message)?;
     if !response.status().is_success() {
         return Err(format!("HTTP {}", response.status().as_u16()));
     }
-    response.json::<Value>().map_err(|e| e.to_string())
+    response
+        .json::<Value>()
+        .map_err(|_| "Musixmatch returned an invalid response.".to_string())
 }
 
 fn musixmatch_status(value: &Value) -> i64 {
@@ -1339,10 +1652,7 @@ fn fetch_lrclib_lyrics(song: &Song) -> Result<Option<LyricsCacheData>, String> {
             q.append_pair("artist_name", song.artist.trim());
         }
     }
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|_| "No lyrics found".to_string())?;
+    let client = build_http_client(LYRICS_CONNECT_TIMEOUT, LRCLIB_REQUEST_TIMEOUT);
     let resp = client
         .get(url.as_str())
         .header(reqwest::header::USER_AGENT, LYRICS_USER_AGENT)
@@ -1374,10 +1684,7 @@ fn fetch_musixmatch_lyrics(song: &Song) -> Result<Option<LyricsCacheData>, Strin
     if song.title.trim().is_empty() {
         return Ok(None);
     }
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = build_http_client(LYRICS_CONNECT_TIMEOUT, MUSIXMATCH_REQUEST_TIMEOUT);
     let mut search_params: Vec<(&str, String)> = vec![
         ("q_track", song.title.trim().to_string()),
         ("page_size", "5".to_string()),
@@ -1991,4 +2298,231 @@ mod lyrics_tests {
         assert_eq!(pick_musixmatch_track(&tracks, &song).unwrap().track_id, 2);
     }
 
+}
+
+#[cfg(test)]
+mod network_tests {
+    use super::*;
+
+    fn temp_cache_path(label: &str) -> PathBuf {
+        static CTR: AtomicU64 = AtomicU64::new(0);
+        let n = CTR.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "aurora-api-net-{}-{}-{}.json",
+            std::process::id(),
+            n,
+            label
+        ))
+    }
+
+    fn write_test_cache(path: &Path, fetched_at: f64, response: Value) {
+        let entry = serde_json::json!({
+            "fetched_at": fetched_at,
+            "response": response,
+        });
+        fs::write(path, serde_json::to_vec(&entry).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn classifies_network_auth_and_http_errors() {
+        assert_eq!(ApiErrorKind::from_http_status(401), ApiErrorKind::Auth);
+        assert_eq!(ApiErrorKind::from_http_status(403), ApiErrorKind::Auth);
+        assert_eq!(ApiErrorKind::from_http_status(503), ApiErrorKind::Http(503));
+        assert!(ApiErrorKind::Http(503).is_retryable());
+        assert!(ApiErrorKind::Http(429).is_retryable());
+        assert!(!ApiErrorKind::Http(404).is_retryable());
+        assert!(!ApiErrorKind::Auth.is_retryable());
+
+        for kind in [
+            ApiErrorKind::Timeout,
+            ApiErrorKind::Dns,
+            ApiErrorKind::Connect,
+            ApiErrorKind::ConnectionReset,
+            ApiErrorKind::Network,
+        ] {
+            assert!(kind.is_retryable());
+            assert!(kind.is_network_unavailable());
+        }
+        assert!(!ApiErrorKind::Protocol.is_network_unavailable());
+
+        assert_eq!(ApiErrorKind::from_subsonic_code(40), ApiErrorKind::Auth);
+        assert_eq!(ApiErrorKind::from_subsonic_code(44), ApiErrorKind::Auth);
+        assert_eq!(ApiErrorKind::from_subsonic_code(70), ApiErrorKind::Api);
+
+        assert!(is_dns_message("dns error: failed to lookup address information"));
+        assert!(is_dns_message("Name or service not known"));
+        assert!(!is_dns_message("connection refused"));
+
+        let io_reset = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset");
+        assert_eq!(classify_io_error(&io_reset), ApiErrorKind::ConnectionReset);
+        let io_timeout = std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout");
+        assert_eq!(classify_io_error(&io_timeout), ApiErrorKind::Timeout);
+
+        let http = ApiError::from_http_status(reqwest::StatusCode::UNAUTHORIZED, b"bad password");
+        assert_eq!(http.kind, ApiErrorKind::Auth);
+        assert!(http.message.contains("Authentication failed"));
+        assert!(!http.message.contains("http://"));
+        let busy = ApiError::from_http_status(reqwest::StatusCode::SERVICE_UNAVAILABLE, b"");
+        assert!(busy.kind.is_retryable());
+        assert!(busy.message.contains("temporarily unavailable"));
+
+        let auth_body = serde_json::json!({
+            "status": "failed",
+            "error": {"code": 40, "message": "Wrong username or password"}
+        });
+        let auth = ApiError::from_subsonic_error(&auth_body);
+        assert_eq!(auth.kind, ApiErrorKind::Auth);
+        assert_eq!(auth.message, "Wrong username or password");
+        let auth_no_msg = serde_json::json!({
+            "status": "failed",
+            "error": {"code": 40}
+        });
+        assert!(ApiError::from_subsonic_error(&auth_no_msg)
+            .message
+            .contains("Authentication failed"));
+    }
+
+    #[test]
+    fn retry_helper_is_bounded_and_skips_non_transient_errors() {
+        let timeout = || ApiError {
+            kind: ApiErrorKind::Timeout,
+            message: "Network timeout while contacting the server.".into(),
+        };
+
+        // Exhausts bounded attempts with short, capped backoff.
+        let mut calls = 0;
+        let mut sleeps = Vec::new();
+        let result = with_retries::<(), _, _>(
+            MAX_GET_ATTEMPTS,
+            || {
+                calls += 1;
+                Err(timeout())
+            },
+            |delay| sleeps.push(delay),
+        );
+        assert!(result.is_err());
+        assert_eq!(calls, MAX_GET_ATTEMPTS);
+        assert_eq!(
+            sleeps,
+            vec![Duration::from_millis(150), Duration::from_millis(300)]
+        );
+        assert_eq!(retry_backoff(2), Duration::from_millis(600));
+        assert_eq!(retry_backoff(99), Duration::from_millis(RETRY_BACKOFF_MAX_MS));
+
+        // Succeeds as soon as a retry works.
+        calls = 0;
+        sleeps.clear();
+        let value = with_retries::<u32, _, _>(
+            3,
+            || {
+                calls += 1;
+                if calls < 3 {
+                    Err(timeout())
+                } else {
+                    Ok(42)
+                }
+            },
+            |delay| sleeps.push(delay),
+        )
+        .unwrap();
+        assert_eq!(value, 42);
+        assert_eq!(calls, 3);
+        assert_eq!(sleeps.len(), 2);
+
+        // HTTP 503 is retried, auth failures are not.
+        calls = 0;
+        sleeps.clear();
+        let _ = with_retries::<(), _, _>(
+            3,
+            || {
+                calls += 1;
+                Err(ApiError {
+                    kind: ApiErrorKind::Http(503),
+                    message: "busy".into(),
+                })
+            },
+            |delay| sleeps.push(delay),
+        );
+        assert_eq!(calls, 3);
+
+        calls = 0;
+        sleeps.clear();
+        let _ = with_retries::<(), _, _>(
+            3,
+            || {
+                calls += 1;
+                Err(ApiError {
+                    kind: ApiErrorKind::Auth,
+                    message: "Authentication failed".into(),
+                })
+            },
+            |delay| sleeps.push(delay),
+        );
+        assert_eq!(calls, 1);
+        assert!(sleeps.is_empty());
+    }
+
+    #[test]
+    fn stale_cache_fallback_only_for_network_failures() {
+        let path = temp_cache_path("stale");
+        let _ = fs::remove_file(&path);
+        let now = now_secs();
+        write_test_cache(
+            &path,
+            now - CACHE_TTL_SECS - 60.0,
+            serde_json::json!({"album": {"id": "a1"}}),
+        );
+
+        let entry = read_cache_entry(&path).unwrap();
+        assert!(!entry.fresh);
+        assert_eq!(entry.response["album"]["id"], "a1");
+        assert!(read_fresh_cache(&path).is_none());
+
+        let recovered = stale_cache_or_error(
+            Some(&path),
+            ApiError {
+                kind: ApiErrorKind::Connect,
+                message: "Could not connect to the server.".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(recovered["album"]["id"], "a1");
+
+        let auth_err = stale_cache_or_error(
+            Some(&path),
+            ApiError {
+                kind: ApiErrorKind::Auth,
+                message: "Authentication failed".into(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(auth_err, "Authentication failed");
+
+        let http_err = stale_cache_or_error(
+            Some(&path),
+            ApiError {
+                kind: ApiErrorKind::Http(503),
+                message: "Server temporarily unavailable".into(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(http_err, "Server temporarily unavailable");
+
+        let missing_err = stale_cache_or_error(
+            None,
+            ApiError {
+                kind: ApiErrorKind::Timeout,
+                message: "Network timeout".into(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(missing_err, "Network timeout");
+
+        // Fresh cache entries are readable and do not need fallback.
+        write_test_cache(&path, now, serde_json::json!({"album": {"id": "a2"}}));
+        assert!(read_cache_entry(&path).unwrap().fresh);
+        assert_eq!(read_fresh_cache(&path).unwrap()["album"]["id"], "a2");
+
+        let _ = fs::remove_file(&path);
+    }
 }
