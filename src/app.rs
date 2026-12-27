@@ -190,7 +190,8 @@ fn classify_connect_error(raw: &str) -> ConnectFailureKind {
         || s.contains("connect")
     {
         ConnectFailureKind::Unreachable
-    } else if s.contains("decode")
+    } else if s.contains("invalid response")
+        || s.contains("decode")
         || s.contains("empty response")
         || s.contains("invalid json")
         || s.contains("unexpected")
@@ -5269,6 +5270,22 @@ mod tests {
         assert_eq!(
             classify_connect_error("subsonic: decode envelope: expected value"),
             ConnectFailureKind::InvalidResponse
+        );
+        assert_eq!(
+            classify_connect_error("subsonic: invalid response from server: expected value"),
+            ConnectFailureKind::InvalidResponse
+        );
+        assert_eq!(
+            classify_connect_error("Network timeout while contacting the server."),
+            ConnectFailureKind::Timeout
+        );
+        assert_eq!(
+            classify_connect_error("Could not resolve the server address (DNS lookup failed)."),
+            ConnectFailureKind::NotFound
+        );
+        assert_eq!(
+            classify_connect_error("The connection to the server was reset."),
+            ConnectFailureKind::Unreachable
         );
         assert_eq!(classify_connect_error("some odd server error"), ConnectFailureKind::Other);
 
