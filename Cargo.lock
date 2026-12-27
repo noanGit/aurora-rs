@@ -282,6 +282,7 @@ dependencies = [
  "egui",
  "image",
  "md5",
+ "raw-window-handle",
  "reqwest",
  "rodio",
  "serde",

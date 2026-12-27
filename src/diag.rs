@@ -158,8 +158,13 @@ impl DebugHud {
                     );
                 });
             });
-        // Keep the HUD live while it is open, even on light/reduced-motion pages.
-        ctx.request_repaint();
+        // Keep the HUD live while it is open, even on light/reduced-motion pages,
+        // but do not add immediate repaints inside a native window move loop.
+        if crate::theme::window_geometry_changing(ctx) {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        } else {
+            ctx.request_repaint();
+        }
     }
 }
 

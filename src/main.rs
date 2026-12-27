@@ -93,6 +93,15 @@ fn main() -> eframe::Result {
         model::APP_ID,
         options,
         Box::new(move |cc| {
+            #[cfg(target_os = "windows")]
+            {
+                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                if let Ok(handle) = cc.window_handle() {
+                    if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                        platform::skip_move_repaints(win32.hwnd.get());
+                    }
+                }
+            }
             theme::install_fonts(&cc.egui_ctx);
             // Restore the user's saved egui zoom factor before the first pass.
             cc.egui_ctx.options_mut(|o| o.zoom_factor = initial_zoom);

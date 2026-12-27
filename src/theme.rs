@@ -548,13 +548,44 @@ fn glow_frame_image(phase: f64, hue: f64) -> egui::ColorImage {
 /// 30 fps avoids uploading a fresh full texture on every vsync.
 const GLOW_STEP_SECS: f64 = 1.0 / 30.0;
 
+/// How long to treat the window as moving after its geometry last changed,
+/// and how often to poll for the move to finish while ambient motion is paused.
+const WINDOW_MOVE_GRACE_SECS: f64 = 0.15;
+const WINDOW_MOVE_POLL_MS: u64 = 80;
+
+/// True while the OS is moving or resizing our window. eframe/winit schedules
+/// a full UI repaint for every `Moved` event during a Windows titlebar drag;
+/// pausing ambient animation then avoids continuously queueing extra frames
+/// (and blocking presents) inside the native move loop.
+pub fn window_geometry_changing(ctx: &egui::Context) -> bool {
+    let (rect, time) = ctx.input(|i| {
+        let vp = i.viewport();
+        (vp.outer_rect.or(vp.inner_rect), i.time)
+    });
+    let Some(rect) = rect else { return false; };
+    let id = egui::Id::new("aura_window_move_tracker");
+    let prev = ctx.data(|d| d.get_temp::<(Rect, f64)>(id));
+    let Some((last_rect, last_change)) = prev else {
+        ctx.data_mut(|d| d.insert_temp(id, (rect, f64::NEG_INFINITY)));
+        return false;
+    };
+    let changed = (rect.min - last_rect.min).length_sq() > 0.01
+        || (rect.size() - last_rect.size()).length_sq() > 0.01;
+    if changed {
+        ctx.data_mut(|d| d.insert_temp(id, (rect, time)));
+        return true;
+    }
+    time - last_change < WINDOW_MOVE_GRACE_SECS
+}
+
 fn draw_glow(ui: &mut egui::Ui, rect: Rect, cfg: &Config) {
     let glow_h = 420.0_f32.min(rect.height());
     if glow_h <= 0.0 { return; }
     let t = ui.input(|i| i.time) as f64;
     let motion = cfg.motion.trim().to_ascii_lowercase();
     let reduced = motion == "reduced" || motion == "off";
-    let animate = !reduced;
+    let moving = window_geometry_changing(ui.ctx());
+    let animate = !reduced && !moving;
     let target_step = if reduced {
         0
     } else {
@@ -598,6 +629,10 @@ fn draw_glow(ui: &mut egui::Ui, rect: Rect, cfg: &Config) {
         // display refresh rate. A delayed repaint here (it used to be 1/30 s)
         // throttled every animation and interaction in the whole app to ~30 fps.
         ui.ctx().request_repaint();
+    } else if moving {
+        // Wait for the move to settle, then resume the animated backdrop.
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(WINDOW_MOVE_POLL_MS));
     }
 }
 

@@ -79,7 +79,7 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui, full: Rect) {
         egui::Id::new("aurora_macos_titlebar_drag"),
         Sense::click_and_drag(),
     );
-    if drag_resp.dragged() || drag_resp.drag_started() {
+    if drag_resp.drag_started() {
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
     }
     if drag_resp.double_clicked() {
