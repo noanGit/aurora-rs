@@ -4509,14 +4509,7 @@ fn pane_about(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
             &mut app.images,
             theme,
         ) {
-            app.ui.about_update_checking = true;
-            app.ui.about_update_status.clear();
-            app.ui.about_update_status_error = false;
-            let tx = app.tx.clone();
-            std::thread::spawn(move || {
-                let result = crate::updater::check_latest(env!("CARGO_PKG_VERSION"));
-                let _ = tx.send(BackendMsg::UpdateCheckDone { result });
-            });
+            app.start_update_check();
         }
         if checking {
             note_block(ui, "Checking for updates...", theme.text_dim, 12.0);

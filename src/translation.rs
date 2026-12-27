@@ -15,7 +15,11 @@ use crate::i18n;
 
 const ENDPOINT: &str =
     "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
-const TIMEOUT_SECS: u64 = 60;
+const TIMEOUT_SECS: u64 = 45;
+const CONNECT_TIMEOUT_SECS: u64 = 10;
+const QUOTA_COOLDOWN: Duration = Duration::from_secs(60);
+const BUSY_COOLDOWN: Duration = Duration::from_secs(15);
+const UNAVAILABLE_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 
 struct Model {
     id: &'static str,
@@ -29,11 +33,69 @@ const MODELS: [Model; 3] = [
     Model { id: "gemma-3-27b-it", thinks: false, takes_instructions: false },
 ];
 
-static SPENT_UNTIL: OnceLock<Mutex<HashMap<&'static str, Instant>>> = OnceLock::new();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CooldownKind {
+    Quota,
+    Busy,
+    Unavailable,
+}
+
+impl CooldownKind {
+    fn duration(self) -> Duration {
+        match self {
+            Self::Quota => QUOTA_COOLDOWN,
+            Self::Busy => BUSY_COOLDOWN,
+            Self::Unavailable => UNAVAILABLE_COOLDOWN,
+        }
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::Quota => "Gemini's free quota is spent for now.",
+            Self::Busy => "Google is busy. Try again.",
+            Self::Unavailable => "Google couldn't translate this song.",
+        }
+    }
+
+    fn priority(self) -> u8 {
+        match self {
+            Self::Quota => 3,
+            Self::Busy => 2,
+            Self::Unavailable => 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Cooldown {
+    until: Instant,
+    kind: CooldownKind,
+}
+
+static SPENT_UNTIL: OnceLock<Mutex<HashMap<&'static str, Cooldown>>> = OnceLock::new();
 static REQUEST_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-fn spent_until() -> &'static Mutex<HashMap<&'static str, Instant>> {
+fn spent_until() -> &'static Mutex<HashMap<&'static str, Cooldown>> {
     SPENT_UNTIL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn note_cooldown(model_id: &'static str, kind: CooldownKind) {
+    let mut spent = spent_until().lock().unwrap_or_else(|e| e.into_inner());
+    spent.insert(
+        model_id,
+        Cooldown {
+            until: Instant::now() + kind.duration(),
+            kind,
+        },
+    );
+}
+
+fn model_in_cooldown(model_id: &str) -> Option<CooldownKind> {
+    let spent = spent_until().lock().unwrap_or_else(|e| e.into_inner());
+    spent
+        .get(model_id)
+        .filter(|cooldown| cooldown.until > Instant::now())
+        .map(|cooldown| cooldown.kind)
 }
 
 struct RequestGuard;
@@ -271,7 +333,14 @@ fn ask_model(
         .header(reqwest::header::AUTHORIZATION, format!("Bearer {key}"))
         .json(&body)
         .send()
-        .map_err(|_| AskError::Fatal(i18n::t("Couldn't reach Google for translation.").to_string()))?;
+        .map_err(|e| {
+            let message = if e.is_timeout() {
+                i18n::t("Google took too long to answer. Try again.")
+            } else {
+                i18n::t("Couldn't reach Google for translation.")
+            };
+            AskError::Fatal(message.to_string())
+        })?;
     let status = response.status();
     let raw = response.text().unwrap_or_default();
     let parsed = serde_json::from_str::<serde_json::Value>(&raw).ok();
@@ -424,6 +493,7 @@ pub fn translate_lines(
     let numbered = request.prompt;
     let rules = instructions(target_name, target_code, title, artist);
     let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
         .timeout(Duration::from_secs(TIMEOUT_SECS))
         .build()
         .map_err(|_| i18n::t("Couldn't create the translation request.").to_string())?;
@@ -431,17 +501,16 @@ pub fn translate_lines(
 
     let mut last_error: Option<String> = None;
     let mut tried_any = false;
+    let mut skipped_kind: Option<CooldownKind> = None;
     for model in &MODELS {
         if cancel.load(Ordering::Relaxed) {
             return Err(i18n::t("Translation cancelled.").to_string());
         }
-        {
-            let spent = spent_until()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if spent.get(model.id).is_some_and(|until| *until > Instant::now()) {
-                continue;
+        if let Some(kind) = model_in_cooldown(model.id) {
+            if skipped_kind.map(|prev| kind.priority() > prev.priority()).unwrap_or(true) {
+                skipped_kind = Some(kind);
             }
+            continue;
         }
         tried_any = true;
         let ask_result = ask_model(&client, model, &rules, &numbered, key);
@@ -476,16 +545,16 @@ pub fn translate_lines(
                 return Ok(out);
             }
             Err(AskError::Quota) => {
-                if let Ok(mut spent) = spent_until().lock() {
-                    spent.insert(model.id, Instant::now() + Duration::from_secs(60));
-                }
-                last_error = Some(i18n::t("Gemini's free quota is spent for now.").to_string());
+                note_cooldown(model.id, CooldownKind::Quota);
+                last_error = Some(i18n::t(CooldownKind::Quota.message()).to_string());
             }
             Err(AskError::Busy) => {
-                last_error = Some(i18n::t("Google is busy. Try again.").to_string());
+                note_cooldown(model.id, CooldownKind::Busy);
+                last_error = Some(i18n::t(CooldownKind::Busy.message()).to_string());
             }
             Err(AskError::ModelUnavailable) => {
-                last_error = Some(i18n::t("Google couldn't translate this song.").to_string());
+                note_cooldown(model.id, CooldownKind::Unavailable);
+                last_error = Some(i18n::t(CooldownKind::Unavailable.message()).to_string());
             }
             Err(AskError::RefusedKey) => {
                 return Err(i18n::t("Google refused the API key.").to_string());
@@ -496,7 +565,8 @@ pub fn translate_lines(
         }
     }
     if !tried_any {
-        return Err(i18n::t("Gemini's free quota is spent for now.").to_string());
+        let kind = skipped_kind.unwrap_or(CooldownKind::Quota);
+        return Err(i18n::t(kind.message()).to_string());
     }
     Err(last_error.unwrap_or_else(|| i18n::t("Google couldn't translate this song.").to_string()))
 }
@@ -690,6 +760,44 @@ pub fn store_cached(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_translation_fails_before_network() {
+        let cancel = AtomicBool::new(true);
+        let lines = vec!["First line".to_string()];
+        let err = translate_lines(
+            "test-key",
+            "Title",
+            "Artist",
+            &lines,
+            &lines,
+            "ru",
+            "Russian",
+            &cancel,
+        )
+        .unwrap_err();
+        let lower = err.to_lowercase();
+        assert!(
+            lower.contains("cancel") || err.contains("отмен"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn cooldown_kinds_have_distinct_waits_and_messages() {
+        assert!(CooldownKind::Quota.duration() > CooldownKind::Busy.duration());
+        assert!(CooldownKind::Unavailable.duration() > CooldownKind::Busy.duration());
+        assert!(CooldownKind::Quota.priority() > CooldownKind::Busy.priority());
+        assert!(CooldownKind::Busy.priority() > CooldownKind::Unavailable.priority());
+        assert_eq!(
+            CooldownKind::Busy.message(),
+            "Google is busy. Try again."
+        );
+        assert_eq!(
+            CooldownKind::Unavailable.message(),
+            "Google couldn't translate this song."
+        );
+    }
 
     #[test]
     fn language_names_use_endonyms_for_display() {

@@ -17,6 +17,38 @@ use crate::i18n;
 pub const DEFAULT_RELEASE_API: &str =
     "https://api.github.com/repos/noanGit/aurora-rs/releases/latest";
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+fn request_error(err: &reqwest::Error) -> String {
+    if err.is_timeout() {
+        i18n::t("The request timed out.").to_string()
+    } else {
+        i18n::t("Couldn't reach the internet.").to_string()
+    }
+}
+
+fn download_read_error(err: &std::io::Error) -> String {
+    if err.kind() == std::io::ErrorKind::TimedOut {
+        i18n::t("The request timed out.").to_string()
+    } else {
+        i18n::t("The download was interrupted.").to_string()
+    }
+}
+
+fn http_status_error(status: reqwest::StatusCode) -> String {
+    format!("HTTP {}", status.as_u16())
+}
+
+fn update_check_status_error(status: reqwest::StatusCode) -> String {
+    if matches!(status.as_u16(), 403 | 429) {
+        i18n::t("GitHub is rate limiting update checks. Try again later.").to_string()
+    } else {
+        http_status_error(status)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Asset {
     pub name: String,
@@ -233,9 +265,10 @@ pub fn check_latest(current_version: &str) -> Result<Option<Release>, String> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_RELEASE_API.to_string());
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(20))
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(CHECK_TIMEOUT)
         .build()
-        .map_err(|e| format!("updater HTTP client: {e}"))?;
+        .map_err(|_| i18n::t("Couldn't create the update request.").to_string())?;
     let resp = client
         .get(&api)
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
@@ -244,16 +277,13 @@ pub fn check_latest(current_version: &str) -> Result<Option<Release>, String> {
             format!("Aurora-Updater/{}", current_version),
         )
         .send()
-        .map_err(|e| format!("github releases: {e}"))?;
+        .map_err(|e| request_error(&e))?;
     if !resp.status().is_success() {
-        return Err(format!("github releases: {}", resp.status()));
+        return Err(update_check_status_error(resp.status()));
     }
-    let payload: ReleasePayload = serde_json::from_str(
-        &resp
-            .text()
-            .map_err(|e| format!("decode latest release: {e}"))?,
-    )
-    .map_err(|e| format!("decode latest release: {e}"))?;
+    let text = resp.text().map_err(|e| request_error(&e))?;
+    let payload: ReleasePayload = serde_json::from_str(&text)
+        .map_err(|_| i18n::t("Couldn't read the update response.").to_string())?;
     if payload.draft || payload.prerelease {
         return Ok(None);
     }
@@ -263,7 +293,7 @@ pub fn check_latest(current_version: &str) -> Result<Option<Release>, String> {
         payload.tag_name.clone()
     };
     let Some(ver) = parse_version(&version_raw) else {
-        return Err(format!("invalid release version: {version_raw}"));
+        return Err(i18n::t("Couldn't read the update response.").to_string());
     };
     if !is_newer(&version_raw, current_version) {
         return Ok(None);
@@ -347,16 +377,17 @@ where
         return Err(i18n::t("release has no downloadable asset").into());
     }
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(15 * 60))
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(DOWNLOAD_TIMEOUT)
         .build()
-        .map_err(|e| format!("updater HTTP client: {e}"))?;
+        .map_err(|_| i18n::t("Couldn't create the update request.").to_string())?;
     let resp = client
         .get(asset.url.trim())
         .header(reqwest::header::USER_AGENT, "Aurora-Updater")
         .send()
-        .map_err(|e| format!("download update: {e}"))?;
+        .map_err(|e| request_error(&e))?;
     if !resp.status().is_success() {
-        return Err(format!("download update: {}", resp.status()));
+        return Err(http_status_error(resp.status()));
     }
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create update dir: {e}"))?;
@@ -375,7 +406,7 @@ where
         loop {
             let n = reader
                 .read(&mut buf)
-                .map_err(|e| format!("download update: {e}"))?;
+                .map_err(|e| download_read_error(&e))?;
             if n == 0 {
                 break;
             }
@@ -398,10 +429,7 @@ where
     }
     if asset.size > 0 && done != asset.size as u64 {
         cleanup_on_err(dest);
-        return Err(format!(
-            "download update: got {} bytes, want {}",
-            done, asset.size
-        ));
+        return Err(i18n::t("The download was interrupted.").to_string());
     }
     let digest = asset.digest.trim();
     if let Some(want) = digest
@@ -587,6 +615,47 @@ use crate::i18n;
         assert_eq!(parse_version("0.2"), Some((0, 2, 0)));
         assert!(is_newer("v0.3.0-egui", "0.2.0-egui"));
         assert!(!is_newer("v0.2.0-egui", "0.2.0-egui"));
+    }
+
+    #[test]
+    fn failed_download_reports_status_and_removes_partial_file() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        let dest = std::env::temp_dir().join(format!(
+            "aurora-updater-test-{}-{}.bin",
+            std::process::id(),
+            unique_suffix()
+        ));
+        let asset = Asset {
+            name: "aurora-test".into(),
+            url: format!("http://{}/asset", addr),
+            digest: String::new(),
+            size: 0,
+        };
+        let err = download_asset(&asset, &dest, |_, _| {}).unwrap_err();
+        assert!(err.contains("500"), "unexpected error: {err}");
+        assert!(!dest.exists(), "partial download must be removed");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn status_errors_keep_rate_limit_and_http_details() {
+        let limited = update_check_status_error(reqwest::StatusCode::TOO_MANY_REQUESTS);
+        assert!(limited.contains("GitHub"), "{limited}");
+        assert_eq!(http_status_error(reqwest::StatusCode::NOT_FOUND), "HTTP 404");
+        assert_eq!(http_status_error(reqwest::StatusCode::FORBIDDEN), "HTTP 403");
     }
 
     #[cfg(target_os = "linux")]

@@ -21,6 +21,69 @@ fn now_secs() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64()
 }
 
+fn friendly_request_error(err: &reqwest::Error) -> String {
+    if err.is_timeout() {
+        i18n::t("The request timed out.").to_string()
+    } else {
+        i18n::t("Couldn't reach the internet.").to_string()
+    }
+}
+
+fn offline_note() -> String {
+    i18n::t("This needs an internet connection.").to_string()
+}
+
+fn response_is_current(seq: u64, current_seq: u64, key: &str, current_key: &str) -> bool {
+    seq == current_seq && key == current_key
+}
+
+fn parse_lastfm_ping(status: reqwest::StatusCode, text: &str, username: &str) -> StatusNote {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(text) else {
+        let msg = i18n::t("Couldn't read the Last.fm response.");
+        return StatusNote::error_in(
+            NoteScope::LastFm,
+            i18n::tf("Last.fm error: {}", &[msg]),
+        );
+    };
+    if !status.is_success() || val.get("error").and_then(|v| v.as_i64()).unwrap_or(0) != 0 {
+        let msg = val
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+        return StatusNote::error_in(
+            NoteScope::LastFm,
+            i18n::tf("Last.fm: {}", &[&msg]),
+        );
+    }
+    let Some(user) = val.get("user") else {
+        let msg = i18n::t("Couldn't read the Last.fm response.");
+        return StatusNote::error_in(
+            NoteScope::LastFm,
+            i18n::tf("Last.fm error: {}", &[msg]),
+        );
+    };
+    let name = user
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(username);
+    let plays = user
+        .get("playcount")
+        .and_then(|v| {
+            v.as_str()
+                .and_then(|s| s.parse::<i64>().ok())
+                .or_else(|| v.as_i64())
+        })
+        .unwrap_or(0);
+    StatusNote::success_in(
+        NoteScope::LastFm,
+        i18n::tf(
+            "Last.fm connected: {} ({} scrobbles).",
+            &[name, &plays.to_string()],
+        ),
+    )
+}
+
 fn make_id() -> String {
     let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     format!("{:x}", (n as u64) ^ ((std::process::id() as u64) << 32))
@@ -260,6 +323,7 @@ fn fetch_lastfm_album_image(api_key: &str, song: &Song) -> String {
         return String::new();
     }
     let Ok(client) = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(8))
         .build()
     else {
@@ -455,6 +519,8 @@ fn radar_fold_name(s: &str) -> String {
 
 const RADAR_MAX_WORKERS: usize = 4;
 const RADAR_REQUEST_INTERVAL: Duration = Duration::from_millis(120);
+const RADAR_BREAKER_THRESHOLD: usize = 3;
+const RADAR_BACKOFF_CAP: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 struct RadarRateLimiter {
@@ -478,45 +544,160 @@ impl RadarRateLimiter {
         }
         *next = Instant::now() + self.gap;
     }
+
+    fn defer(&self, delay: Duration) {
+        let until = Instant::now() + delay;
+        let mut next = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        if until > *next {
+            *next = until;
+        }
+    }
+}
+
+struct RadarBreaker {
+    consecutive_failures: AtomicUsize,
+    threshold: usize,
+    open: AtomicBool,
+}
+
+impl RadarBreaker {
+    fn new(threshold: usize) -> Self {
+        Self {
+            consecutive_failures: AtomicUsize::new(0),
+            threshold,
+            open: AtomicBool::new(false),
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        self.open.load(Ordering::Acquire)
+    }
+
+    fn record_success(&self) {
+        self.consecutive_failures.store(0, Ordering::Relaxed);
+    }
+
+    fn record_failure(&self) {
+        let failures = self.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
+        if failures >= self.threshold {
+            self.open.store(true, Ordering::Release);
+        }
+    }
+}
+
+enum RadarFetchError {
+    Network,
+    Status { code: u16, retry_after: Option<Duration> },
+    Decode,
+    Api(String),
+}
+
+impl RadarFetchError {
+    fn message(&self) -> String {
+        match self {
+            Self::Network => i18n::t("Deezer couldn't be reached").to_string(),
+            Self::Status { code, .. } => format!("Deezer HTTP {}", code),
+            Self::Decode => i18n::t("Deezer error").to_string(),
+            Self::Api(message) => message.clone(),
+        }
+    }
+}
+
+fn parse_retry_after(value: Option<&str>) -> Option<Duration> {
+    let seconds = value?.trim().parse::<u64>().ok()?;
+    Some(Duration::from_secs(seconds).min(RADAR_BACKOFF_CAP))
+}
+
+/// Retry only transient failures once with a short backoff. Client errors,
+/// rate limits, and unreadable responses should fail straight away instead of
+/// hammering the API.
+fn radar_retry_delay(attempt: u64, err: &RadarFetchError) -> Option<Duration> {
+    if attempt >= 1 {
+        return None;
+    }
+    match err {
+        RadarFetchError::Network => Some(Duration::from_millis(400)),
+        RadarFetchError::Status { code, .. } if (500..600).contains(code) => {
+            Some(Duration::from_millis(400))
+        }
+        _ => None,
+    }
 }
 
 fn radar_json_get(
     client: &reqwest::blocking::Client,
     limiter: &RadarRateLimiter,
+    breaker: &RadarBreaker,
+    cancel: &AtomicBool,
     url: &str,
 ) -> Result<serde_json::Value, String> {
     let mut last_err = String::new();
-    for attempt in 0..3u64 {
+    for attempt in 0..2u64 {
+        if cancel.load(Ordering::Relaxed) || breaker.is_open() {
+            return Err(i18n::t("Deezer couldn't be reached").to_string());
+        }
         limiter.wait();
-        let parsed = (|| -> Result<serde_json::Value, String> {
+        if cancel.load(Ordering::Relaxed) || breaker.is_open() {
+            return Err(i18n::t("Deezer couldn't be reached").to_string());
+        }
+        let parsed = (|| -> Result<serde_json::Value, RadarFetchError> {
             let resp = client
                 .get(url)
                 .header("Accept", "application/json")
                 .send()
-                .map_err(|e| e.to_string())?;
+                .map_err(|_| RadarFetchError::Network)?;
             let status = resp.status();
-            let body = resp.text().map_err(|e| e.to_string())?;
+            let retry_after = parse_retry_after(
+                resp.headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok()),
+            );
+            let body = resp.text().map_err(|_| RadarFetchError::Network)?;
             if !status.is_success() {
-                return Err(format!("HTTP {}", status.as_u16()));
+                return Err(RadarFetchError::Status {
+                    code: status.as_u16(),
+                    retry_after,
+                });
             }
             let value: serde_json::Value =
-                serde_json::from_str(&body).map_err(|e| format!("decode: {}", e))?;
+                serde_json::from_str(&body).map_err(|_| RadarFetchError::Decode)?;
             if let Some(err) = value.get("error") {
                 let msg = err
                     .get("message")
                     .and_then(|v| v.as_str())
                     .unwrap_or("Deezer error");
-                return Err(msg.to_string());
+                return Err(RadarFetchError::Api(msg.to_string()));
             }
             Ok(value)
         })();
         match parsed {
-            Ok(value) => return Ok(value),
-            Err(e) => {
-                last_err = e;
-                if attempt < 2 {
-                    std::thread::sleep(Duration::from_millis(300 * (attempt + 1)));
+            Ok(value) => {
+                breaker.record_success();
+                return Ok(value);
+            }
+            Err(err) => {
+                match &err {
+                    RadarFetchError::Network => breaker.record_failure(),
+                    RadarFetchError::Status { code: 429, retry_after } => {
+                        let delay = retry_after
+                            .unwrap_or(Duration::from_secs(5))
+                            .min(RADAR_BACKOFF_CAP);
+                        limiter.defer(delay);
+                        breaker.record_failure();
+                    }
+                    RadarFetchError::Status { code, .. } if (500..600).contains(code) => {
+                        breaker.record_failure()
+                    }
+                    _ => {}
                 }
+                last_err = err.message();
+                if let Some(delay) = radar_retry_delay(attempt, &err) {
+                    if !cancel.load(Ordering::Relaxed) && !breaker.is_open() {
+                        std::thread::sleep(delay);
+                        continue;
+                    }
+                }
+                break;
             }
         }
     }
@@ -530,6 +711,8 @@ fn radar_release_date(released: &str) -> Option<chrono::NaiveDate> {
 fn fetch_radar_artist(
     client: &reqwest::blocking::Client,
     limiter: &RadarRateLimiter,
+    breaker: &RadarBreaker,
+    cancel: &AtomicBool,
     key: &str,
     name: &str,
     hidden: &HashSet<String>,
@@ -545,9 +728,9 @@ fn fetch_radar_artist(
         "https://api.deezer.com/search/artist?q={}&limit=10",
         urlencode_query(name)
     );
-    let search_json = radar_json_get(client, limiter, &search_url)?;
+    let search_json = radar_json_get(client, limiter, breaker, cancel, &search_url)?;
     let Some(data) = search_json.get("data").and_then(|v| v.as_array()) else {
-        return Err("Deezer empty artist search".into());
+        return Err(i18n::t("Deezer empty artist search").to_string());
     };
     let mut best_id: i64 = 0;
     let mut best_fans: i64 = -1;
@@ -573,9 +756,9 @@ fn fetch_radar_artist(
         return Ok(None);
     }
     let albums_url = format!("https://api.deezer.com/artist/{}/albums?limit=300", aid);
-    let albums_json = radar_json_get(client, limiter, &albums_url)?;
+    let albums_json = radar_json_get(client, limiter, breaker, cancel, &albums_url)?;
     let Some(albums_data) = albums_json.get("data").and_then(|v| v.as_array()) else {
-        return Err("Deezer empty discography".into());
+        return Err(i18n::t("Deezer empty discography").to_string());
     };
     let mut found: Vec<(String, RadarRelease)> = Vec::new();
     for al in albums_data {
@@ -659,12 +842,14 @@ fn fetch_radar_releases(
     hidden: &HashSet<String>,
     unfollowed: &[ArtistRef],
     previous: &[RadarRelease],
+    cancel: &AtomicBool,
 ) -> Result<(Vec<RadarRelease>, HashSet<String>), String> {
     let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(15))
         .user_agent("Aurora/1.0")
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| i18n::t("Deezer couldn't be reached").to_string())?;
     // Follow artists by play count from the library and local history.
     let mut weights: HashMap<String, i32> = HashMap::new();
     let mut names: HashMap<String, String> = HashMap::new();
@@ -703,6 +888,7 @@ fn fetch_radar_releases(
             .clamp(2, RADAR_MAX_WORKERS)
             .min(artists.len());
         let limiter = RadarRateLimiter::new(RADAR_REQUEST_INTERVAL);
+        let breaker = RadarBreaker::new(RADAR_BREAKER_THRESHOLD);
         let next_idx = AtomicUsize::new(0);
         type ArtistResult = Result<Option<(String, Vec<RadarRelease>)>, String>;
         let (result_tx, result_rx) = mpsc::channel::<(usize, ArtistResult)>();
@@ -710,6 +896,7 @@ fn fetch_radar_releases(
             for _ in 0..workers {
                 let client = client.clone();
                 let limiter = limiter.clone();
+                let breaker = &breaker;
                 let result_tx = result_tx.clone();
                 let artists_ref = &artists;
                 let next_idx = &next_idx;
@@ -717,11 +904,16 @@ fn fetch_radar_releases(
                 let unf_ids_ref = &unf_ids;
                 scope.spawn(move || {
                     loop {
+                        if cancel.load(Ordering::Relaxed) || breaker.is_open() {
+                            break;
+                        }
                         let idx = next_idx.fetch_add(1, Ordering::Relaxed);
                         let Some((key, name)) = artists_ref.get(idx) else { break; };
                         let fetched = fetch_radar_artist(
                             &client,
                             &limiter,
+                            breaker,
+                            cancel,
                             key,
                             name,
                             hidden_ref,
@@ -798,6 +990,9 @@ fn fetch_radar_releases(
                 }
             }
         }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(i18n::t("Deezer couldn't be reached").to_string());
+        }
         if answered == 0 {
             return Err(i18n::t("Deezer couldn't be reached").to_string());
         }
@@ -867,13 +1062,13 @@ impl App {
             fav_overrides: HashMap::new(), album_fav_overrides: HashMap::new(), artist_fav_overrides: HashMap::new(), starred_song_ids: HashSet::new(), starred_album_ids: HashSet::new(), starred_artist_ids: HashSet::new(), ratings: HashMap::new(),
             queue: vec![], queue_pos: 0, shuffle: false, repeat: "off".into(), current_song: None, playing: false, track_loaded: false, playback_fail_streak: 0,
             position_ms: 0, duration_ms: 0, pitch_semitones: 0, pitch_algorithm, lyrics: LyricsState::default(), lyrics_loading_seq: 0, downloads: vec![], download_raw: HashMap::new(), download_cancel: HashMap::new(), mixes: vec![], mixes_ready: false, mixes_loading: false, mixes_nonce: 0, mixes_job_seq: 0,
-            wrapped: WrappedState::default(), radar_releases: vec![], radar_loaded: false, radar_loading: false, radar_auto_requested: false, radar_error: String::new(), radar_in_library: HashSet::new(), radar_hidden: HashSet::new(), radar_unfollowed: Vec::new(), lyrics_server_testing: false, lyrics_server_check_ok: false, lyrics_server_check_error: String::new(), radar_track_lists: HashMap::new(), radar_track_loading: HashSet::new(), radar_track_errors: HashMap::new(), radar_store_seq: 0, startup_loaded: false, history_records: vec![], play_history_path: paths.data_dir.join("play-history.json"),
+            wrapped: WrappedState::default(), radar_releases: vec![], radar_loaded: false, radar_loading: false, radar_auto_requested: false, radar_error: String::new(), radar_refresh_seq: 0, radar_refresh_cancel: None, radar_in_library: HashSet::new(), radar_hidden: HashSet::new(), radar_unfollowed: Vec::new(), lyrics_server_testing: false, lyrics_server_test_seq: 0, lyrics_server_check_ok: false, lyrics_server_check_error: String::new(), lastfm_ping_seq: 0, gemini_ping_seq: 0, radar_track_lists: HashMap::new(), radar_track_loading: HashSet::new(), radar_track_errors: HashMap::new(), radar_store_seq: 0, startup_loaded: false, history_records: vec![], play_history_path: paths.data_dir.join("play-history.json"),
             images, audio, ui, tx, rx, connect_started: false, initial_connect_done: false,
             connect_generation: 0, connect_attempt: 0, reconnect_at: None, connect_started_at: None,
             connection_server_id: String::new(), offline_browsing: false,
             startup_time: Instant::now(), last_save: Instant::now(), config_dirty: false,
             cover_ready_seq: 0, pending_cover_size: CoverSize::Large, is_light: false, theme_synced: false,
-            update_release: None, update_downloading: false, update_progress: 0, update_error: String::new(), update_quit_requested: false, tick_last: Instant::now(),
+            update_release: None, update_check_seq: 0, update_downloading: false, update_progress: 0, update_error: String::new(), update_quit_requested: false, tick_last: Instant::now(),
             listen_elapsed: 0.0, listen_last_tick: None, listen_song_id: String::new(), listen_recorded_index: None, listen_recorded_secs: 0, last_eq: [0.0; 5], last_audio_vol: 1.0, bg_tint_cache: HashMap::new(), mpris: None, discord: None, last_discord_enabled: false, discord_art_key: String::new(), discord_art_url: String::new(), debug_hud: None, debug_hud_rect: None, crossfade_next: false, splash: crate::splash::SplashState::default(),
         };
         app.last_audio_vol = app.cfg.volume as f32;
@@ -935,13 +1130,15 @@ impl App {
                 let server = crate::mpris::MprisServer::start();
                 let _ = mpris_tx.send(BackendMsg::MprisStarted(server));
             });
-        if crate::updater::supported() {
+        if crate::updater::supported() && !app.cfg.offline_mode {
             let tx = app.tx.clone();
-            std::thread::spawn(move || {
-                if let Ok(Some(rel)) = crate::updater::check_latest(env!("CARGO_PKG_VERSION")) {
-                    let _ = tx.send(BackendMsg::UpdateAvailable(rel));
-                }
-            });
+            let _ = std::thread::Builder::new()
+                .name("aurora-update-check".into())
+                .spawn(move || {
+                    if let Ok(Some(rel)) = crate::updater::check_latest(env!("CARGO_PKG_VERSION")) {
+                        let _ = tx.send(BackendMsg::UpdateAvailable(rel));
+                    }
+                });
         }
         app.sync_debug_hud();
         app
@@ -958,33 +1155,74 @@ impl App {
         }
     }
 
+    pub fn start_update_check(&mut self) {
+        if self.ui.about_update_checking || self.update_downloading {
+            return;
+        }
+        self.ui.about_update_checking = true;
+        self.ui.about_update_status.clear();
+        self.ui.about_update_status_error = false;
+        if self.cfg.offline_mode {
+            self.ui.about_update_checking = false;
+            self.ui.about_update_status = offline_note();
+            self.ui.about_update_status_error = true;
+            return;
+        }
+        self.update_check_seq = self.update_check_seq.wrapping_add(1);
+        let seq = self.update_check_seq;
+        let tx = self.tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("aurora-update-check".into())
+            .spawn(move || {
+                let result = crate::updater::check_latest(env!("CARGO_PKG_VERSION"));
+                let _ = tx.send(BackendMsg::UpdateCheckDone { seq, result });
+            });
+        if let Err(e) = spawned {
+            self.ui.about_update_checking = false;
+            self.ui.about_update_status =
+                i18n::tf("Update check failed: {}", &[&e.to_string()]);
+            self.ui.about_update_status_error = true;
+        }
+    }
+
     pub fn start_update_download(&mut self) {
         if self.update_downloading {
             return;
         }
         let Some(rel) = self.update_release.clone() else { return; };
+        if self.cfg.offline_mode {
+            self.update_error = offline_note();
+            return;
+        }
         self.update_downloading = true;
         self.update_progress = 0;
         self.update_error.clear();
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let mut last_pct = -1;
-            let res = crate::updater::install(&rel, |done, total| {
-                let pct = if total > 0 {
-                    let mut p = ((done as i64 * 100) / total) as i32;
-                    if done as i64 >= total { p = 100; } else if p > 99 { p = 99; }
-                    p
-                } else { 0 };
-                if pct != last_pct {
-                    last_pct = pct;
-                    let _ = tx.send(BackendMsg::UpdateProgress { percent: pct });
+        let spawned = std::thread::Builder::new()
+            .name("aurora-update-download".into())
+            .spawn(move || {
+                let mut last_pct = -1;
+                let res = crate::updater::install(&rel, |done, total| {
+                    let pct = if total > 0 {
+                        let mut p = ((done as i64 * 100) / total) as i32;
+                        if done as i64 >= total { p = 100; } else if p > 99 { p = 99; }
+                        p
+                    } else { 0 };
+                    if pct != last_pct {
+                        last_pct = pct;
+                        let _ = tx.send(BackendMsg::UpdateProgress { percent: pct });
+                    }
+                });
+                match res {
+                    Ok(()) => { let _ = tx.send(BackendMsg::UpdateInstalled); }
+                    Err(e) => { let _ = tx.send(BackendMsg::UpdateFailed(e)); }
                 }
             });
-            match res {
-                Ok(()) => { let _ = tx.send(BackendMsg::UpdateInstalled); }
-                Err(e) => { let _ = tx.send(BackendMsg::UpdateFailed(e)); }
-            }
-        });
+        if let Err(e) = spawned {
+            self.update_downloading = false;
+            self.update_progress = 0;
+            self.update_error = format!("{e}");
+        }
     }
 
     pub fn close_update_modal(&mut self) {
@@ -2286,6 +2524,12 @@ impl App {
             self.set_note_error_scoped(i18n::t("Lyrics are not loaded yet."), NoteScope::Gemini);
             return;
         }
+        if self.cfg.offline_mode {
+            let msg = offline_note();
+            self.lyrics.translation_error = msg.clone();
+            self.set_note_error_scoped(msg, NoteScope::Gemini);
+            return;
+        }
         if crate::translation::request_in_flight() {
             self.set_note_info_scoped(
                 i18n::t("Another translation is already in progress."),
@@ -2365,7 +2609,7 @@ impl App {
         let dir = self.paths.lyrics_dir.clone(); let tx = self.tx.clone();
         std::thread::spawn(move || {
             let res = fetch_lyrics_sync(&song, &dir);
-            let _ = (seq, tx.send(BackendMsg::LyricsDone { track_key: key, result: res }));
+            let _ = tx.send(BackendMsg::LyricsDone { seq, track_key: key, result: res });
         });
     }
     pub fn refetch_lyrics(&mut self) {
@@ -2481,55 +2725,151 @@ impl App {
         self.cfg.current_server.clear(); self.persist_config();
     }
     pub fn ping_lastfm(&mut self) {
+        self.lastfm_ping_seq = self.lastfm_ping_seq.wrapping_add(1);
+        let seq = self.lastfm_ping_seq;
         let username = self.cfg.lastfm_username.trim().to_string();
         let api_key = self.secrets.get("_app").map(|s| s.lastfm_api_key.trim().to_string()).unwrap_or_default();
         if username.is_empty() { self.set_note_error_scoped(i18n::t("Username is required."), NoteScope::LastFm); return; }
         if api_key.is_empty() { self.set_note_error_scoped(i18n::t("API key is required"), NoteScope::LastFm); return; }
+        if self.cfg.offline_mode { self.set_note_error_scoped(offline_note(), NoteScope::LastFm); return; }
         self.set_note_info_scoped(i18n::t("Connecting to Last.fm..."), NoteScope::LastFm);
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let client = match reqwest::blocking::Client::builder().timeout(Duration::from_secs(12)).build() { Ok(c) => c, Err(e) => { let _ = tx.send(BackendMsg::Note(StatusNote::error_in(NoteScope::LastFm, i18n::tf("Last.fm error: {}", &[&e.to_string()])))); return; } };
-            let resp = client.get("https://ws.audioscrobbler.com/2.0/")
-                .query(&[("method", "user.getinfo"), ("user", username.as_str()), ("api_key", api_key.as_str()), ("format", "json")])
-                .send();
-            match resp {
-                Ok(r) => {
-                    let status = r.status();
-                    let text = r.text().unwrap_or_default();
-                    let val: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
-                    if !status.is_success() || val.get("error").and_then(|v| v.as_i64()).unwrap_or(0) != 0 {
-                        let msg = val.get("message").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
-                        let _ = tx.send(BackendMsg::Note(StatusNote::error_in(NoteScope::LastFm, i18n::tf("Last.fm: {}", &[&msg]))));
-                    } else {
-                        let name = val.pointer("/user/name").and_then(|v| v.as_str()).unwrap_or(&username);
-                        let plays = val.pointer("/user/playcount").and_then(|v| v.as_str().and_then(|s| s.parse::<i64>().ok()).or_else(|| v.as_i64())).unwrap_or(0);
-                        let _ = tx.send(BackendMsg::Note(StatusNote::success_in(NoteScope::LastFm, i18n::tf("Last.fm connected: {} ({} scrobbles).", &[&name.to_string(), &plays.to_string()]))));
-                    }
-                }
-                Err(e) => { let _ = tx.send(BackendMsg::Note(StatusNote::error_in(NoteScope::LastFm, i18n::tf("Last.fm error: {}", &[&e.to_string()])))); }
-            }
-        });
+        let spawned = std::thread::Builder::new()
+            .name("aurora-lastfm".into())
+            .spawn(move || {
+                let note = (|| -> StatusNote {
+                    let client = match reqwest::blocking::Client::builder()
+                        .connect_timeout(Duration::from_secs(8))
+                        .timeout(Duration::from_secs(12))
+                        .build()
+                    {
+                        Ok(c) => c,
+                        Err(_) => {
+                            return StatusNote::error_in(
+                                NoteScope::LastFm,
+                                i18n::tf("Last.fm error: {}", &[i18n::t("Couldn't reach the internet.")]),
+                            )
+                        }
+                    };
+                    let resp = match client
+                        .get("https://ws.audioscrobbler.com/2.0/")
+                        .query(&[
+                            ("method", "user.getinfo"),
+                            ("user", username.as_str()),
+                            ("api_key", api_key.as_str()),
+                            ("format", "json"),
+                        ])
+                        .send()
+                    {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let msg = friendly_request_error(&e);
+                            return StatusNote::error_in(
+                                NoteScope::LastFm,
+                                i18n::tf("Last.fm error: {}", &[&msg]),
+                            );
+                        }
+                    };
+                    let status = resp.status();
+                    let text = match resp.text() {
+                        Ok(t) => t,
+                        Err(_) => {
+                            return StatusNote::error_in(
+                                NoteScope::LastFm,
+                                i18n::tf(
+                                    "Last.fm error: {}",
+                                    &[i18n::t("Couldn't read the Last.fm response.")],
+                                ),
+                            )
+                        }
+                    };
+                    parse_lastfm_ping(status, &text, &username)
+                })();
+                let _ = tx.send(BackendMsg::LastFmPingDone { seq, note });
+            });
+        if let Err(e) = spawned {
+            self.set_note_error_scoped(
+                i18n::tf("Last.fm error: {}", &[&e.to_string()]),
+                NoteScope::LastFm,
+            );
+        }
     }
     pub fn ping_gemini(&mut self) {
+        self.gemini_ping_seq = self.gemini_ping_seq.wrapping_add(1);
+        let seq = self.gemini_ping_seq;
         let key = self.secrets.get("_app").map(|s| s.gemini_api_key.trim().to_string()).unwrap_or_default();
         if key.is_empty() { self.set_note_error_scoped(i18n::t("API key is required"), NoteScope::Gemini); return; }
+        if self.cfg.offline_mode { self.set_note_error_scoped(offline_note(), NoteScope::Gemini); return; }
         self.set_note_info_scoped(i18n::t("Checking Gemini API key..."), NoteScope::Gemini);
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let client = match reqwest::blocking::Client::builder().timeout(Duration::from_secs(15)).build() { Ok(c) => c, Err(e) => { let _ = tx.send(BackendMsg::Note(StatusNote::error_in(NoteScope::Gemini, i18n::tf("Gemini error: {}", &[&e.to_string()])))); return; } };
-            match client.get("https://generativelanguage.googleapis.com/v1beta/models").header("x-goog-api-key", key).send() {
-                Ok(r) if r.status().is_success() => { let _ = tx.send(BackendMsg::Note(StatusNote::success_in(NoteScope::Gemini, i18n::t("Gemini API key verified.")))); }
-                Ok(r) => {
-                    let status = r.status();
-                    let text = r.text().unwrap_or_default();
-                    let msg = serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v.pointer("/error/message").and_then(|m| m.as_str()).map(|s| s.to_string())).unwrap_or_else(|| text.chars().take(160).collect());
-                    let _ = tx.send(BackendMsg::Note(StatusNote::error_in(NoteScope::Gemini, if msg.trim().is_empty() { i18n::tf("Gemini HTTP {}", &[&status.as_u16().to_string()]) } else { i18n::tf("Gemini HTTP {}: {}", &[&status.as_u16().to_string(), msg.trim()]) })));
-                }
-                Err(e) => { let _ = tx.send(BackendMsg::Note(StatusNote::error_in(NoteScope::Gemini, i18n::tf("Gemini error: {}", &[&e.to_string()])))); }
-            }
-        });
+        let spawned = std::thread::Builder::new()
+            .name("aurora-gemini-check".into())
+            .spawn(move || {
+                let note = (|| -> StatusNote {
+                    let client = match reqwest::blocking::Client::builder()
+                        .connect_timeout(Duration::from_secs(8))
+                        .timeout(Duration::from_secs(15))
+                        .build()
+                    {
+                        Ok(c) => c,
+                        Err(_) => {
+                            return StatusNote::error_in(
+                                NoteScope::Gemini,
+                                i18n::tf("Gemini error: {}", &[i18n::t("Couldn't reach the internet.")]),
+                            )
+                        }
+                    };
+                    match client
+                        .get("https://generativelanguage.googleapis.com/v1beta/models")
+                        .header("x-goog-api-key", key)
+                        .send()
+                    {
+                        Ok(r) if r.status().is_success() => StatusNote::success_in(
+                            NoteScope::Gemini,
+                            i18n::t("Gemini API key verified."),
+                        ),
+                        Ok(r) => {
+                            let status = r.status();
+                            let text = r.text().unwrap_or_default();
+                            let msg = serde_json::from_str::<serde_json::Value>(&text)
+                                .ok()
+                                .and_then(|v| {
+                                    v.pointer("/error/message")
+                                        .and_then(|m| m.as_str())
+                                        .map(|s| s.to_string())
+                                })
+                                .unwrap_or_else(|| text.chars().take(160).collect());
+                            let text = if msg.trim().is_empty() {
+                                i18n::tf("Gemini HTTP {}", &[&status.as_u16().to_string()])
+                            } else {
+                                i18n::tf(
+                                    "Gemini HTTP {}: {}",
+                                    &[&status.as_u16().to_string(), msg.trim()],
+                                )
+                            };
+                            StatusNote::error_in(NoteScope::Gemini, text)
+                        }
+                        Err(e) => {
+                            let msg = friendly_request_error(&e);
+                            StatusNote::error_in(
+                                NoteScope::Gemini,
+                                i18n::tf("Gemini error: {}", &[&msg]),
+                            )
+                        }
+                    }
+                })();
+                let _ = tx.send(BackendMsg::GeminiPingDone { seq, note });
+            });
+        if let Err(e) = spawned {
+            self.set_note_error_scoped(
+                i18n::tf("Gemini error: {}", &[&e.to_string()]),
+                NoteScope::Gemini,
+            );
+        }
     }
     pub fn test_lyrics_server_signin(&mut self) {
+        self.lyrics_server_test_seq = self.lyrics_server_test_seq.wrapping_add(1);
+        let seq = self.lyrics_server_test_seq;
         let cfg = &self.cfg;
         let server = self.current_server();
         let mut address = cfg.lyrics_server_address.trim().to_string();
@@ -2563,24 +2903,44 @@ impl App {
             return;
         }
         self.persist_config();
+        if self.cfg.offline_mode {
+            let msg = offline_note();
+            self.lyrics_server_testing = false;
+            self.lyrics_server_check_ok = false;
+            self.lyrics_server_check_error = msg.clone();
+            self.set_note_error(msg);
+            return;
+        }
         self.lyrics_server_testing = true; self.lyrics_server_check_ok = false; self.lyrics_server_check_error.clear();
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let result = (|| -> Result<(), String> {
-                let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(15)).build().map_err(|e| e.to_string())?;
-                let resp = client.post(format!("{}/api/login", address))
-                    .header("Content-Type", "application/json")
-                    .header("Accept", "application/json")
-                    .json(&serde_json::json!({"username": user, "password": password, "recaptcha": ""}))
-                    .send().map_err(|e| e.to_string())?;
-                let status = resp.status();
-                let body = resp.text().unwrap_or_default();
-                if status.is_success() && !body.trim().is_empty() { Ok(()) }
-                else if !status.is_success() { Err(format!("HTTP {}", status.as_u16())) }
-                else { Err(i18n::t("empty response").to_string()) }
-            })();
-            let _ = tx.send(BackendMsg::LyricsServerTested { result });
-        });
+        let spawned = std::thread::Builder::new()
+            .name("aurora-lyrics-server-test".into())
+            .spawn(move || {
+                let result = (|| -> Result<(), String> {
+                    let client = reqwest::blocking::Client::builder()
+                        .connect_timeout(Duration::from_secs(8))
+                        .timeout(Duration::from_secs(15))
+                        .build()
+                        .map_err(|_| i18n::t("Couldn't reach the internet.").to_string())?;
+                    let resp = client.post(format!("{}/api/login", address))
+                        .header("Content-Type", "application/json")
+                        .header("Accept", "application/json")
+                        .json(&serde_json::json!({"username": user, "password": password, "recaptcha": ""}))
+                        .send().map_err(|e| friendly_request_error(&e))?;
+                    let status = resp.status();
+                    let body = resp.text().map_err(|e| friendly_request_error(&e))?;
+                    if status.is_success() && !body.trim().is_empty() { Ok(()) }
+                    else if !status.is_success() { Err(format!("HTTP {}", status.as_u16())) }
+                    else { Err(i18n::t("empty response").to_string()) }
+                })();
+                let _ = tx.send(BackendMsg::LyricsServerTested { seq, result });
+            });
+        if let Err(e) = spawned {
+            self.lyrics_server_testing = false;
+            self.lyrics_server_check_ok = false;
+            self.lyrics_server_check_error = format!("{e}");
+            self.set_note_error(self.lyrics_server_check_error.clone());
+        }
     }
 
     pub fn reload_library(&mut self) { self.refresh_server(); }
@@ -3353,6 +3713,10 @@ impl App {
     }
 
     pub fn load_radar_store(&mut self) {
+        if let Some(cancel) = self.radar_refresh_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.radar_refresh_seq = self.radar_refresh_seq.wrapping_add(1);
         self.radar_releases.clear(); self.radar_in_library.clear(); self.radar_error.clear();
         self.radar_hidden.clear(); self.radar_unfollowed.clear();
         self.radar_loaded = false; self.radar_loading = false; self.radar_auto_requested = false;
@@ -3404,6 +3768,17 @@ impl App {
         if !self.cfg.radar_enabled { self.set_note_info(i18n::t("Radar is disabled.")); return; }
         if self.radar_loading { return; }
         self.radar_auto_requested = true;
+        if self.cfg.offline_mode {
+            self.radar_error = offline_note();
+            return;
+        }
+        if let Some(old) = self.radar_refresh_cancel.take() {
+            old.store(true, Ordering::Relaxed);
+        }
+        self.radar_refresh_seq = self.radar_refresh_seq.wrapping_add(1);
+        let seq = self.radar_refresh_seq;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.radar_refresh_cancel = Some(cancel.clone());
         self.radar_loading = true;
         self.radar_error.clear();
         let tx = self.tx.clone();
@@ -3414,44 +3789,94 @@ impl App {
         let hidden = self.radar_hidden.clone();
         let unfollowed = self.radar_unfollowed.clone();
         let previous = self.radar_releases.clone();
-        std::thread::spawn(move || {
-            let result = fetch_radar_releases(&songs, &albums, &records, &hidden, &unfollowed, &previous);
-            let _ = tx.send(BackendMsg::RadarRefreshDone { generation, result });
-        });
+        let spawned = std::thread::Builder::new()
+            .name("aurora-radar-refresh".into())
+            .spawn(move || {
+                let result = fetch_radar_releases(
+                    &songs,
+                    &albums,
+                    &records,
+                    &hidden,
+                    &unfollowed,
+                    &previous,
+                    &cancel,
+                );
+                let _ = tx.send(BackendMsg::RadarRefreshDone { generation, seq, result });
+            });
+        if spawned.is_err() {
+            self.radar_loading = false;
+            self.radar_refresh_cancel = None;
+            self.radar_error = i18n::t("Deezer couldn't be reached").to_string();
+        }
     }
 
     pub fn ensure_radar_tracks(&mut self, id: &str) {
         if id.trim().is_empty() { return; }
         if self.radar_track_lists.contains_key(id) || self.radar_track_loading.contains(id) || self.radar_track_errors.contains_key(id) { return; }
+        if self.cfg.offline_mode {
+            self.radar_track_errors.insert(id.to_string(), offline_note());
+            return;
+        }
         self.radar_track_loading.insert(id.to_string());
         let id_owned = id.to_string();
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let result = (|| -> Result<Vec<RadarTrack>, String> {
-                let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(15)).build().map_err(|e| e.to_string())?;
-                let url = format!("https://api.deezer.com/album/{}/tracks?limit=200", id_owned);
-                let resp = client.get(&url).send().map_err(|e| e.to_string())?;
-                let val: serde_json::Value = resp.json().map_err(|e| e.to_string())?;
-                if let Some(err) = val.get("error").and_then(|v| v.get("message")).and_then(|v| v.as_str()) {
-                    return Err(err.to_string());
-                }
-                let mut out = Vec::new();
-                if let Some(data) = val.get("data").and_then(|v| v.as_array()) {
-                    for t in data {
-                        out.push(RadarTrack {
-                            id: t.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
-                            title: t.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                            duration: t.get("duration").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                            preview: t.get("preview").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                            artist: t.pointer("/artist/name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                            track_position: t.get("track_position").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                        });
+        let spawned = std::thread::Builder::new()
+            .name("aurora-radar-tracks".into())
+            .spawn(move || {
+                let result = (|| -> Result<Vec<RadarTrack>, String> {
+                    let client = reqwest::blocking::Client::builder()
+                        .connect_timeout(Duration::from_secs(8))
+                        .timeout(Duration::from_secs(15))
+                        .build()
+                        .map_err(|_| i18n::t("Deezer couldn't be reached").to_string())?;
+                    let url = format!("https://api.deezer.com/album/{}/tracks?limit=200", id_owned);
+                    let resp = client
+                        .get(&url)
+                        .send()
+                        .map_err(|_| i18n::t("Deezer couldn't be reached").to_string())?;
+                    let status = resp.status();
+                    let body = resp
+                        .text()
+                        .map_err(|_| i18n::t("Deezer couldn't be reached").to_string())?;
+                    if !status.is_success() {
+                        return Err(format!("Deezer HTTP {}", status.as_u16()));
                     }
-                }
-                Ok(out)
-            })();
-            let _ = tx.send(BackendMsg::RadarTracksLoaded { id: id_owned, result });
-        });
+                    let val: serde_json::Value = serde_json::from_str(&body)
+                        .map_err(|_| i18n::t("Deezer error").to_string())?;
+                    if let Some(err) = val
+                        .get("error")
+                        .and_then(|v| v.get("message"))
+                        .and_then(|v| v.as_str())
+                    {
+                        return Err(err.to_string());
+                    }
+                    let mut out = Vec::new();
+                    if let Some(data) = val.get("data").and_then(|v| v.as_array()) {
+                        for t in data {
+                            out.push(RadarTrack {
+                                id: t.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
+                                title: t.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                duration: t.get("duration").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                                preview: t.get("preview").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                artist: t.pointer("/artist/name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                track_position: t.get("track_position").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                            });
+                        }
+                    }
+                    if out.is_empty() {
+                        return Err(i18n::t("Deezer lists no tracks for it").to_string());
+                    }
+                    Ok(out)
+                })();
+                let _ = tx.send(BackendMsg::RadarTracksLoaded { id: id_owned, result });
+            });
+        if spawned.is_err() {
+            self.radar_track_loading.remove(id);
+            self.radar_track_errors.insert(
+                id.to_string(),
+                i18n::t("Deezer couldn't be reached").to_string(),
+            );
+        }
     }
 
     fn handle_backend(&mut self, ctx: &egui::Context) {
@@ -3643,8 +4068,8 @@ impl App {
                         }
                     }
                 }
-                BackendMsg::LyricsDone { track_key, result } => {
-                    if self.lyrics.track_key == track_key {
+                BackendMsg::LyricsDone { seq, track_key, result } => {
+                    if response_is_current(seq, self.lyrics_loading_seq, &track_key, &self.lyrics.track_key) {
                         self.lyrics.loading = false;
                         match result {
                             Ok(doc) => {
@@ -3803,7 +4228,10 @@ impl App {
                     }
                 }
                 BackendMsg::UpdateChecked => {}
-                BackendMsg::UpdateCheckDone { result } => {
+                BackendMsg::UpdateCheckDone { seq, result } => {
+                    if seq != self.update_check_seq {
+                        continue;
+                    }
                     self.ui.about_update_checking = false;
                     match result {
                         Ok(Some(rel)) => {
@@ -3866,31 +4294,46 @@ impl App {
                         Err(e) => { self.radar_track_errors.insert(id, e); }
                     }
                 }
-                BackendMsg::LyricsServerTested { result } => {
+                BackendMsg::LastFmPingDone { seq, note } => {
+                    if seq == self.lastfm_ping_seq {
+                        self.apply_status_note(note);
+                    }
+                }
+                BackendMsg::GeminiPingDone { seq, note } => {
+                    if seq == self.gemini_ping_seq {
+                        self.apply_status_note(note);
+                    }
+                }
+                BackendMsg::LyricsServerTested { seq, result } => {
+                    if seq != self.lyrics_server_test_seq {
+                        continue;
+                    }
                     self.lyrics_server_testing = false;
                     match result {
                         Ok(()) => { self.lyrics_server_check_ok = true; self.lyrics_server_check_error.clear(); self.set_note_success(i18n::t("Lyrics server connected.")); }
                         Err(e) => { self.lyrics_server_check_ok = false; self.lyrics_server_check_error = e.clone(); self.set_note_error(e); }
                     }
                 }
-                BackendMsg::RadarRefreshDone { generation, result } => {
-                    if generation == self.connect_generation {
-                        self.radar_loading = false;
-                        match result {
-                            Ok((releases, in_library)) => {
-                                self.radar_error.clear();
-                                self.radar_loaded = true;
-                                self.radar_in_library = in_library;
-                                self.radar_releases = releases;
-                                if !self.radar_releases.iter().any(|r| r.id == self.ui.radar_release_id) { self.ui.radar_release_id.clear(); }
-                                let fetched = now_rfc3339();
-                                let rels = self.radar_releases.clone();
-                                let inlib = self.radar_in_library.clone();
-                                self.radar_save_store(&rels, &inlib, &fetched);
-                                self.set_note_info(i18n::tf("Radar: {} releases.", &[&self.radar_releases.len().to_string()]));
-                            }
-                            Err(e) => { self.radar_error = e; }
+                BackendMsg::RadarRefreshDone { generation, seq, result } => {
+                    if generation != self.connect_generation || seq != self.radar_refresh_seq {
+                        continue;
+                    }
+                    self.radar_loading = false;
+                    self.radar_refresh_cancel = None;
+                    match result {
+                        Ok((releases, in_library)) => {
+                            self.radar_error.clear();
+                            self.radar_loaded = true;
+                            self.radar_in_library = in_library;
+                            self.radar_releases = releases;
+                            if !self.radar_releases.iter().any(|r| r.id == self.ui.radar_release_id) { self.ui.radar_release_id.clear(); }
+                            let fetched = now_rfc3339();
+                            let rels = self.radar_releases.clone();
+                            let inlib = self.radar_in_library.clone();
+                            self.radar_save_store(&rels, &inlib, &fetched);
+                            self.set_note_info(i18n::tf("Radar: {} releases.", &[&self.radar_releases.len().to_string()]));
                         }
+                        Err(e) => { self.radar_error = e; }
                     }
                 }
             }
@@ -4004,19 +4447,25 @@ impl App {
                         .get("_app")
                         .map(|s| s.lastfm_api_key.trim().to_string())
                         .unwrap_or_default();
-                    let tx = self.tx.clone();
-                    std::thread::spawn(move || {
-                        let mut url = String::new();
-                        if let Some(c) = &client {
-                            if let Ok(u) = c.get_album_info_image(&art_song.album_id) {
-                                url = u;
-                            }
-                        }
-                        if url.is_empty() && !lastfm_key.is_empty() {
-                            url = fetch_lastfm_album_image(&lastfm_key, &art_song);
-                        }
-                        let _ = tx.send(BackendMsg::DiscordArtResolved { key, url });
-                    });
+                    if !self.cfg.offline_mode
+                        && (client.is_some() || !lastfm_key.trim().is_empty())
+                    {
+                        let tx = self.tx.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("aurora-discord-art".into())
+                            .spawn(move || {
+                                let mut url = String::new();
+                                if let Some(c) = &client {
+                                    if let Ok(u) = c.get_album_info_image(&art_song.album_id) {
+                                        url = u;
+                                    }
+                                }
+                                if url.is_empty() && !lastfm_key.is_empty() {
+                                    url = fetch_lastfm_album_image(&lastfm_key, &art_song);
+                                }
+                                let _ = tx.send(BackendMsg::DiscordArtResolved { key, url });
+                            });
+                    }
                 }
                 let title = if song.title.trim().is_empty() { i18n::t("Unknown title").to_string() } else { song.title.clone() };
                 let artist = if song.artist.trim().is_empty() { i18n::t("Unknown artist").to_string() } else { song.artist.clone() };
@@ -4288,10 +4737,12 @@ impl App {
             }
         }
         // Cover art can still be downloading when a detail page opens. Route
-        // it through the shared image cache so retries/cooldowns are bounded
-        // and the request cannot stay pending forever; the next frame picks
-        // up the landed cover and computes the tint.
-        let _ = self.images.cover(ctx, &cover_id, 340.0);
+        // it through the shared image cache so retries/cooldowns/pending
+        // expiry are bounded and the request cannot stay pending forever; the
+        // next frame picks up the landed cover and computes the tint.
+        if !self.cfg.offline_mode {
+            let _ = self.images.cover(ctx, &cover_id, 340.0);
+        }
         None
     }
 
@@ -4860,5 +5311,72 @@ mod tests {
                 "missing Russian translation for {key:?}"
             );
         }
+    }
+
+    #[test]
+    fn lastfm_ping_rejects_unreadable_or_empty_responses() {
+        for body in ["not json", "{}", "null"] {
+            let note = parse_lastfm_ping(reqwest::StatusCode::OK, body, "listener");
+            assert_eq!(note.level, NoteLevel::Error, "{body}");
+            assert_eq!(note.scope, NoteScope::LastFm);
+        }
+        let note = parse_lastfm_ping(
+            reqwest::StatusCode::OK,
+            r#"{"user":{"name":"listener","playcount":"42"}}"#,
+            "fallback",
+        );
+        assert_eq!(note.level, NoteLevel::Success);
+        assert!(note.text.contains("listener"), "{}", note.text);
+        assert!(note.text.contains("42"), "{}", note.text);
+        let note = parse_lastfm_ping(
+            reqwest::StatusCode::OK,
+            r#"{"error":6,"message":"User not found"}"#,
+            "listener",
+        );
+        assert_eq!(note.level, NoteLevel::Error);
+        assert!(note.text.contains("User not found"), "{}", note.text);
+    }
+
+    #[test]
+    fn stale_lyrics_responses_are_rejected() {
+        assert!(response_is_current(2, 2, "track-a", "track-a"));
+        assert!(!response_is_current(1, 2, "track-a", "track-a"));
+        assert!(!response_is_current(2, 2, "track-a", "track-b"));
+    }
+
+    #[test]
+    fn radar_retry_policy_skips_client_errors_and_caps_backoff() {
+        assert!(radar_retry_delay(0, &RadarFetchError::Network).is_some());
+        assert!(radar_retry_delay(1, &RadarFetchError::Network).is_none());
+        assert!(
+            radar_retry_delay(0, &RadarFetchError::Status { code: 500, retry_after: None })
+                .is_some()
+        );
+        assert!(
+            radar_retry_delay(0, &RadarFetchError::Status { code: 429, retry_after: None })
+                .is_none()
+        );
+        assert!(
+            radar_retry_delay(0, &RadarFetchError::Status { code: 404, retry_after: None })
+                .is_none()
+        );
+        assert!(radar_retry_delay(0, &RadarFetchError::Decode).is_none());
+        assert_eq!(parse_retry_after(Some("120")), Some(RADAR_BACKOFF_CAP));
+        assert_eq!(parse_retry_after(Some("5")), Some(Duration::from_secs(5)));
+        assert_eq!(parse_retry_after(Some("soon")), None);
+    }
+
+    #[test]
+    fn radar_breaker_opens_after_consecutive_failures() {
+        let breaker = RadarBreaker::new(3);
+        breaker.record_failure();
+        breaker.record_failure();
+        assert!(!breaker.is_open());
+        breaker.record_success();
+        breaker.record_failure();
+        breaker.record_failure();
+        assert!(!breaker.is_open());
+        breaker.record_failure();
+        assert!(breaker.is_open());
     }
 }
