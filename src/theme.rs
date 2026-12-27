@@ -28,9 +28,10 @@ pub struct Theme {
     pub track_bg: Color32,
 }
 
-/// Display/heading family: Vavin for every glyph it supports, with
-/// Aurora Garamond (a Cyrillic-condensed EB Garamond derivative) as the
-/// per-glyph fallback (e.g. Cyrillic) and Go as the last resort.
+/// Display/heading family: Vavin for every glyph it supports. Oranienbaum
+/// supplies Cyrillic glyphs with a matching high-contrast display style and
+/// x-height; Aurora Garamond (condensed EB Garamond) covers any remaining
+/// extended Cyrillic glyphs, with Go as the last resort.
 pub fn heading_family() -> FontFamily { FontFamily::Name(Arc::from("heading")) }
 pub fn bold_family() -> FontFamily { FontFamily::Name(Arc::from("bold")) }
 
@@ -76,6 +77,14 @@ pub fn install_fonts(ctx: &egui::Context) {
         fonts.font_data.insert("go_bold".into(), Arc::new(FontData::from_static(go_bold)));
     }
     let heading = FontFamily::Name(Arc::from("heading"));
+    let oranienbaum = if let Some(bytes) = crate::assets::asset_bytes("fonts/Oranienbaum-Regular.ttf") {
+        fonts
+            .font_data
+            .insert("oranienbaum".into(), Arc::new(FontData::from_static(bytes)));
+        true
+    } else {
+        false
+    };
     let aurora_garamond =
         if let Some(bytes) = crate::assets::asset_bytes("fonts/AuroraGaramond.ttf") {
             fonts.font_data.insert(
@@ -87,6 +96,9 @@ pub fn install_fonts(ctx: &egui::Context) {
             false
         };
     let mut heading_chain = vec!["vavin_reg".into()];
+    if oranienbaum {
+        heading_chain.push("oranienbaum".into());
+    }
     if aurora_garamond {
         heading_chain.push("aurora_garamond".into());
     }
