@@ -558,6 +558,9 @@ const WINDOW_MOVE_POLL_MS: u64 = 80;
 /// pausing ambient animation then avoids continuously queueing extra frames
 /// (and blocking presents) inside the native move loop.
 pub fn window_geometry_changing(ctx: &egui::Context) -> bool {
+    if crate::platform::window_move_in_progress() {
+        return true;
+    }
     let (rect, time) = ctx.input(|i| {
         let vp = i.viewport();
         (vp.outer_rect.or(vp.inner_rect), i.time)
@@ -584,6 +587,7 @@ fn draw_glow(ui: &mut egui::Ui, rect: Rect, cfg: &Config) {
     let t = ui.input(|i| i.time) as f64;
     let motion = cfg.motion.trim().to_ascii_lowercase();
     let reduced = motion == "reduced" || motion == "off";
+    let active_move = crate::platform::window_move_in_progress();
     let moving = window_geometry_changing(ui.ctx());
     let animate = !reduced && !moving;
     let target_step = if reduced {
@@ -629,7 +633,7 @@ fn draw_glow(ui: &mut egui::Ui, rect: Rect, cfg: &Config) {
         // display refresh rate. A delayed repaint here (it used to be 1/30 s)
         // throttled every animation and interaction in the whole app to ~30 fps.
         ui.ctx().request_repaint();
-    } else if moving {
+    } else if moving && !active_move {
         // Wait for the move to settle, then resume the animated backdrop.
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(WINDOW_MOVE_POLL_MS));

@@ -159,8 +159,13 @@ impl DebugHud {
                 });
             });
         // Keep the HUD live while it is open, even on light/reduced-motion pages,
-        // but do not add immediate repaints inside a native window move loop.
-        if crate::theme::window_geometry_changing(ctx) {
+        // but do not add repaints inside a native window move loop.
+        let active_move = crate::platform::window_move_in_progress();
+        let changing = crate::theme::window_geometry_changing(ctx);
+        if active_move {
+            // The OS move loop itself drives the window; repaint once when it
+            // exits and the final geometry event arrives.
+        } else if changing {
             ctx.request_repaint_after(Duration::from_millis(80));
         } else {
             ctx.request_repaint();

@@ -227,8 +227,21 @@ pub fn detect_work_areas() -> Vec<WorkArea> {
     use windows_sys::Win32::Graphics::Gdi::{
         EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
     };
-    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    use windows_sys::Win32::UI::HiDpi::{
+        GetDpiForMonitor, SetProcessDpiAwareness, SetProcessDpiAwarenessContext,
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
+        PROCESS_PER_MONITOR_DPI_AWARE,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
+
+    // Winit enables DPI awareness later when it creates the event loop. Make
+    // sure monitor rectangles are queried in physical pixels now, before the
+    // per-monitor scale factor converts them back to logical units.
+    unsafe {
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
+            let _ = SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE);
+        }
+    }
 
     unsafe extern "system" fn enum_monitor(
         monitor: HMONITOR,
