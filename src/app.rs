@@ -45,6 +45,149 @@ struct LibraryCacheRef<'a> {
 
 fn smooth01(t: f32) -> f32 { let t = t.clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) }
 
+/// Number of automatic reconnect attempts after an initial connection failure.
+/// After the last attempt the error stays visible with a manual Retry button.
+const MAX_AUTO_RECONNECT_ATTEMPTS: u32 = 5;
+/// Safety net for a ping that never reports back (the HTTP client itself times
+/// out at 30s, but this also covers thread panics and stale requests).
+const CONNECT_STALL_TIMEOUT: Duration = Duration::from_secs(45);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConnectFailureKind {
+    InvalidUrl,
+    Timeout,
+    Certificate,
+    NotFound,
+    Auth,
+    Unreachable,
+    InvalidResponse,
+    Other,
+}
+
+fn classify_connect_error(raw: &str) -> ConnectFailureKind {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return ConnectFailureKind::Other;
+    }
+    if s.contains("empty server url")
+        || s.contains("invalid url")
+        || s.contains("relative url")
+        || s.contains("builder error")
+        || s.contains("invalid port")
+    {
+        ConnectFailureKind::InvalidUrl
+    } else if s.contains("timed out") || s.contains("timeout") || s.contains("deadline exceeded") {
+        ConnectFailureKind::Timeout
+    } else if s.contains("certificate")
+        || s.contains("self-signed")
+        || s.contains("self signed")
+        || s.contains("unknown issuer")
+        || s.contains("ssl")
+        || s.contains("tls")
+        || s.contains("handshake")
+        || s.contains("secure connection")
+    {
+        ConnectFailureKind::Certificate
+    } else if s.contains("failed to lookup")
+        || s.contains("failed to resolve")
+        || s.contains("dns")
+        || s.contains("name or service not known")
+        || s.contains("nodename nor servname")
+        || s.contains("no such host")
+        || s.contains("name resolution")
+        || s.contains("server not found")
+    {
+        ConnectFailureKind::NotFound
+    } else if s.contains("http 401")
+        || s.contains("http 403")
+        || s.contains("unauthorized")
+        || s.contains("forbidden")
+        || s.contains("username or password")
+        || s.contains("authentication")
+        || s.contains("not authorized")
+        || s.contains("code 40")
+        || s.contains("code 41")
+        || s.contains("code 50")
+        || s.contains("invalid password")
+        || s.contains("invalid credentials")
+        || s.contains("sign-in")
+    {
+        ConnectFailureKind::Auth
+    } else if s.contains("connection refused")
+        || s.contains("tcp connect")
+        || s.contains("error sending request")
+        || s.contains("connect error")
+        || s.contains("connection reset")
+        || s.contains("connection closed")
+        || s.contains("broken pipe")
+        || s.contains("unreachable")
+        || s.contains("no route")
+        || s.contains("network")
+        || s.contains("request failed")
+        || s.contains("connect")
+    {
+        ConnectFailureKind::Unreachable
+    } else if s.contains("decode")
+        || s.contains("empty response")
+        || s.contains("invalid json")
+        || s.contains("unexpected")
+        || s.contains("eof")
+    {
+        ConnectFailureKind::InvalidResponse
+    } else {
+        ConnectFailureKind::Other
+    }
+}
+
+fn is_connectivity_failure(raw: &str) -> bool {
+    matches!(
+        classify_connect_error(raw),
+        ConnectFailureKind::Timeout
+            | ConnectFailureKind::Certificate
+            | ConnectFailureKind::NotFound
+            | ConnectFailureKind::Unreachable
+    )
+}
+
+/// Turn raw transport/Subsonic errors into short, actionable localized copy.
+fn friendly_connect_error(raw: &str) -> String {
+    let raw = raw.trim();
+    match classify_connect_error(raw) {
+        ConnectFailureKind::InvalidUrl => i18n::t("Invalid server URL").to_string(),
+        ConnectFailureKind::Timeout => i18n::t("Connection timed out — check the address").to_string(),
+        ConnectFailureKind::Certificate => i18n::t("Server certificate is not trusted — try using http://").to_string(),
+        ConnectFailureKind::NotFound => i18n::t("Server not found — check the address").to_string(),
+        ConnectFailureKind::Auth => i18n::t("Server rejected the connection — check your credentials").to_string(),
+        ConnectFailureKind::Unreachable => i18n::t("Cannot reach server — is it running?").to_string(),
+        ConnectFailureKind::InvalidResponse => i18n::t(
+            "The address answered with something Aura couldn't read. It may be a different app, or a reverse proxy sitting in front of the wrong service.",
+        ).to_string(),
+        ConnectFailureKind::Other => {
+            if raw.is_empty() {
+                i18n::t("The connection failed").to_string()
+            } else {
+                i18n::tf("Connection failed: {}", &[raw])
+            }
+        }
+    }
+}
+
+/// Errors shown in page banners keep non-connection server messages verbatim,
+/// but translate HTTP/transport failures into the same actionable wording.
+fn localize_backend_error(raw: &str) -> String {
+    if classify_connect_error(raw) == ConnectFailureKind::Other {
+        raw.to_string()
+    } else {
+        friendly_connect_error(raw)
+    }
+}
+
+/// Bounded exponential backoff: 2s, 4s, 8s, 16s, 30s (capped).
+fn reconnect_delay(attempt: u32) -> Duration {
+    let exp = attempt.saturating_sub(1).min(4);
+    Duration::from_secs((2u64.saturating_mul(1u64 << exp)).min(30))
+}
+
 /// Page transition timing: 0.2 s total split into a fast fade-out and fade-in.
 const ROUTE_FADE_OUT_SECS: f32 = 0.10;
 const ROUTE_FADE_IN_SECS: f32 = 0.10;
@@ -725,7 +868,10 @@ impl App {
             queue: vec![], queue_pos: 0, shuffle: false, repeat: "off".into(), current_song: None, playing: false, track_loaded: false,
             position_ms: 0, duration_ms: 0, pitch_semitones: 0, pitch_algorithm, lyrics: LyricsState::default(), lyrics_loading_seq: 0, downloads: vec![], download_raw: HashMap::new(), download_cancel: HashMap::new(), mixes: vec![], mixes_ready: false, mixes_loading: false, mixes_nonce: 0, mixes_job_seq: 0,
             wrapped: WrappedState::default(), radar_releases: vec![], radar_loaded: false, radar_loading: false, radar_auto_requested: false, radar_error: String::new(), radar_in_library: HashSet::new(), radar_hidden: HashSet::new(), radar_unfollowed: Vec::new(), lyrics_server_testing: false, lyrics_server_check_ok: false, lyrics_server_check_error: String::new(), radar_track_lists: HashMap::new(), radar_track_loading: HashSet::new(), radar_track_errors: HashMap::new(), radar_store_seq: 0, startup_loaded: false, history_records: vec![], play_history_path: paths.data_dir.join("play-history.json"),
-            images, audio, ui, tx, rx, connect_started: false, initial_connect_done: false, startup_time: Instant::now(), last_save: Instant::now(), config_dirty: false,
+            images, audio, ui, tx, rx, connect_started: false, initial_connect_done: false,
+            connect_generation: 0, connect_attempt: 0, reconnect_at: None, connect_started_at: None,
+            connection_server_id: String::new(), offline_browsing: false,
+            startup_time: Instant::now(), last_save: Instant::now(), config_dirty: false,
             cover_ready_seq: 0, pending_cover_size: CoverSize::Large, is_light: false, theme_synced: false,
             update_release: None, update_downloading: false, update_progress: 0, update_error: String::new(), update_quit_requested: false, tick_last: Instant::now(),
             listen_elapsed: 0.0, listen_last_tick: None, listen_song_id: String::new(), listen_recorded_index: None, listen_recorded_secs: 0, last_eq: [0.0; 5], last_audio_vol: 1.0, bg_tint_cache: HashMap::new(), bg_tint_pending: HashSet::new(), mpris: None, discord: None, last_discord_enabled: false, discord_art_key: String::new(), discord_art_url: String::new(), debug_hud: None, debug_hud_rect: None, crossfade_next: false, splash: crate::splash::SplashState::default(),
@@ -870,17 +1016,242 @@ impl App {
         self.current_server()
     }
 
+    /// Drop everything that belongs to the connected server's library view,
+    /// while keeping local state such as downloads, history and secrets.
+    fn reset_server_data(&mut self) {
+        self.library_albums.clear(); self.library_artists.clear(); self.library_songs.clear();
+        self.library_snapshot = None;
+        self.library_rev = self.library_rev.wrapping_add(1);
+        self.ratings_rev = self.ratings_rev.wrapping_add(1);
+        self.sorted_library_cache = None;
+        self.song_view_cache.clear();
+        self.starred = Starred2::default();
+        self.starred_song_ids.clear(); self.starred_album_ids.clear(); self.starred_artist_ids.clear();
+        self.fav_overrides.clear(); self.album_fav_overrides.clear(); self.artist_fav_overrides.clear(); self.ratings.clear();
+        self.albums_loaded = false; self.songs_loaded = false; self.artists_loaded = false; self.favorites_loaded = false;
+        self.cancel_favorites_refresh();
+        self.prefetch_started = false;
+        self.home = HomeState::default();
+        self.playlists.clear(); self.playlists_loaded = false; self.playlists_loading = false; self.playlists_error.clear();
+        self.detail = DetailState::default();
+        self.search = SearchState::default();
+        self.mixes.clear(); self.mixes_ready = false; self.mixes_loading = false;
+        self.mixes_nonce = self.mixes_nonce.wrapping_add(1);
+        self.mixes_job_seq = self.mixes_job_seq.wrapping_add(1);
+        self.radar_auto_requested = false;
+        self.radar_hidden.clear(); self.radar_unfollowed.clear();
+        self.radar_store_seq = self.radar_store_seq.wrapping_add(1);
+        self.radar_store_data_reset();
+        self.ui.available_genres.clear();
+        self.ui.music_folders.clear();
+    }
+
+    fn radar_store_data_reset(&mut self) {
+        self.radar_releases.clear();
+        self.radar_in_library.clear();
+        self.radar_loaded = false;
+        self.radar_loading = false;
+        self.radar_error.clear();
+        self.radar_track_lists.clear();
+        self.radar_track_loading.clear();
+        self.radar_track_errors.clear();
+    }
+
+    /// Cancel any in-flight connection result and start a fresh attempt.
     fn start_connect(&mut self, server: Server) {
+        self.connect_attempt = 0;
+        self.reconnect_at = None;
+        if !self.connection_server_id.is_empty() && self.connection_server_id != server.id {
+            // The active server changed outside use_server (for example a new
+            // server was saved in Settings). Never show the previous server's
+            // library while the new one is connecting.
+            self.logout_cleanup();
+        }
+        self.start_connect_attempt(server);
+    }
+
+    fn start_connect_attempt(&mut self, server: Server) {
+        self.connect_generation = self.connect_generation.wrapping_add(1);
+        let generation = self.connect_generation;
+        let was_connected = self.connected;
         let client = Arc::new(self.make_client(&server));
         self.client = Some(client.clone());
         self.images.configure(self.paths.clone(), Some(client.clone()));
-        self.connected = false; self.connecting = true; self.connect_error.clear(); self.set_note(String::new());
+        if was_connected {
+            // Refreshing an already open library keeps the shell usable while
+            // the probe runs instead of dropping back to the Welcome screen.
+            self.offline_browsing = true;
+        }
+        self.connected = false;
+        self.connecting = true;
+        self.connect_started_at = Some(Instant::now());
+        self.reconnect_at = None;
+        self.connect_error.clear();
+        self.connection_server_id = server.id.clone();
+        // Results from requests made by the previous generation are ignored,
+        // so clear their loading flags instead of leaving spinners stuck.
+        self.home.loading = false;
+        self.playlists_loading = false;
+        self.search.loading = false;
+        self.detail.loading = false;
+        self.cancel_favorites_refresh();
+        self.set_note(String::new());
         let tx = self.tx.clone();
         let sid = server.id.clone();
         std::thread::spawn(move || {
             let res = client.ping();
-            let _ = tx.send(BackendMsg::PingDone { server_id: sid, result: res });
+            let _ = tx.send(BackendMsg::PingDone { server_id: sid, generation, result: res });
         });
+    }
+
+    fn on_connect_success(&mut self, server_id: String) {
+        self.connected = true;
+        self.connecting = false;
+        self.connect_started_at = None;
+        self.offline_browsing = false;
+        self.connect_error.clear();
+        self.connect_attempt = 0;
+        self.reconnect_at = None;
+        self.connection_server_id = server_id;
+        self.set_note(String::new());
+        self.load_radar_store();
+        self.resume_waiting_downloads();
+        self.load_home();
+        self.load_playlists();
+        self.start_prefetch();
+        self.maybe_auto_refresh_radar();
+    }
+
+    fn on_connect_failure(&mut self, raw: &str) {
+        self.record_connect_failure(friendly_connect_error(raw));
+    }
+
+    fn record_connect_failure(&mut self, message: String) {
+        self.connected = false;
+        self.connecting = false;
+        self.connect_started_at = None;
+        self.client = None;
+        self.images.configure(self.paths.clone(), None);
+        self.connect_error = message.clone();
+        self.connect_attempt = self.connect_attempt.saturating_add(1);
+        if self.connect_attempt < MAX_AUTO_RECONNECT_ATTEMPTS {
+            self.reconnect_at = Some(Instant::now() + reconnect_delay(self.connect_attempt));
+        } else {
+            self.reconnect_at = None;
+        }
+        // Offline Mode with local downloads should land directly in the shell;
+        // otherwise the Welcome screen offers Retry and Open Downloads.
+        if self.cfg.offline_mode && !self.downloads.is_empty() {
+            self.offline_browsing = true;
+        }
+        // Log only the first and final failure so background retries do not
+        // spam the log/notification with identical errors.
+        let should_note = self.connect_attempt == 1
+            || self.connect_attempt == MAX_AUTO_RECONNECT_ATTEMPTS;
+        if should_note && (self.note != message || self.note_level != NoteLevel::Error || self.note_scope != NoteScope::Servers) {
+            self.set_note_error_scoped(message, NoteScope::Servers);
+        }
+    }
+
+    fn retry_connect_attempt(&mut self) {
+        if self.connecting || self.connected {
+            return;
+        }
+        let Some(server) = self.current_server().filter(|s| !s.url.trim().is_empty()) else {
+            self.reconnect_at = None;
+            return;
+        };
+        self.start_connect_attempt(server);
+    }
+
+    /// Manual "Retry" from the Welcome screen or server menu. Resets the
+    /// backoff streak and probes immediately.
+    pub fn retry_connection_now(&mut self) {
+        self.connect_attempt = 0;
+        self.reconnect_at = None;
+        if let Some(server) = self.current_server().filter(|s| !s.url.trim().is_empty()) {
+            self.start_connect(server);
+        }
+    }
+
+    pub fn open_offline_downloads(&mut self) {
+        self.offline_browsing = true;
+        self.route = Route::Downloads;
+        self.section_route = "downloads".into();
+        self.ui.page_route = Route::Downloads;
+        self.ui.route_fade = None;
+        self.history = vec![Route::Downloads];
+        self.history_idx = 0;
+    }
+
+    /// A background request failed with a transport error while we were
+    /// connected. Move into the offline shell and start a bounded reconnect
+    /// instead of leaving the UI pretending to be online.
+    fn handle_background_failure(&mut self, raw: &str) {
+        if self.connected && !self.connecting && is_connectivity_failure(raw) {
+            self.offline_browsing = true;
+            self.connect_attempt = 0;
+            self.reconnect_at = None;
+            if let Some(server) = self.current_server().filter(|s| !s.url.trim().is_empty()) {
+                self.start_connect_attempt(server);
+            } else {
+                self.record_connect_failure(friendly_connect_error(raw));
+            }
+            self.set_note_error_scoped(i18n::t("Connection lost — reconnecting…").to_string(), NoteScope::Servers);
+        }
+    }
+
+    /// Called every frame (including while minimized) to advance retries and
+    /// recover from a connection probe that never reported a result.
+    fn poll_connection(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        // Servers can also be removed from the Settings UI directly. If the
+        // last server is gone (or the active id changed without a connect),
+        // drop the now-orphaned connection state instead of showing a stale
+        // "Connecting..." screen forever.
+        if self.cfg.servers.is_empty() && self.cfg.current_server.is_empty()
+            && (self.connected || self.connecting || self.client.is_some() || self.reconnect_at.is_some())
+        {
+            self.logout_cleanup();
+        } else if self.connecting && !self.connection_server_id.is_empty()
+            && self.connection_server_id != self.cfg.current_server
+        {
+            self.connect_generation = self.connect_generation.wrapping_add(1);
+            self.connecting = false;
+            self.connected = false;
+            self.connect_started_at = None;
+            self.reconnect_at = None;
+            self.connect_error.clear();
+            self.client = None;
+            self.images.configure(self.paths.clone(), None);
+        }
+        if self.connecting {
+            if let Some(started) = self.connect_started_at {
+                if now.saturating_duration_since(started) >= CONNECT_STALL_TIMEOUT {
+                    // Invalidate the stalled probe so a late result cannot
+                    // revive an old connection attempt.
+                    self.connect_generation = self.connect_generation.wrapping_add(1);
+                    self.record_connect_failure(i18n::t("Connection timed out — check the address").to_string());
+                }
+            }
+            if self.connecting {
+                let until_retry = self.reconnect_at
+                    .map(|t| t.saturating_duration_since(now))
+                    .unwrap_or(Duration::from_millis(250));
+                ctx.request_repaint_after(until_retry.min(Duration::from_millis(250)));
+            }
+        }
+        if !self.connected && !self.connecting {
+            if let Some(due) = self.reconnect_at {
+                if now >= due {
+                    self.reconnect_at = None;
+                    self.retry_connect_attempt();
+                } else {
+                    let remaining = due.saturating_duration_since(now);
+                    ctx.request_repaint_after(remaining.min(Duration::from_millis(250)));
+                }
+            }
+        }
     }
 
     /// Returns a page slice of the library sorted by `sort`, caching the sorted
@@ -965,9 +1336,19 @@ impl App {
     }
 
     pub fn load_home(&mut self) {
-        let Some(client) = self.client.clone() else { return; };
+        let Some(client) = self.client.clone() else {
+            if self.offline_browsing || self.cfg.offline_mode {
+                self.home.loading = false;
+                if !self.home.loaded || self.home.error.is_empty() {
+                    self.home.loaded = true;
+                    self.home.error = i18n::t("Aura can't reach your server right now.").to_string();
+                }
+            }
+            return;
+        };
         self.home_seq += 1;
         let seq = self.home_seq;
+        let generation = self.connect_generation;
         self.home.loading = true; self.home.error.clear();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -977,7 +1358,7 @@ impl App {
             let random = client.get_album_list2("random", 12, 0);
             let error = newest.as_ref().err().cloned();
             let _ = tx.send(BackendMsg::HomeLoaded {
-                seq, newest: newest.unwrap_or_default(), recent: recent.unwrap_or_default(), frequent: frequent.unwrap_or_default(), random: random.unwrap_or_default(), error,
+                seq, generation, newest: newest.unwrap_or_default(), recent: recent.unwrap_or_default(), frequent: frequent.unwrap_or_default(), random: random.unwrap_or_default(), error,
             });
         });
     }
@@ -985,11 +1366,12 @@ impl App {
     pub fn load_playlists(&mut self) {
         let Some(client) = self.client.clone() else { return; };
         if self.playlists_loading { return; }
+        let generation = self.connect_generation;
         self.playlists_loading = true; self.playlists_error.clear();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let res = client.get_playlists();
-            let _ = tx.send(BackendMsg::PlaylistsLoaded(res));
+            let _ = tx.send(BackendMsg::PlaylistsLoaded { generation, result: res });
         });
     }
 
@@ -1037,6 +1419,7 @@ impl App {
         let server = client.server().clone();
         self.prefetch_seq += 1;
         let seq = self.prefetch_seq;
+        let generation = self.connect_generation;
         self.prefetch_started = true;
         self.albums_loaded = false; self.songs_loaded = false; self.artists_loaded = false;
         if !preserve_favorites {
@@ -1065,6 +1448,7 @@ impl App {
             let mut known_song_ids: HashSet<String> = HashSet::new();
             let mut snapshot_songs: Vec<Song> = Vec::new();
             let mut snapshot_albums: Vec<Album> = Vec::new();
+            let mut first_error: Option<String> = None;
             if let Ok(bytes) = std::fs::read(&cache_path) {
                 if let Ok(cache) = serde_json::from_slice::<LibraryCache>(&bytes) {
                     let LibraryCache { songs, albums } = cache;
@@ -1085,6 +1469,7 @@ impl App {
                         // and cache serialization.
                         let _ = tx.send(BackendMsg::LibraryCacheLoaded {
                             seq,
+                            generation,
                             songs: songs.clone(),
                             albums: albums.clone(),
                         });
@@ -1093,9 +1478,24 @@ impl App {
                     }
                 }
             }
-            if let Ok(starred) = client.get_starred2() { let _ = tx.send(BackendMsg::StarredLoaded(starred)); } else { let _ = tx.send(BackendMsg::StarredLoaded(Starred2::default())); }
-            if let Ok(artists) = client.get_artists() { let _ = tx.send(BackendMsg::ArtistsLoaded(artists)); }
-            if let Ok(playlists) = client.get_playlists() { let _ = tx.send(BackendMsg::PlaylistsLoaded(Ok(playlists))); }
+            match client.get_starred2() {
+                Ok(starred) => { let _ = tx.send(BackendMsg::StarredLoaded { generation, starred }); }
+                Err(e) => {
+                    if first_error.is_none() { first_error = Some(e); }
+                    let _ = tx.send(BackendMsg::StarredLoaded { generation, starred: Starred2::default() });
+                }
+            }
+            match client.get_artists() {
+                Ok(artists) => { let _ = tx.send(BackendMsg::ArtistsLoaded { generation, artists }); }
+                Err(e) => { if first_error.is_none() { first_error = Some(e); } }
+            }
+            match client.get_playlists() {
+                Ok(playlists) => { let _ = tx.send(BackendMsg::PlaylistsLoaded { generation, result: Ok(playlists) }); }
+                Err(e) => {
+                    if first_error.is_none() { first_error = Some(e.clone()); }
+                    let _ = tx.send(BackendMsg::PlaylistsLoaded { generation, result: Err(e) });
+                }
+            }
             if incremental {
                 let mut known_albums = known_album_counts;
                 let mut known_songs = known_song_ids;
@@ -1105,7 +1505,11 @@ impl App {
                 loop {
                     let albums = match client.get_album_list2_fresh("newest", 500, offset) {
                         Ok(v) if !v.is_empty() => v,
-                        _ => break,
+                        Ok(_) => break,
+                        Err(e) => {
+                            if first_error.is_none() { first_error = Some(e); }
+                            break;
+                        }
                     };
                     let n = albums.len();
                     let mut found_change = false;
@@ -1115,18 +1519,21 @@ impl App {
                             continue;
                         }
                         found_change = true;
-                        if let Ok(aw) = client.get_album_fresh(&album.id) {
-                            let mut meta = aw.album;
-                            if meta.id.is_empty() {
-                                meta = album;
-                            }
-                            known_albums.insert(meta.id.clone(), meta.song_count);
-                            for song in aw.songs {
-                                if song.id.is_empty() || known_songs.insert(song.id.clone()) {
-                                    new_songs.push(song);
+                        match client.get_album_fresh(&album.id) {
+                            Ok(aw) => {
+                                let mut meta = aw.album;
+                                if meta.id.is_empty() {
+                                    meta = album;
                                 }
+                                known_albums.insert(meta.id.clone(), meta.song_count);
+                                for song in aw.songs {
+                                    if song.id.is_empty() || known_songs.insert(song.id.clone()) {
+                                        new_songs.push(song);
+                                    }
+                                }
+                                updated_albums.push(meta);
                             }
-                            updated_albums.push(meta);
+                            Err(e) => { if first_error.is_none() { first_error = Some(e); } }
                         }
                     }
                     if n < 500 || !found_change {
@@ -1153,13 +1560,14 @@ impl App {
                         }
                     }
                     let _ = tx.send(BackendMsg::LibraryDelta {
+                        generation,
                         songs: new_songs,
                         albums: updated_albums,
                     });
                 }
-                let _ = tx.send(BackendMsg::PrefetchAlbumsDone);
+                let _ = tx.send(BackendMsg::PrefetchAlbumsDone { generation });
                 let snapshot = Arc::new(LibrarySnapshot { songs: snapshot_songs, albums: snapshot_albums });
-                let _ = tx.send(BackendMsg::PrefetchSongsDone { complete: true, snapshot });
+                let _ = tx.send(BackendMsg::PrefetchSongsDone { generation, complete: true, snapshot, error: first_error });
             } else {
                 let mut albums_complete = true;
                 let mut offset = 0;
@@ -1168,14 +1576,18 @@ impl App {
                         Ok(mut albums) => {
                             let n = albums.len();
                             snapshot_albums.extend(albums.iter().cloned());
-                            let _ = tx.send(BackendMsg::AlbumsPage(std::mem::take(&mut albums)));
+                            let _ = tx.send(BackendMsg::AlbumsPage { generation, albums: std::mem::take(&mut albums) });
                             if n < 500 { break; }
                             offset += 500;
                         }
-                        Err(_) => { albums_complete = false; break; }
+                        Err(e) => {
+                            albums_complete = false;
+                            if first_error.is_none() { first_error = Some(e); }
+                            break;
+                        }
                     }
                 }
-                let _ = tx.send(BackendMsg::PrefetchAlbumsDone);
+                let _ = tx.send(BackendMsg::PrefetchAlbumsDone { generation });
                 let mut songs_complete = true;
                 let mut offset = 0;
                 loop {
@@ -1183,17 +1595,23 @@ impl App {
                         Ok(mut res) => {
                             let n = res.songs.len();
                             snapshot_songs.extend(res.songs.iter().cloned());
-                            let _ = tx.send(BackendMsg::SongsPage(std::mem::take(&mut res.songs)));
+                            let _ = tx.send(BackendMsg::SongsPage { generation, songs: std::mem::take(&mut res.songs) });
                             if n < 500 { break; }
                             offset += 500;
                         }
-                        Err(_) => { songs_complete = false; break; }
+                        Err(e) => {
+                            songs_complete = false;
+                            if first_error.is_none() { first_error = Some(e); }
+                            break;
+                        }
                     }
                 }
                 let snapshot = Arc::new(LibrarySnapshot { songs: snapshot_songs, albums: snapshot_albums });
                 let _ = tx.send(BackendMsg::PrefetchSongsDone {
+                    generation,
                     complete: albums_complete && songs_complete,
                     snapshot,
+                    error: first_error,
                 });
             }
         });
@@ -1207,24 +1625,26 @@ impl App {
         self.search_seq += 1;
         let seq = self.search_seq;
         if q.is_empty() { self.search.result = SearchResult3::default(); self.search.loading = false; self.search.loaded = false; return; }
-        let Some(client) = self.client.clone() else { self.search.error = "not connected".into(); return; };
+        let Some(client) = self.client.clone() else { self.search.error = i18n::t("not connected").into(); return; };
+        let generation = self.connect_generation;
         self.search.loading = true; self.search.loaded = false; self.search.error.clear();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let res = client.search3(&q, 10, 20, 50);
-            let _ = tx.send(BackendMsg::SearchDone { seq, query: q, result: res });
+            let _ = tx.send(BackendMsg::SearchDone { seq, generation, query: q, result: res });
         });
     }
 
     fn load_detail(&mut self, kind: DetailKind, id: String) {
         self.detail = DetailState { kind: Some(kind.clone()), id: id.clone(), loading: true, ..Default::default() };
         let Some(client) = self.client.clone() else { return; };
+        let generation = self.connect_generation;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             match kind {
-                DetailKind::Album => { let res = client.get_album(&id); let _ = tx.send(BackendMsg::DetailAlbum { id, result: res }); }
-                DetailKind::Artist => { let res = client.get_artist(&id); let _ = tx.send(BackendMsg::DetailArtist { id, result: res }); }
-                DetailKind::Playlist => { let res = client.get_playlist(&id); let _ = tx.send(BackendMsg::DetailPlaylist { id, result: res }); }
+                DetailKind::Album => { let res = client.get_album(&id); let _ = tx.send(BackendMsg::DetailAlbum { generation, id, result: res }); }
+                DetailKind::Artist => { let res = client.get_artist(&id); let _ = tx.send(BackendMsg::DetailArtist { generation, id, result: res }); }
+                DetailKind::Playlist => { let res = client.get_playlist(&id); let _ = tx.send(BackendMsg::DetailPlaylist { generation, id, result: res }); }
             }
         });
     }
@@ -1498,9 +1918,10 @@ impl App {
         if !songs.is_empty() { self.play_list(&songs, 0, false); return; }
         let Some(client) = self.client.clone() else { return; };
         let name = artist.name.clone(); let tx = self.tx.clone();
+        let generation = self.connect_generation;
         std::thread::spawn(move || {
             let res = client.search3(&name, 0, 0, 50).map(|r| r.songs);
-            let _ = tx.send(BackendMsg::PlayArtistLoaded { name, result: res });
+            let _ = tx.send(BackendMsg::PlayArtistLoaded { generation, name, result: res });
         });
     }
     pub fn queue_play_at(&mut self, idx: i32) {
@@ -1548,7 +1969,7 @@ impl App {
             self.audio.play_url_with_fade(song.preview_url.clone(), vec![], None, self.duration_ms, fade_in_ms, keep_old);
         } else if let Some(path) = local_opt {
             self.audio.play_url_with_fade(String::new(), vec![], Some(path), self.duration_ms, fade_in_ms, keep_old);
-        } else if self.cfg.offline_mode {
+        } else if self.cfg.offline_mode || (self.offline_browsing && self.client.is_none()) {
             self.set_note_error(i18n::t("Offline mode: song is not downloaded"));
             self.playing = false;
             self.audio.stop();
@@ -1561,7 +1982,10 @@ impl App {
                 }
                 Err(e) => { self.set_note_error(i18n::tf("Playback error: {}", &[&e])); self.playing = false; }
             }
-        } else { self.playing = false; }
+        } else {
+            self.set_note_error(i18n::t("Playback stopped — server unreachable"));
+            self.playing = false;
+        }
         self.apply_audio_volume();
     }
     pub fn toggle_play(&mut self) {
@@ -1694,9 +2118,10 @@ impl App {
         if let Some(cur) = &mut self.current_song { if cur.id == song.id { cur.starred = if target { "1".into() } else { String::new() }; } }
         if let Some(client) = self.client.clone() {
             let id = song.id.clone(); let tx = self.tx.clone(); let kind = "song".to_string();
+            let generation = self.connect_generation;
             std::thread::spawn(move || {
                 let res = if target { client.star(&id, &kind) } else { client.unstar(&id, &kind) };
-                let _ = tx.send(BackendMsg::FavoriteDone { kind, id, starred: target, result: res });
+                let _ = tx.send(BackendMsg::FavoriteDone { generation, kind, id, starred: target, result: res });
             });
         }
     }
@@ -1721,7 +2146,7 @@ impl App {
             self.starred_album_ids.remove(&album.id);
             self.starred.albums.retain(|a| a.id != album.id);
         }
-        if let Some(client) = self.client.clone() { let id = album.id.clone(); let tx = self.tx.clone(); std::thread::spawn(move || { let res = if target { client.star(&id, "album") } else { client.unstar(&id, "album") }; let _ = tx.send(BackendMsg::FavoriteDone { kind: "album".into(), id, starred: target, result: res }); }); }
+        if let Some(client) = self.client.clone() { let id = album.id.clone(); let tx = self.tx.clone(); let generation = self.connect_generation; std::thread::spawn(move || { let res = if target { client.star(&id, "album") } else { client.unstar(&id, "album") }; let _ = tx.send(BackendMsg::FavoriteDone { generation, kind: "album".into(), id, starred: target, result: res }); }); }
     }
     pub fn toggle_artist_favorite(&mut self, artist: &Artist) {
         let target = !self.is_artist_starred(artist);
@@ -1738,7 +2163,7 @@ impl App {
             self.starred_artist_ids.remove(&artist.id);
             self.starred.artists.retain(|a| a.id != artist.id);
         }
-        if let Some(client) = self.client.clone() { let id = artist.id.clone(); let tx = self.tx.clone(); std::thread::spawn(move || { let res = if target { client.star(&id, "artist") } else { client.unstar(&id, "artist") }; let _ = tx.send(BackendMsg::FavoriteDone { kind: "artist".into(), id, starred: target, result: res }); }); }
+        if let Some(client) = self.client.clone() { let id = artist.id.clone(); let tx = self.tx.clone(); let generation = self.connect_generation; std::thread::spawn(move || { let res = if target { client.star(&id, "artist") } else { client.unstar(&id, "artist") }; let _ = tx.send(BackendMsg::FavoriteDone { generation, kind: "artist".into(), id, starred: target, result: res }); }); }
     }
 
     fn gemini_api_key(&self) -> Option<String> {
@@ -1960,19 +2385,34 @@ impl App {
 
     pub fn refresh_server(&mut self) {
         if let Some(client) = self.client.as_ref() { client.clear_api_cache(); }
-        if let Some(server) = self.current_server() { self.start_connect(server); }
-    }
-    pub fn use_server(&mut self, id: &str) {
-        if let Some(server) = crate::config::activate_server(&mut self.cfg, &mut self.secrets, id) {
-            self.persist_config();
+        if let Some(server) = self.current_server().filter(|s| !s.url.trim().is_empty()) {
             self.start_connect(server);
         }
     }
+    pub fn use_server(&mut self, id: &str) {
+        let previous = self.cfg.current_server.clone();
+        if let Some(server) = crate::config::activate_server(&mut self.cfg, &mut self.secrets, id) {
+            let changed = previous != server.id;
+            self.persist_config();
+            if changed {
+                self.logout_cleanup();
+            }
+            self.start_connect(server);
+        }
+    }
+    /// Settings "Test connection": never changes the live connection state.
     pub fn ping_server(&mut self, id: &str) {
-        let Some(server) = self.cfg.servers.iter().find(|s| s.id == id).cloned() else { return; };
+        let Some(server) = self.cfg.servers.iter().find(|s| s.id == id).cloned() else {
+            self.set_note_error_scoped(i18n::t("Server not found.").to_string(), NoteScope::Servers);
+            return;
+        };
         let client = self.make_client(&server);
         let tx = self.tx.clone(); let sid = id.to_string();
-        std::thread::spawn(move || { let res = client.ping(); let _ = tx.send(BackendMsg::PingDone { server_id: sid, result: res }); });
+        self.set_note_info_scoped(i18n::t("Testing connection…").to_string(), NoteScope::Servers);
+        std::thread::spawn(move || {
+            let res = client.ping();
+            let _ = tx.send(BackendMsg::PingTestDone { server_id: sid, result: res });
+        });
     }
     pub fn save_new_server(&mut self, url: impl Into<String>, user: impl Into<String>, pass: impl Into<String>, friendly: impl Into<String>) {
         let url = url.into();
@@ -2018,24 +2458,26 @@ impl App {
             self.logout_cleanup();
         }
         self.persist_config();
+        if was_current && !self.cfg.current_server.is_empty() {
+            self.refresh_server();
+        }
         self.set_note_success_scoped(i18n::t("Server removed."), NoteScope::Servers);
         Ok(())
     }
     fn logout_cleanup(&mut self) {
-        self.connected = false; self.connecting = false; self.client = None; self.images.configure(self.paths.clone(), None);
+        self.connect_generation = self.connect_generation.wrapping_add(1);
+        self.connected = false; self.connecting = false;
+        self.connect_error.clear();
+        self.connect_attempt = 0; self.reconnect_at = None; self.connect_started_at = None;
+        self.connection_server_id.clear();
+        self.offline_browsing = false;
+        self.client = None; self.images.configure(self.paths.clone(), None);
         self.audio.stop(); self.playing = false; self.current_song = None; self.queue.clear(); self.queue_pos = 0;
-        self.library_albums.clear(); self.library_artists.clear(); self.library_songs.clear(); self.library_snapshot = None; self.library_rev = self.library_rev.wrapping_add(1); self.starred = Starred2::default(); self.starred_song_ids.clear(); self.starred_album_ids.clear(); self.starred_artist_ids.clear(); self.cancel_favorites_refresh();
-        self.mixes_loading = false; self.mixes_job_seq = self.mixes_job_seq.wrapping_add(1);
-        self.home = HomeState::default(); self.playlists.clear(); self.playlists_loaded = false; self.prefetch_started = false;
+        self.reset_server_data();
         self.route = Route::Home; self.history = vec![Route::Home]; self.history_idx = 0; self.ui.route_fade = None;
     }
     pub fn logout(&mut self) {
-        self.connected = false; self.connecting = false; self.client = None; self.images.configure(self.paths.clone(), None);
-        self.audio.stop(); self.playing = false; self.current_song = None; self.queue.clear(); self.queue_pos = 0;
-        self.library_albums.clear(); self.library_artists.clear(); self.library_songs.clear(); self.library_snapshot = None; self.library_rev = self.library_rev.wrapping_add(1); self.starred = Starred2::default(); self.starred_song_ids.clear(); self.starred_album_ids.clear(); self.starred_artist_ids.clear(); self.cancel_favorites_refresh();
-        self.mixes_loading = false; self.mixes_job_seq = self.mixes_job_seq.wrapping_add(1);
-        self.home = HomeState::default(); self.playlists.clear(); self.playlists_loaded = false; self.prefetch_started = false;
-        self.route = Route::Home; self.history = vec![Route::Home]; self.history_idx = 0; self.ui.route_fade = None;
+        self.logout_cleanup();
         self.cfg.current_server.clear(); self.persist_config();
     }
     pub fn ping_lastfm(&mut self) {
@@ -2342,15 +2784,17 @@ impl App {
         }
         let Some(client) = self.client.clone() else { return; };
         let id = album.id.clone(); let tx = self.tx.clone();
+        let generation = self.connect_generation;
         std::thread::spawn(move || {
-            if let Ok(a) = client.get_album(&id) { let _ = tx.send(BackendMsg::DownloadSongs(a.songs)); }
+            if let Ok(a) = client.get_album(&id) { let _ = tx.send(BackendMsg::DownloadSongs { generation, songs: a.songs }); }
         });
     }
     pub fn download_playlist(&mut self, playlist: &Playlist) {
         let Some(client) = self.client.clone() else { return; };
         let id = playlist.id.clone(); let tx = self.tx.clone();
+        let generation = self.connect_generation;
         std::thread::spawn(move || {
-            if let Ok(pl) = client.get_playlist(&id) { let _ = tx.send(BackendMsg::DownloadSongs(pl.entries)); }
+            if let Ok(pl) = client.get_playlist(&id) { let _ = tx.send(BackendMsg::DownloadSongs { generation, songs: pl.entries }); }
         });
     }
     pub fn download_pause(&mut self, id: &str) {
@@ -2915,13 +3359,14 @@ impl App {
         self.radar_track_lists.clear(); self.radar_track_loading.clear(); self.radar_track_errors.clear();
         self.radar_store_seq += 1;
         let seq = self.radar_store_seq;
+        let generation = self.connect_generation;
         let path = self.radar_store_path();
         let tx = self.tx.clone();
         let _ = std::thread::Builder::new()
             .name("aurora-radar-store".into())
             .spawn(move || {
                 let data = load_radar_store_data(&path);
-                let _ = tx.send(BackendMsg::RadarStoreLoaded { seq, data });
+                let _ = tx.send(BackendMsg::RadarStoreLoaded { seq, generation, data });
             });
     }
 
@@ -2962,6 +3407,7 @@ impl App {
         self.radar_loading = true;
         self.radar_error.clear();
         let tx = self.tx.clone();
+        let generation = self.connect_generation;
         let songs = self.library_songs.clone();
         let albums = self.library_albums.clone();
         let records = self.history_records.clone();
@@ -2970,7 +3416,7 @@ impl App {
         let previous = self.radar_releases.clone();
         std::thread::spawn(move || {
             let result = fetch_radar_releases(&songs, &albums, &records, &hidden, &unfollowed, &previous);
-            let _ = tx.send(BackendMsg::RadarRefreshDone { result });
+            let _ = tx.send(BackendMsg::RadarRefreshDone { generation, result });
         });
     }
 
@@ -3023,11 +3469,13 @@ impl App {
                     self.startup_loaded = true;
                 }
                 BackendMsg::MprisStarted(server) => { self.mpris = server; }
-                BackendMsg::RadarStoreLoaded { seq, data } => {
-                    if seq == self.radar_store_seq { self.apply_radar_store(data); }
+                BackendMsg::RadarStoreLoaded { seq, generation, data } => {
+                    if generation == self.connect_generation && seq == self.radar_store_seq {
+                        self.apply_radar_store(data);
+                    }
                 }
-                BackendMsg::LibraryCacheLoaded { seq, songs, albums } => {
-                    if seq == self.prefetch_seq {
+                BackendMsg::LibraryCacheLoaded { seq, generation, songs, albums } => {
+                    if generation == self.connect_generation && seq == self.prefetch_seq {
                         self.library_songs = songs;
                         self.library_albums = albums;
                         self.songs_loaded = !self.library_songs.is_empty();
@@ -3035,32 +3483,41 @@ impl App {
                         self.library_rev = self.library_rev.wrapping_add(1);
                     }
                 }
-                BackendMsg::PingDone { server_id, result } => {
-                    if self.cfg.current_server == server_id || self.cfg.current_server.is_empty() {
+                BackendMsg::PingDone { server_id, generation, result } => {
+                    let is_current = !self.cfg.current_server.is_empty()
+                        && self.cfg.current_server == server_id
+                        && generation == self.connect_generation;
+                    if is_current {
                         match result {
-                            Ok(()) => {
-                                self.connected = true; self.connecting = false; self.connect_error.clear(); self.set_note(String::new());
-                                self.load_radar_store();
-                                self.resume_waiting_downloads();
-                                self.load_home(); self.load_playlists(); self.start_prefetch();
-                                self.maybe_auto_refresh_radar();
-                            }
-                            Err(e) => { self.connected = false; self.connecting = false; self.connect_error = e.clone(); self.set_note_error_scoped(e, NoteScope::Servers); }
+                            Ok(()) => self.on_connect_success(server_id),
+                            Err(e) => self.on_connect_failure(&e),
                         }
-                    } else {
-                        match result {
-                            Ok(()) => self.set_note_success_scoped(i18n::t("Server ping OK."), NoteScope::Servers),
-                            Err(e) => self.set_note_error_scoped(i18n::tf("Server ping failed: {}", &[&e]), NoteScope::Servers),
+                    }
+                    // Stale pings from an old server or generation are dropped.
+                }
+                BackendMsg::PingTestDone { server_id: _, result } => {
+                    match result {
+                        Ok(()) => self.set_note_success_scoped(i18n::t("Server ping OK.").to_string(), NoteScope::Servers),
+                        Err(e) => {
+                            let msg = friendly_connect_error(&e);
+                            self.set_note_error_scoped(i18n::tf("Server ping failed: {}", &[&msg]), NoteScope::Servers);
                         }
                     }
                 }
-                BackendMsg::HomeLoaded { seq, newest, recent, frequent, random, error } => {
-                    if seq == self.home_seq {
+                BackendMsg::HomeLoaded { seq, generation, newest, recent, frequent, random, error } => {
+                    if generation == self.connect_generation && seq == self.home_seq {
                         self.home.loading = false; self.home.loaded = true; self.home.newest = newest; self.home.recent = recent; self.home.frequent = frequent; self.home.random = random;
-                        self.home.error = error.unwrap_or_default();
+                        if let Some(raw) = error {
+                            self.home.error = localize_backend_error(&raw);
+                            self.handle_background_failure(&raw);
+                        } else {
+                            self.home.error.clear();
+                        }
                     }
                 }
-                BackendMsg::StarredLoaded(s) => { self.apply_starred(s); }
+                BackendMsg::StarredLoaded { generation, starred } => {
+                    if generation == self.connect_generation { self.apply_starred(starred); }
+                }
                 BackendMsg::StarredRefreshed { seq, rev, result } => {
                     if self.favorites_refresh_active == Some(seq) {
                         self.favorites_refresh_active = None;
@@ -3071,42 +3528,68 @@ impl App {
                         }
                     }
                 }
-                BackendMsg::ArtistsLoaded(a) => { self.library_artists = a; self.artists_loaded = true; }
-                BackendMsg::PlaylistsLoaded(res) => {
-                    self.playlists_loading = false;
-                    match res { Ok(p) => { self.playlists = p; self.playlists_loaded = true; self.playlists_error.clear(); }, Err(e) => { self.playlists_error = e; } }
+                BackendMsg::ArtistsLoaded { generation, artists } => {
+                    if generation == self.connect_generation {
+                        self.library_artists = artists;
+                        self.artists_loaded = true;
+                    }
                 }
-                BackendMsg::AlbumsPage(mut a) => { self.library_albums.append(&mut a); }
-                BackendMsg::LibraryDelta { songs, albums } => {
-                    for album in albums {
-                        if !album.id.is_empty() {
-                            if let Some(existing) = self.library_albums.iter_mut().find(|a| a.id == album.id) {
-                                *existing = album;
-                                continue;
+                BackendMsg::PlaylistsLoaded { generation, result } => {
+                    if generation == self.connect_generation {
+                        self.playlists_loading = false;
+                        match result {
+                            Ok(p) => { self.playlists = p; self.playlists_loaded = true; self.playlists_error.clear(); },
+                            Err(raw) => {
+                                self.playlists_error = localize_backend_error(&raw);
+                                self.handle_background_failure(&raw);
                             }
                         }
-                        self.library_albums.push(album);
                     }
-                    let mut known: HashSet<String> = self.library_songs.iter().map(|s| s.id.clone()).filter(|id| !id.is_empty()).collect();
-                    for song in songs {
-                        if song.id.is_empty() || known.insert(song.id.clone()) {
-                            self.library_songs.push(song);
+                }
+                BackendMsg::AlbumsPage { generation, mut albums } => {
+                    if generation == self.connect_generation { self.library_albums.append(&mut albums); }
+                }
+                BackendMsg::LibraryDelta { generation, songs, albums } => {
+                    if generation == self.connect_generation {
+                        for album in albums {
+                            if !album.id.is_empty() {
+                                if let Some(existing) = self.library_albums.iter_mut().find(|a| a.id == album.id) {
+                                    *existing = album;
+                                    continue;
+                                }
+                            }
+                            self.library_albums.push(album);
                         }
+                        let mut known: HashSet<String> = self.library_songs.iter().map(|s| s.id.clone()).filter(|id| !id.is_empty()).collect();
+                        for song in songs {
+                            if song.id.is_empty() || known.insert(song.id.clone()) {
+                                self.library_songs.push(song);
+                            }
+                        }
+                        self.library_rev = self.library_rev.wrapping_add(1);
                     }
-                    self.library_rev = self.library_rev.wrapping_add(1);
                 }
-                BackendMsg::PrefetchAlbumsDone => { self.albums_loaded = true; }
-                BackendMsg::SongsPage(mut s) => {
-                    self.library_songs.append(&mut s);
-                    self.library_rev = self.library_rev.wrapping_add(1);
+                BackendMsg::PrefetchAlbumsDone { generation } => {
+                    if generation == self.connect_generation { self.albums_loaded = true; }
                 }
-                BackendMsg::PrefetchSongsDone { complete, snapshot } => {
-                    self.songs_loaded = true;
-                    self.library_snapshot = Some(snapshot.clone());
-                    self.mixes_loading = false;
-                    self.generate_mixes();
-                    if complete {
-                        self.save_library_cache(snapshot);
+                BackendMsg::SongsPage { generation, mut songs } => {
+                    if generation == self.connect_generation {
+                        self.library_songs.append(&mut songs);
+                        self.library_rev = self.library_rev.wrapping_add(1);
+                    }
+                }
+                BackendMsg::PrefetchSongsDone { generation, complete, snapshot, error } => {
+                    if generation == self.connect_generation {
+                        self.songs_loaded = true;
+                        self.library_snapshot = Some(snapshot.clone());
+                        self.mixes_loading = false;
+                        self.generate_mixes();
+                        if complete {
+                            self.save_library_cache(snapshot);
+                        }
+                        if let Some(raw) = error {
+                            self.handle_background_failure(&raw);
+                        }
                     }
                 }
                 BackendMsg::MixesGenerated { seq, nonce, mixes } => {
@@ -3116,26 +3599,49 @@ impl App {
                         self.mixes_loading = false;
                     }
                 }
-                BackendMsg::SearchDone { seq, query, result } => {
-                    if seq == self.search_seq && query == self.search.query {
+                BackendMsg::SearchDone { seq, generation, query, result } => {
+                    if generation == self.connect_generation && seq == self.search_seq && query == self.search.query {
                         self.search.loading = false; self.search.loaded = true;
-                        match result { Ok(r) => { self.search.result = r; self.search.error.clear(); }, Err(e) => { self.search.error = e; } }
+                        match result {
+                            Ok(r) => { self.search.result = r; self.search.error.clear(); },
+                            Err(raw) => {
+                                self.search.error = localize_backend_error(&raw);
+                                self.handle_background_failure(&raw);
+                            }
+                        }
                     }
                 }
-                BackendMsg::DetailAlbum { id, result } => {
-                    if self.detail.id == id { self.detail.loading = false; match result { Ok(a) => self.detail.album = Some(a), Err(e) => self.detail.error = e } }
+                BackendMsg::DetailAlbum { generation, id, result } => {
+                    if generation == self.connect_generation && self.detail.id == id {
+                        self.detail.loading = false;
+                        match result { Ok(a) => self.detail.album = Some(a), Err(raw) => { self.detail.error = localize_backend_error(&raw); self.handle_background_failure(&raw); } }
+                    }
                 }
-                BackendMsg::DetailArtist { id, result } => {
-                    if self.detail.id == id { self.detail.loading = false; match result { Ok(a) => self.detail.artist = Some(a), Err(e) => self.detail.error = e } }
+                BackendMsg::DetailArtist { generation, id, result } => {
+                    if generation == self.connect_generation && self.detail.id == id {
+                        self.detail.loading = false;
+                        match result { Ok(a) => self.detail.artist = Some(a), Err(raw) => { self.detail.error = localize_backend_error(&raw); self.handle_background_failure(&raw); } }
+                    }
                 }
-                BackendMsg::DetailPlaylist { id, result } => {
-                    if self.detail.id == id { self.detail.loading = false; match result { Ok(p) => self.detail.playlist = Some(p), Err(e) => self.detail.error = e } }
+                BackendMsg::DetailPlaylist { generation, id, result } => {
+                    if generation == self.connect_generation && self.detail.id == id {
+                        self.detail.loading = false;
+                        match result { Ok(p) => self.detail.playlist = Some(p), Err(raw) => { self.detail.error = localize_backend_error(&raw); self.handle_background_failure(&raw); } }
+                    }
                 }
                 BackendMsg::PlayAlbumLoaded { result, shuffle, .. } => {
                     if let Ok(a) = result { self.play_list(&a.songs, 0, shuffle); }
                 }
-                BackendMsg::PlayArtistLoaded { result, .. } => {
-                    if let Ok(songs) = result { self.play_list(&songs, 0, false); } else if let Err(e) = result { self.set_note_error(e); }
+                BackendMsg::PlayArtistLoaded { generation, result, .. } => {
+                    if generation == self.connect_generation {
+                        match result {
+                            Ok(songs) => self.play_list(&songs, 0, false),
+                            Err(raw) => {
+                                self.set_note_error(localize_backend_error(&raw));
+                                self.handle_background_failure(&raw);
+                            }
+                        }
+                    }
                 }
                 BackendMsg::LyricsDone { track_key, result } => {
                     if self.lyrics.track_key == track_key {
@@ -3218,17 +3724,24 @@ impl App {
                     }
                 }
                 BackendMsg::PlaylistMutation { note, refresh } => { self.apply_status_note(note); if refresh { self.load_playlists(); } }
-                BackendMsg::FavoriteDone { kind, id, starred, result } => {
-                    match result {
-                        Ok(()) => self.schedule_favorites_refresh(),
-                        Err(e) => {
-                            self.set_note_error(i18n::tf("Could not update favorite: {}", &[&e]));
-                            match kind.as_str() { "song" => { self.fav_overrides.insert(id, !starred); }, "album" => { self.album_fav_overrides.insert(id, !starred); }, _ => { self.artist_fav_overrides.insert(id, !starred); } }
+                BackendMsg::FavoriteDone { generation, kind, id, starred, result } => {
+                    if generation == self.connect_generation {
+                        match result {
+                            Ok(()) => self.schedule_favorites_refresh(),
+                            Err(raw) => {
+                                self.set_note_error(i18n::tf("Could not update favorite: {}", &[&localize_backend_error(&raw)]));
+                                match kind.as_str() { "song" => { self.fav_overrides.insert(id, !starred); }, "album" => { self.album_fav_overrides.insert(id, !starred); }, _ => { self.artist_fav_overrides.insert(id, !starred); } }
+                                self.handle_background_failure(&raw);
+                            }
                         }
                     }
                 }
-                BackendMsg::GenresLoaded(g) => self.ui.available_genres = g,
-                BackendMsg::MusicFoldersLoaded(f) => self.ui.music_folders = f,
+                BackendMsg::GenresLoaded { generation, genres } => {
+                    if generation == self.connect_generation { self.ui.available_genres = genres; }
+                }
+                BackendMsg::MusicFoldersLoaded { generation, folders } => {
+                    if generation == self.connect_generation { self.ui.music_folders = folders; }
+                }
                 BackendMsg::Note(n) => self.apply_status_note(n),
                 BackendMsg::Audio(ev) => self.handle_audio_event(ev),
                 BackendMsg::TrackStarted { duration_ms } => { self.duration_ms = duration_ms; self.track_loaded = true; }
@@ -3264,7 +3777,7 @@ impl App {
                             Err(e) => {
                                 if st != "paused" && st != "cancelled" {
                                     j.status = "failed".into();
-                                    j.error = e;
+                                    j.error = localize_backend_error(&e);
                                     failed_now = Some(j.error.clone());
                                     changed = true;
                                 }
@@ -3284,8 +3797,10 @@ impl App {
                     }
                     if changed { self.save_downloads_file(); }
                 }
-                BackendMsg::DownloadSongs(songs) => {
-                    for s in songs { self.download_song(&s); }
+                BackendMsg::DownloadSongs { generation, songs } => {
+                    if generation == self.connect_generation {
+                        for s in songs { self.download_song(&s); }
+                    }
                 }
                 BackendMsg::UpdateChecked => {}
                 BackendMsg::UpdateCheckDone { result } => {
@@ -3358,22 +3873,24 @@ impl App {
                         Err(e) => { self.lyrics_server_check_ok = false; self.lyrics_server_check_error = e.clone(); self.set_note_error(e); }
                     }
                 }
-                BackendMsg::RadarRefreshDone { result } => {
-                    self.radar_loading = false;
-                    match result {
-                        Ok((releases, in_library)) => {
-                            self.radar_error.clear();
-                            self.radar_loaded = true;
-                            self.radar_in_library = in_library;
-                            self.radar_releases = releases;
-                            if !self.radar_releases.iter().any(|r| r.id == self.ui.radar_release_id) { self.ui.radar_release_id.clear(); }
-                            let fetched = now_rfc3339();
-                            let rels = self.radar_releases.clone();
-                            let inlib = self.radar_in_library.clone();
-                            self.radar_save_store(&rels, &inlib, &fetched);
-                            self.set_note_info(i18n::tf("Radar: {} releases.", &[&self.radar_releases.len().to_string()]));
+                BackendMsg::RadarRefreshDone { generation, result } => {
+                    if generation == self.connect_generation {
+                        self.radar_loading = false;
+                        match result {
+                            Ok((releases, in_library)) => {
+                                self.radar_error.clear();
+                                self.radar_loaded = true;
+                                self.radar_in_library = in_library;
+                                self.radar_releases = releases;
+                                if !self.radar_releases.iter().any(|r| r.id == self.ui.radar_release_id) { self.ui.radar_release_id.clear(); }
+                                let fetched = now_rfc3339();
+                                let rels = self.radar_releases.clone();
+                                let inlib = self.radar_in_library.clone();
+                                self.radar_save_store(&rels, &inlib, &fetched);
+                                self.set_note_info(i18n::tf("Radar: {} releases.", &[&self.radar_releases.len().to_string()]));
+                            }
+                            Err(e) => { self.radar_error = e; }
                         }
-                        Err(e) => { self.radar_error = e; }
                     }
                 }
             }
@@ -3622,12 +4139,19 @@ impl App {
         if self.config_dirty && self.last_save.elapsed() > Duration::from_millis(250) {
             self.flush_config();
         }
+        self.poll_connection(ctx);
         // auto-connect once, but wait for the background startup loader so
         // secrets are available before the first ping.
         if !self.initial_connect_done && self.startup_loaded {
             self.initial_connect_done = true;
             if let Some(server) = self.current_server() {
-                if !server.url.trim().is_empty() { self.start_connect(server); }
+                if !server.url.trim().is_empty() {
+                    if self.cfg.current_server != server.id {
+                        self.cfg.current_server = server.id.clone();
+                        self.persist_config();
+                    }
+                    self.start_connect(server);
+                }
             }
         }
         // Esc closes popups/now playing, or returns to Home when nothing else
@@ -3816,7 +4340,7 @@ impl App {
         else if narrow != self.ui.narrow { self.ui.narrow = narrow; self.ui.sidebar_open = !narrow; }
 
         let content_rect = Rect::from_min_size(screen.min, Vec2::new(w, content_h));
-        if !self.connected {
+        if !self.connected && !self.offline_browsing {
             self.draw_welcome(ui, screen, &theme);
         } else {
             // When the Now Playing overlay fully covers the shell, skip laying
@@ -3991,7 +4515,7 @@ impl App {
             d.insert_temp(id("welcome_friendly"), srv_friendly);
         });
         let title_h = 80.0;
-        let y0 = rect.min.y + (rect.height() - 360.0) * 0.5;
+        let y0 = rect.min.y + (rect.height() - 405.0).max(0.0) * 0.5;
         widgets::paint_text(ui, Rect::from_min_size(Pos2::new(form_x, y0), Vec2::new(form_w, 64.0)), i18n::t("Connect to your server"), widgets::heading_font(47.0), theme.text, egui::Align2::LEFT_TOP, true);
         let fields = [("welcome_url", i18n::t("Server URL"), "https://music.example.com"), ("welcome_user", i18n::t("Username"), ""), ("welcome_pass", i18n::t("Password"), "")];
         let mut fy = y0 + title_h;
@@ -4008,16 +4532,34 @@ impl App {
             ui.data_mut(|d| d.insert_temp(id(key), val));
             fy += 82.0;
         }
+        let warn = Color32::from_rgb(0xFF, 0x9F, 0x0A);
         if self.connecting {
             widgets::paint_text(ui, Rect::from_min_size(Pos2::new(form_x, fy), Vec2::new(form_w, 24.0)), i18n::t("Connecting..."), widgets::font(14.0), theme.text_dim, egui::Align2::LEFT_TOP, false);
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         } else if !self.note.is_empty() || !self.connect_error.is_empty() {
             let err = if !self.connect_error.is_empty() { self.connect_error.clone() } else { self.note.clone() };
-            widgets::paint_text(ui, Rect::from_min_size(Pos2::new(form_x, fy), Vec2::new(form_w, 24.0)), &err, widgets::font(13.0), Color32::from_rgb(0xFF,0x9F,0x0A), egui::Align2::LEFT_TOP, true);
+            widgets::paint_text_wrapped(ui, Rect::from_min_size(Pos2::new(form_x, fy), Vec2::new(form_w, 40.0)), &err, widgets::font(13.0), warn, egui::Align2::LEFT_TOP);
+            if let Some(due) = self.reconnect_at {
+                let secs = due.saturating_duration_since(Instant::now()).as_secs_f64().ceil().max(1.0) as u64;
+                let retry_line = i18n::tf(
+                    "Retrying in {}s (attempt {} of {})",
+                    &[&secs.to_string(), &self.connect_attempt.to_string(), &MAX_AUTO_RECONNECT_ATTEMPTS.to_string()],
+                );
+                widgets::paint_text(ui, Rect::from_min_size(Pos2::new(form_x, fy + 42.0), Vec2::new(form_w, 20.0)), &retry_line, widgets::font(12.0), theme.text_dim, egui::Align2::LEFT_TOP, false);
+                ui.ctx().request_repaint_after(Duration::from_millis(250));
+            } else if !self.connect_error.is_empty() && self.connect_attempt >= MAX_AUTO_RECONNECT_ATTEMPTS {
+                widgets::paint_text(ui, Rect::from_min_size(Pos2::new(form_x, fy + 42.0), Vec2::new(form_w, 20.0)), i18n::t("Check your connection or server, then try again."), widgets::font(12.0), theme.text_dim, egui::Align2::LEFT_TOP, false);
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
+        let has_server = self.current_server().is_some_and(|s| !s.url.trim().is_empty());
+        let has_local = !self.downloads.is_empty() || self.cfg.offline_mode;
+        let mut bx = form_x;
+        let mut by = fy + 64.0;
+        let right_edge = form_x + form_w;
         if !self.connecting {
-            let btn = Rect::from_min_size(Pos2::new(form_x, fy + 30.0), Vec2::new(140.0, 40.0));
-            if widgets::accent_pill_button(ui, btn, i18n::t("Connect"), None, &mut self.images, theme).clicked() {
+            let connect_btn = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(140.0, 40.0));
+            if widgets::accent_pill_button(ui, connect_btn, i18n::t("Connect"), None, &mut self.images, theme).clicked() {
                 let (url, user, pass, friendly) = ui.data_mut(|d| (
                     d.get_temp::<String>(id("welcome_url")).unwrap_or_default(),
                     d.get_temp::<String>(id("welcome_user")).unwrap_or_default(),
@@ -4025,6 +4567,24 @@ impl App {
                     d.get_temp::<String>(id("welcome_friendly")).unwrap_or_default(),
                 ));
                 self.save_new_server(url, user, pass, friendly);
+            }
+            bx += 150.0;
+        }
+        if has_server && !self.connecting {
+            let retry_w = 112.0;
+            if bx + retry_w > right_edge { bx = form_x; by += 48.0; }
+            let retry_btn = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(retry_w, 40.0));
+            if widgets::secondary_button(ui, retry_btn, i18n::t("Retry"), None, &mut self.images, theme).clicked() {
+                self.retry_connection_now();
+            }
+            bx += retry_w + 10.0;
+        }
+        if has_local {
+            let dl_w = 156.0;
+            if bx + dl_w > right_edge { bx = form_x; by += 48.0; }
+            let dl_btn = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(dl_w, 40.0));
+            if widgets::secondary_button(ui, dl_btn, i18n::t("Open Downloads"), None, &mut self.images, theme).clicked() {
+                self.open_offline_downloads();
             }
         }
     }
@@ -4191,3 +4751,81 @@ impl eframe::App for App {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_connection_errors_for_actionable_messages() {
+        assert_eq!(
+            classify_connect_error("subsonic: invalid URL: relative URL without a base"),
+            ConnectFailureKind::InvalidUrl
+        );
+        assert_eq!(
+            classify_connect_error("subsonic: error sending request for url (http://x): operation timed out"),
+            ConnectFailureKind::Timeout
+        );
+        assert_eq!(
+            classify_connect_error("invalid peer certificate: UnknownIssuer"),
+            ConnectFailureKind::Certificate
+        );
+        assert_eq!(
+            classify_connect_error("dns error: failed to lookup address information"),
+            ConnectFailureKind::NotFound
+        );
+        assert_eq!(
+            classify_connect_error("Wrong username or password"),
+            ConnectFailureKind::Auth
+        );
+        assert_eq!(
+            classify_connect_error("subsonic: error sending request for url (http://127.0.0.1:4533/rest/ping): tcp connect error: Connection refused"),
+            ConnectFailureKind::Unreachable
+        );
+        assert_eq!(
+            classify_connect_error("subsonic: decode envelope: expected value"),
+            ConnectFailureKind::InvalidResponse
+        );
+        assert_eq!(classify_connect_error("some odd server error"), ConnectFailureKind::Other);
+
+        for raw in [
+            "operation timed out",
+            "tcp connect error: Connection refused",
+            "dns error: failed to lookup address information",
+            "invalid peer certificate",
+        ] {
+            assert!(is_connectivity_failure(raw), "{raw}");
+        }
+        for raw in ["Wrong username or password", "subsonic: decode envelope: bad", "odd error"] {
+            assert!(!is_connectivity_failure(raw), "{raw}");
+        }
+    }
+
+    #[test]
+    fn reconnect_backoff_is_exponential_and_capped() {
+        assert_eq!(reconnect_delay(1), Duration::from_secs(2));
+        assert_eq!(reconnect_delay(2), Duration::from_secs(4));
+        assert_eq!(reconnect_delay(3), Duration::from_secs(8));
+        assert_eq!(reconnect_delay(4), Duration::from_secs(16));
+        assert_eq!(reconnect_delay(5), Duration::from_secs(30));
+        assert_eq!(reconnect_delay(99), Duration::from_secs(30));
+        assert!(MAX_AUTO_RECONNECT_ATTEMPTS >= 2);
+    }
+
+    #[test]
+    fn new_connection_copy_is_localized() {
+        for key in [
+            "Connection failed: {}",
+            "Connection lost — reconnecting…",
+            "Open Downloads",
+            "Retrying in {}s (attempt {} of {})",
+        ] {
+            assert!(
+                crate::i18n_data::RU
+                    .binary_search_by(|(k, _)| k.as_bytes().cmp(key.as_bytes()))
+                    .is_ok(),
+                "missing Russian translation for {key:?}"
+            );
+        }
+    }
+}
