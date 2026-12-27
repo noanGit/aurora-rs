@@ -1,8 +1,15 @@
-Copyright (c) 2012, Oleg Pospelov (oleg@pospelov.com), Jovanny Lemonad (lemonad@jovanny.ru), with Reserved Font Name 'Oranienbaum'
+Copyright 2026 adrbn (https://github.com/adrbn/vavin),
+with Reserved Font Name "Vavin".
+
+Vavin is a modified version of EB Garamond. The original notices are
+retained below, as required by clause 1 of this licence.
+
+Copyright 2017 The EB Garamond Project Authors (https://github.com/octaviopardo/EBGaramond12)
+Copyright 2025 Deborah Khodanovich (RCS citation glyphs)
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 This license is copied below, and is also available with a FAQ at:
-http://scripts.sil.org/OFL
+https://openfontlicense.org
 
 
 -----------------------------------------------------------

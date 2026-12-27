@@ -28,11 +28,8 @@ pub struct Theme {
     pub track_bg: Color32,
 }
 
-/// Display/heading family: Vavin for every glyph it supports. Aurora
-/// Oranienbaum SemiBold (Oranienbaum condensed to 74% width and emboldened
-/// for Cyrillic) supplies Cyrillic glyphs with matching weight, x-height and
-/// width; Aurora Garamond covers any remaining extended Cyrillic glyphs, with
-/// Go as the last resort.
+/// Display/heading family: the full Vavin Condensed Regular build (Latin,
+/// Greek and Cyrillic), with CJK and Go as glyph fallbacks.
 pub fn heading_family() -> FontFamily { FontFamily::Name(Arc::from("heading")) }
 pub fn bold_family() -> FontFamily { FontFamily::Name(Arc::from("bold")) }
 
@@ -68,7 +65,7 @@ pub fn font_cache_key(ctx: &egui::Context) -> u64 {
 
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
-    if let Some(vavin_reg) = crate::assets::asset_bytes("fonts/VavinCondensed-Regular-Latin.ttf") {
+    if let Some(vavin_reg) = crate::assets::asset_bytes("fonts/VavinCondensed-Regular.ttf") {
         fonts.font_data.insert("vavin_reg".into(), Arc::new(FontData::from_static(vavin_reg)));
     }
     if let Some(go_reg) = crate::assets::asset_bytes("fonts/Go-Regular.ttf") {
@@ -78,33 +75,7 @@ pub fn install_fonts(ctx: &egui::Context) {
         fonts.font_data.insert("go_bold".into(), Arc::new(FontData::from_static(go_bold)));
     }
     let heading = FontFamily::Name(Arc::from("heading"));
-    let oranienbaum = if let Some(bytes) = crate::assets::asset_bytes("fonts/AuroraOranienbaum.ttf") {
-        fonts
-            .font_data
-            .insert("oranienbaum".into(), Arc::new(FontData::from_static(bytes)));
-        true
-    } else {
-        false
-    };
-    let aurora_garamond =
-        if let Some(bytes) = crate::assets::asset_bytes("fonts/AuroraGaramond.ttf") {
-            fonts.font_data.insert(
-                "aurora_garamond".into(),
-                Arc::new(FontData::from_static(bytes)),
-            );
-            true
-        } else {
-            false
-        };
-    let mut heading_chain = vec!["vavin_reg".into()];
-    if oranienbaum {
-        heading_chain.push("oranienbaum".into());
-    }
-    if aurora_garamond {
-        heading_chain.push("aurora_garamond".into());
-    }
-    heading_chain.push("go_reg".into());
-    fonts.families.insert(heading.clone(), heading_chain);
+    fonts.families.insert(heading.clone(), vec!["vavin_reg".into(), "go_reg".into()]);
     fonts.families.insert(bold_family(), vec!["go_bold".into(), "go_reg".into()]);
     if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
         list.clear();
