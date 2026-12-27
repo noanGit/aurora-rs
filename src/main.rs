@@ -64,15 +64,9 @@ fn main() -> eframe::Result {
     let mut wgpu_cfg = eframe::egui_wgpu::WgpuConfiguration::default();
     wgpu_cfg.present_mode = eframe::wgpu::PresentMode::AutoVsync;
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut wgpu_cfg.wgpu_setup {
-        #[cfg(target_os = "windows")]
-        {
-            setup.instance_descriptor.backends =
-                eframe::wgpu::Backends::DX12 | eframe::wgpu::Backends::VULKAN;
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            setup.instance_descriptor.backends = eframe::wgpu::Backends::VULKAN;
-        }
+        // Use Vulkan on every platform, including Windows, so rendering and
+        // presentation never fall back to DirectX/DX12.
+        setup.instance_descriptor.backends = eframe::wgpu::Backends::VULKAN;
         setup.power_preference = eframe::wgpu::PowerPreference::HighPerformance;
     }
     let options = eframe::NativeOptions {
