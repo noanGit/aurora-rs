@@ -163,6 +163,30 @@ impl Default for SplashState {
 }
 
 impl SplashState {
+    /// Splash state used when the launch animation is disabled in settings.
+    /// No workers/textures are created and the splash is already finished.
+    pub fn disabled() -> Self {
+        let now = Instant::now();
+        Self {
+            started: true,
+            start: now,
+            done: true,
+            fading: false,
+            fade_start: now,
+            fade_dur: 0.0,
+            waiting_for_server: false,
+            saw_connecting: false,
+            blobs: Vec::new(),
+            icon: None,
+            asset_rx: None,
+            grain: Vec::new(),
+            grain_w: 0,
+            grain_h: 0,
+            grain_rx: None,
+            grain_failed: false,
+        }
+    }
+
     pub fn update(
         &mut self,
         now: Instant,
@@ -618,4 +642,21 @@ fn split_mix64(state: &mut u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
     z ^ (z >> 31)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabled_splash_is_immediately_done() {
+        let mut splash = SplashState::disabled();
+        let now = Instant::now();
+        assert!(splash.is_done());
+        assert!(!splash.opaque());
+        assert_eq!(splash.opacity(now, false), 0.0);
+        splash.update(now, true, false, true, false);
+        assert!(splash.is_done());
+        assert!(!splash.opaque());
+    }
 }

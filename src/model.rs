@@ -105,6 +105,7 @@ pub struct Config {
     #[serde(default = "default_accent")] pub accent: String,
     #[serde(default = "dark")] pub appearance: String,
     #[serde(default = "standard")] pub motion: String,
+    #[serde(default = "yes")] pub startup_animation_enabled: bool,
     #[serde(default)] pub language: String,
     #[serde(default = "lossless")] pub stream_quality: String,
     #[serde(default = "lossless_bitrate")] pub max_bitrate: i32,
@@ -249,7 +250,7 @@ impl Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            current_server: String::new(), servers: vec![], volume: 1.0, accent: default_accent(), appearance: dark(), motion: standard(), language: crate::i18n::normalize_language_setting("").to_string(), stream_quality: lossless(), max_bitrate: normalize_stream_quality("lossless").1, shuffle: false, repeat: off(), fade_ms: 50, crossfade: false, crossfade_sec: 3, last_queue: vec![], last_track: 0, replay_gain: false, scrobble_enabled: true, scrobble_threshold: 0.5, beta_karaoke_lyrics: true, translate_lyrics: false, lyrics_offset: 0.0, download_quality: high(), offline_mode: false, cache_enabled: true, cache_max_size_mb: 2048, beta_features_enabled: false, debug_overlay_enabled: false, external_service_url: ext_url(), external_service_port: 5030, slskd_username: slskd(), lastfm_username: String::new(), listenbrainz_username: String::new(), wrapped_show_on_home: false, radar_enabled: true, home_title_style: server_style(), home_custom_title: String::new(), show_stats_on_home: true, home_section_order: home_order(), selected_music_folder_ids: vec![], cover_size: large(), mix_preferences: MixPreferences::default(), lyrics_server_enabled: false, lyrics_server_address: String::new(), lyrics_server_user: String::new(), discord_enabled: true, discord_rpc_enabled: true, discord_client_id: String::new(), eq_preset: eq_default(), eq_custom_bands: eq_bands(), window_width: 1440, window_height: 900, window_mode: windowed(), window_x: None, window_y: None, zoom_factor: 1.0, mac_titlebar: false, pitch_algorithm: repitch(),
+            current_server: String::new(), servers: vec![], volume: 1.0, accent: default_accent(), appearance: dark(), motion: standard(), startup_animation_enabled: true, language: crate::i18n::normalize_language_setting("").to_string(), stream_quality: lossless(), max_bitrate: normalize_stream_quality("lossless").1, shuffle: false, repeat: off(), fade_ms: 50, crossfade: false, crossfade_sec: 3, last_queue: vec![], last_track: 0, replay_gain: false, scrobble_enabled: true, scrobble_threshold: 0.5, beta_karaoke_lyrics: true, translate_lyrics: false, lyrics_offset: 0.0, download_quality: high(), offline_mode: false, cache_enabled: true, cache_max_size_mb: 2048, beta_features_enabled: false, debug_overlay_enabled: false, external_service_url: ext_url(), external_service_port: 5030, slskd_username: slskd(), lastfm_username: String::new(), listenbrainz_username: String::new(), wrapped_show_on_home: false, radar_enabled: true, home_title_style: server_style(), home_custom_title: String::new(), show_stats_on_home: true, home_section_order: home_order(), selected_music_folder_ids: vec![], cover_size: large(), mix_preferences: MixPreferences::default(), lyrics_server_enabled: false, lyrics_server_address: String::new(), lyrics_server_user: String::new(), discord_enabled: true, discord_rpc_enabled: true, discord_client_id: String::new(), eq_preset: eq_default(), eq_custom_bands: eq_bands(), window_width: 1440, window_height: 900, window_mode: windowed(), window_x: None, window_y: None, zoom_factor: 1.0, mac_titlebar: false, pitch_algorithm: repitch(),
         }
     }
 }
@@ -720,6 +721,18 @@ mod tests {
     fn default_config_language_is_canonical() {
         assert_eq!(Config::default().language, "system");
         assert!(Config::default().discord_rpc_enabled);
+    }
+
+    #[test]
+    fn startup_animation_defaults_on_and_roundtrips() {
+        assert!(Config::default().startup_animation_enabled);
+        let legacy: Config = serde_json::from_str("{}").expect("legacy config without field");
+        assert!(legacy.startup_animation_enabled);
+        let mut cfg = Config::default();
+        cfg.startup_animation_enabled = false;
+        let raw = serde_json::to_string(&cfg).unwrap();
+        let restored: Config = serde_json::from_str(&raw).unwrap();
+        assert!(!restored.startup_animation_enabled);
     }
 
     #[test]

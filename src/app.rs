@@ -1045,6 +1045,11 @@ impl App {
             1.0
         };
         let narrow = (cfg.window_width as f32 / zoom) < 1000.0;
+        let splash = if cfg.startup_animation_enabled {
+            crate::splash::SplashState::default()
+        } else {
+            crate::splash::SplashState::disabled()
+        };
         let mut ui = UiState::new(!narrow);
         {
             use chrono::Datelike;
@@ -1070,7 +1075,7 @@ impl App {
             startup_time: Instant::now(), last_save: Instant::now(), config_dirty: false,
             cover_ready_seq: 0, pending_cover_size: CoverSize::Large, is_light: false, theme_synced: false,
             update_release: None, update_check_seq: 0, update_downloading: false, update_progress: 0, update_error: String::new(), update_quit_requested: false, tick_last: Instant::now(),
-            listen_elapsed: 0.0, listen_last_tick: None, listen_song_id: String::new(), listen_recorded_index: None, listen_recorded_secs: 0, last_eq: [0.0; 5], last_audio_vol: 1.0, bg_tint_cache: HashMap::new(), mpris: None, discord: None, last_discord_enabled: false, discord_art_key: String::new(), discord_art_url: String::new(), debug_hud: None, debug_hud_rect: None, crossfade_next: false, splash: crate::splash::SplashState::default(),
+            listen_elapsed: 0.0, listen_last_tick: None, listen_song_id: String::new(), listen_recorded_index: None, listen_recorded_secs: 0, last_eq: [0.0; 5], last_audio_vol: 1.0, bg_tint_cache: HashMap::new(), mpris: None, discord: None, last_discord_enabled: false, discord_art_key: String::new(), discord_art_url: String::new(), debug_hud: None, debug_hud_rect: None, crossfade_next: false, splash,
         };
         app.last_audio_vol = app.cfg.volume as f32;
         app.ui.narrow = narrow;

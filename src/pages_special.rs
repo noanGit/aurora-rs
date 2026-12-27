@@ -4014,6 +4014,16 @@ fn pane_appearance(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
                 dirty = true;
             }
         }
+        if toggle_row(
+            ui,
+            "Startup Animation",
+            "Show the Aurora launch animation when the app opens",
+            app.cfg.startup_animation_enabled,
+            theme,
+        ) {
+            app.cfg.startup_animation_enabled = !app.cfg.startup_animation_enabled;
+            dirty = true;
+        }
         #[cfg(target_os = "linux")]
         if toggle_row(
             ui,
