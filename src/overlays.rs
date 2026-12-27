@@ -1092,6 +1092,21 @@ fn np_controls(
                 Vec2::new(sw, 26.0),
             );
             let mut val = (app.cfg.volume as f32).clamp(0.0, 1.0).cbrt();
+            if ui.rect_contains_pointer(slider_rect) {
+                let steps = crate::chrome::wheel_steps(ui);
+                if steps.abs() > 0.001 {
+                    let old_val = val;
+                    val = (val + steps * 0.05).clamp(0.0, 1.0);
+                    if (val - old_val).abs() > 0.0001 {
+                        app.set_volume(val * val * val);
+                    }
+                    // Keep the wheel from moving anything behind the controls.
+                    ui.ctx().input_mut(|i| {
+                        i.raw_scroll_delta = Vec2::ZERO;
+                        i.smooth_scroll_delta = Vec2::ZERO;
+                    });
+                }
+            }
             if let Some(v) = widgets::draw_slider(ui, slider_rect, val, theme, true) {
                 val = v;
                 app.set_volume(val * val * val);

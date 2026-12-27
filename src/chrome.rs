@@ -1302,7 +1302,7 @@ fn artist_line(
     clicked
 }
 
-fn wheel_steps(ui: &Ui) -> f32 {
+pub(crate) fn wheel_steps(ui: &Ui) -> f32 {
     ui.input(|i| {
         let mut steps = 0.0f32;
         for event in &i.raw.events {
