@@ -31,6 +31,12 @@ pub fn load_config(paths: &Paths) -> Config {
         cfg.zoom_factor = 1.0;
     }
     cfg.zoom_factor = cfg.zoom_factor.clamp(0.2, 5.0);
+    cfg.window_mode = crate::window_geometry::normalize_window_mode(&cfg.window_mode).to_string();
+    let geometry = crate::window_geometry::clamp_geometry(
+        crate::window_geometry::WindowGeometry::from_config(&cfg),
+        &[],
+    );
+    geometry.apply_to_config(&mut cfg);
     cfg
 }
 
@@ -148,6 +154,46 @@ mod tests {
             fs::write(&paths.config_file, format!("{{\"language\":\"{raw}\"}}")).unwrap();
             assert_eq!(load_config(&paths).language, expected, "{raw:?}");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_config_normalizes_window_geometry_and_mode() {
+        static CTR: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "aurora-window-config-test-{}-{}",
+            std::process::id(),
+            CTR.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let paths = Paths {
+            config_dir: dir.clone(),
+            data_dir: dir.clone(),
+            cache_dir: dir.clone(),
+            downloads_dir: dir.clone(),
+            lyrics_dir: dir.clone(),
+            cover_dir: dir.clone(),
+            config_file: dir.join("config.json"),
+            secrets_file: dir.join("secrets.json"),
+        };
+        fs::write(
+            &paths.config_file,
+            r#"{"window_width":-5,"window_height":999999,"window_mode":"Minimized","window_x":120,"window_y":80}"#,
+        )
+        .unwrap();
+        let cfg = load_config(&paths);
+        assert_eq!(cfg.window_mode, "windowed");
+        assert_eq!(cfg.window_width, crate::window_geometry::DEFAULT_WINDOW_WIDTH);
+        assert_eq!(cfg.window_height, crate::window_geometry::MAX_WINDOW_DIMENSION);
+        assert_eq!(cfg.window_x, Some(120));
+        assert_eq!(cfg.window_y, Some(80));
+
+        fs::write(&paths.config_file, r#"{"window_width":1200,"window_height":800}"#).unwrap();
+        let cfg = load_config(&paths);
+        assert_eq!(cfg.window_x, None);
+        assert_eq!(cfg.window_y, None);
+        assert_eq!(cfg.window_width, 1200);
+        assert_eq!(cfg.window_height, 800);
         let _ = fs::remove_dir_all(&dir);
     }
 }

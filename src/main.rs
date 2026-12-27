@@ -28,6 +28,7 @@ mod titlebar;
 mod translation;
 mod updater;
 mod widgets;
+mod window_geometry;
 
 use std::sync::Arc;
 
@@ -45,16 +46,25 @@ fn main() -> eframe::Result {
     let debug_hud = std::env::args().skip(1).any(|arg| arg == "--debug");
     let paths = Paths::default_paths();
     paths.ensure();
-    let cfg = config::load_config(&paths);
+    let mut cfg = config::load_config(&paths);
     let initial_zoom = cfg.zoom_factor;
-    let mode = cfg.window_mode.to_lowercase();
+    let mode = window_geometry::normalize_window_mode(&cfg.window_mode);
+    let work_areas = window_geometry::detect_work_areas();
+    let geometry = window_geometry::restore_geometry(&cfg, &work_areas);
+    geometry.apply_to_config(&mut cfg);
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([cfg.window_width.max(800) as f32, cfg.window_height.max(600) as f32])
-        .with_min_inner_size([800.0, 600.0])
+        .with_inner_size([geometry.width as f32, geometry.height as f32])
+        .with_min_inner_size([
+            window_geometry::MIN_WINDOW_WIDTH as f32,
+            window_geometry::MIN_WINDOW_HEIGHT as f32,
+        ])
         .with_maximized(mode == "maximized")
         .with_fullscreen(mode == "fullscreen")
         .with_app_id(model::APP_ID)
         .with_title(model::APP_NAME);
+    if let (Some(x), Some(y)) = (geometry.x, geometry.y) {
+        viewport = viewport.with_position([x as f32, y as f32]);
+    }
     #[cfg(target_os = "linux")]
     {
         // Custom macOS-style title bar hides native decorations; disabling it

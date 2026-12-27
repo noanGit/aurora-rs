@@ -700,7 +700,12 @@ impl App {
         audio.set_volume(cfg.volume as f32);
         let pitch_algorithm = PitchAlgorithm::from_setting(&cfg.pitch_algorithm);
         audio.set_pitch(pitch_algorithm, 0);
-        let narrow = cfg.window_width < 1000;
+        let zoom = if cfg.zoom_factor.is_finite() && cfg.zoom_factor > 0.0 {
+            cfg.zoom_factor
+        } else {
+            1.0
+        };
+        let narrow = (cfg.window_width as f32 / zoom) < 1000.0;
         let mut ui = UiState::new(!narrow);
         {
             use chrono::Datelike;
@@ -3987,6 +3992,89 @@ impl App {
             self.save_new_server(url, user, pass, friendly);
         }
     }
+
+    /// Keep window position, size and mode in sync with config.json. Position
+    /// and size are stored in native logical pixels (egui points * zoom) so
+    /// restoring them does not depend on the UI zoom factor. Minimized frames
+    /// and non-windowed modes never overwrite the last normal window geometry.
+    fn sync_window_geometry(&mut self, ctx: &egui::Context, minimized: bool) {
+        if minimized {
+            return;
+        }
+        let zoom = ctx.zoom_factor();
+        let zoom = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
+        let (inner, outer, max_opt, full_opt, min_opt) = ctx.input(|i| {
+            let vp = i.viewport();
+            (
+                vp.inner_rect,
+                vp.outer_rect,
+                vp.maximized,
+                vp.fullscreen,
+                vp.minimized,
+            )
+        });
+        if min_opt.unwrap_or(false) {
+            return;
+        }
+        if max_opt.is_none() && full_opt.is_none() {
+            return;
+        }
+        let mode = if full_opt.unwrap_or(false) {
+            "fullscreen"
+        } else if max_opt.unwrap_or(false) {
+            "maximized"
+        } else {
+            "windowed"
+        };
+        if self.cfg.window_mode != mode {
+            self.cfg.window_mode = mode.to_string();
+            self.config_dirty = true;
+        }
+        if mode != "windowed" {
+            return;
+        }
+        let inner_rect = inner.filter(|r| {
+            r.width().is_finite()
+                && r.height().is_finite()
+                && r.width() > 0.0
+                && r.height() > 0.0
+        });
+        let size_rect = inner_rect.or_else(|| {
+            // Wayland does not expose window positions in ViewportInfo,
+            // but the viewport area is still known from screen_rect.
+            let rect = ctx.screen_rect();
+            (rect.width().is_finite()
+                && rect.height().is_finite()
+                && rect.width() > 1.0
+                && rect.height() > 1.0)
+                .then_some(rect)
+        });
+        if let Some(r) = size_rect {
+            let w = (r.width() * zoom).round().max(1.0) as i32;
+            let h = (r.height() * zoom).round().max(1.0) as i32;
+            if w != self.cfg.window_width || h != self.cfg.window_height {
+                self.cfg.window_width = w;
+                self.cfg.window_height = h;
+                self.config_dirty = true;
+            }
+        }
+        let position_rect = if cfg!(target_os = "macos") {
+            inner_rect
+        } else {
+            outer
+                .filter(|r| r.min.x.is_finite() && r.min.y.is_finite())
+                .or(inner_rect)
+        };
+        if let Some(r) = position_rect {
+            let x = (r.min.x * zoom).round() as i32;
+            let y = (r.min.y * zoom).round() as i32;
+            if self.cfg.window_x != Some(x) || self.cfg.window_y != Some(y) {
+                self.cfg.window_x = Some(x);
+                self.cfg.window_y = Some(y);
+                self.config_dirty = true;
+            }
+        }
+    }
 }
 
 impl eframe::App for App {
@@ -4043,34 +4131,16 @@ impl eframe::App for App {
             }));
         }
         self.update_misc(ctx, minimized);
+        self.sync_window_geometry(ctx, minimized);
+        // Flush geometry/mode captured above before the process exits on close.
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.flush_config();
+        }
         if minimized {
             return;
         }
-        // Keep window geometry/mode in sync with config.json (debounced via config_dirty).
-        let (inner, max_opt, full_opt) = ctx.input(|i| {
-            let vp = i.viewport();
-            (vp.inner_rect, vp.maximized, vp.fullscreen)
-        });
-        let is_full = full_opt.unwrap_or(false);
-        if full_opt.is_some() || max_opt.is_some() {
-            let mode = if is_full { "fullscreen" } else if max_opt.unwrap_or(false) { "maximized" } else { "windowed" };
-            if self.cfg.window_mode != mode {
-                self.cfg.window_mode = mode.to_string();
-                self.config_dirty = true;
-            }
-            if mode == "windowed" {
-                if let Some(r) = inner {
-                    let w = r.width().round().max(800.0) as i32;
-                    let h = r.height().round().max(600.0) as i32;
-                    if w != self.cfg.window_width || h != self.cfg.window_height {
-                        self.cfg.window_width = w;
-                        self.cfg.window_height = h;
-                        self.config_dirty = true;
-                    }
-                }
-            }
-        }
         if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+            let is_full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!is_full));
         }
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::from_rgb(0x12,0x12,0x12))).show(ctx, |ui| {
