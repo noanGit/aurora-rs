@@ -29,9 +29,10 @@ pub struct Theme {
 }
 
 /// Display/heading family: Vavin for every glyph it supports. Aurora
-/// Oranienbaum (Oranienbaum condensed to 74% width for Cyrillic) supplies
-/// Cyrillic glyphs with matching style, x-height and width; Aurora Garamond
-/// covers any remaining extended Cyrillic glyphs, with Go as the last resort.
+/// Oranienbaum SemiBold (Oranienbaum condensed to 74% width and emboldened
+/// for Cyrillic) supplies Cyrillic glyphs with matching weight, x-height and
+/// width; Aurora Garamond covers any remaining extended Cyrillic glyphs, with
+/// Go as the last resort.
 pub fn heading_family() -> FontFamily { FontFamily::Name(Arc::from("heading")) }
 pub fn bold_family() -> FontFamily { FontFamily::Name(Arc::from("bold")) }
 
