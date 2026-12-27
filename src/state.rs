@@ -560,6 +560,7 @@ pub struct App {
     pub last_discord_enabled: bool,
     pub discord_art_key: String,
     pub discord_art_url: String,
+    pub debug_hud: Option<crate::diag::DebugHud>,
     pub crossfade_next: bool,
     pub splash: crate::splash::SplashState,
 }

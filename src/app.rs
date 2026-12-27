@@ -692,7 +692,7 @@ fn urlencode_query(s: &str) -> String {
 }
 
 impl App {
-    pub fn new(paths: Paths, cfg: Config) -> Self {
+    pub fn new(paths: Paths, cfg: Config, debug_hud: bool) -> Self {
         crate::i18n::init(&cfg.language);
         let (tx, rx) = mpsc::channel();
         let images = ImageCache::new(paths.clone());
@@ -723,7 +723,7 @@ impl App {
             images, audio, ui, tx, rx, connect_started: false, initial_connect_done: false, startup_time: Instant::now(), last_save: Instant::now(), config_dirty: false,
             cover_ready_seq: 0, pending_cover_size: CoverSize::Large, is_light: false, theme_synced: false,
             update_release: None, update_downloading: false, update_progress: 0, update_error: String::new(), update_quit_requested: false, tick_last: Instant::now(),
-            listen_elapsed: 0.0, listen_last_tick: None, listen_song_id: String::new(), listen_recorded_index: None, listen_recorded_secs: 0, last_eq: [0.0; 5], last_audio_vol: 1.0, bg_tint_cache: HashMap::new(), bg_tint_pending: HashSet::new(), mpris: None, discord: None, last_discord_enabled: false, discord_art_key: String::new(), discord_art_url: String::new(), crossfade_next: false, splash: crate::splash::SplashState::default(),
+            listen_elapsed: 0.0, listen_last_tick: None, listen_song_id: String::new(), listen_recorded_index: None, listen_recorded_secs: 0, last_eq: [0.0; 5], last_audio_vol: 1.0, bg_tint_cache: HashMap::new(), bg_tint_pending: HashSet::new(), mpris: None, discord: None, last_discord_enabled: false, discord_art_key: String::new(), discord_art_url: String::new(), debug_hud: debug_hud.then(crate::diag::DebugHud::new), crossfade_next: false, splash: crate::splash::SplashState::default(),
         };
         app.last_audio_vol = app.cfg.volume as f32;
         app.ui.narrow = narrow;
@@ -3970,7 +3970,16 @@ impl App {
 
 impl eframe::App for App {
     fn on_exit(&mut self) { self.flush_config(); }
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if self.debug_hud.is_some() {
+            let adapter = frame.wgpu_render_state().map(|rs| {
+                let info = rs.adapter.get_info();
+                (format!("{:?}", info.backend), info.name)
+            });
+            if let Some(hud) = self.debug_hud.as_mut() {
+                hud.record_frame(adapter.as_ref().map(|(b, n)| (b.as_str(), n.as_str())));
+            }
+        }
         // egui's native zoom (Ctrl+Plus / Ctrl+Minus / Ctrl+0 or pinch) changes
         // zoom_factor between passes; persist it so it survives restarts.
         let zoom = ctx.zoom_factor();
@@ -4028,6 +4037,9 @@ impl eframe::App for App {
         });
         if self.ui.route_fade.is_some() {
             ctx.request_repaint_after(Duration::from_millis(16));
+        }
+        if let Some(hud) = &self.debug_hud {
+            hud.draw(ctx);
         }
     }
 }

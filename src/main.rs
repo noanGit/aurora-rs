@@ -8,6 +8,7 @@ mod assets {
 mod audio;
 mod chrome;
 mod config;
+mod diag;
 mod discord;
 mod discover;
 mod i18n;
@@ -41,6 +42,7 @@ fn window_icon() -> Option<Arc<egui::IconData>> {
 }
 
 fn main() -> eframe::Result {
+    let debug_hud = std::env::args().skip(1).any(|arg| arg == "--debug");
     let paths = Paths::default_paths();
     paths.ensure();
     let cfg = config::load_config(&paths);
@@ -62,7 +64,10 @@ fn main() -> eframe::Result {
     if let Some(icon) = window_icon() { viewport = viewport.with_icon(icon); }
 
     let mut wgpu_cfg = eframe::egui_wgpu::WgpuConfiguration::default();
-    wgpu_cfg.present_mode = eframe::wgpu::PresentMode::AutoVsync;
+    // Explicit FIFO avoids AutoVsync selecting FifoRelaxed, and a single
+    // queued frame keeps input/presentation latency low.
+    wgpu_cfg.present_mode = eframe::wgpu::PresentMode::Fifo;
+    wgpu_cfg.desired_maximum_frame_latency = Some(1);
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut wgpu_cfg.wgpu_setup {
         // Use Vulkan on every platform, including Windows, so rendering and
         // presentation never fall back to DirectX/DX12.
@@ -82,7 +87,7 @@ fn main() -> eframe::Result {
             theme::install_fonts(&cc.egui_ctx);
             // Restore the user's saved egui zoom factor before the first pass.
             cc.egui_ctx.options_mut(|o| o.zoom_factor = initial_zoom);
-            Ok(Box::new(state::App::new(paths, cfg)))
+            Ok(Box::new(state::App::new(paths, cfg, debug_hud)))
         }),
     )
 }
