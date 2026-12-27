@@ -13,10 +13,9 @@ struct ProcessStats {
     vram_bytes: Option<u64>,
 }
 
-/// Height reserved at the top of the shell while the HUD is shown.
-pub const HUD_HEIGHT: f32 = 124.0;
 const HUD_WIDTH: f32 = 420.0;
 const HUD_MARGIN: f32 = 12.0;
+const HUD_TOP: f32 = 6.0;
 
 pub struct DebugHud {
     shared: Arc<Mutex<ProcessStats>>,
@@ -88,19 +87,19 @@ impl DebugHud {
         }
     }
 
-    pub fn draw(&self, ctx: &egui::Context, strip: Rect) {
+    pub fn draw(&self, ctx: &egui::Context, area: Rect) {
         let stats = self
             .shared
             .try_lock()
             .map(|s| s.clone())
             .unwrap_or_default();
-        let box_w = HUD_WIDTH.min((strip.width() - HUD_MARGIN * 2.0).max(0.0));
+        let box_w = HUD_WIDTH.min((area.width() - HUD_MARGIN * 2.0).max(0.0));
         if box_w < 80.0 {
             return;
         }
         let pos = Pos2::new(
-            (strip.right() - HUD_MARGIN - box_w).max(strip.left() + HUD_MARGIN),
-            strip.top() + 4.0,
+            (area.right() - HUD_MARGIN - box_w).max(area.left() + HUD_MARGIN),
+            area.top() + HUD_TOP,
         );
         let text = Color32::from_rgb(0xF2, 0xF2, 0xF4);
         let dim = Color32::from_rgb(0xA9, 0xA9, 0xB2);
@@ -111,8 +110,8 @@ impl DebugHud {
             .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 0x26)))
             .corner_radius(egui::CornerRadius::same(8))
             .inner_margin(egui::Margin::same(10));
-        // The HUD is paint-only: keep it out of hit testing, non-movable and
-        // clipped to its reserved strip so clicks pass through to the shell.
+        // The HUD is paint-only: non-movable and non-interactable so clicks
+        // pass through to the shell underneath.
         egui::Area::new(egui::Id::new("aura_debug_hud"))
             .order(Order::Foreground)
             .fixed_pos(pos)
@@ -120,7 +119,7 @@ impl DebugHud {
             .interactable(false)
             .constrain(false)
             .show(ctx, |ui| {
-                ui.set_clip_rect(strip);
+                ui.set_clip_rect(area);
                 frame.show(ui, |ui| {
                     let inner_w = (box_w - 20.0).max(40.0);
                     ui.set_min_width(inner_w);

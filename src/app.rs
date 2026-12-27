@@ -3806,16 +3806,9 @@ impl App {
             full_screen.max,
         );
         let w = screen.width();
-        // Reserve a strip for the debug HUD so the shell lays out below it;
-        // the non-interactable HUD never covers clickable controls.
-        let hud_h = if self.debug_hud.is_some() {
-            crate::diag::HUD_HEIGHT.min((screen.height() - 80.0).max(0.0))
-        } else {
-            0.0
-        };
-        if hud_h > 0.0 {
-            self.debug_hud_rect = Some(Rect::from_min_size(screen.min, Vec2::new(w, hud_h)));
-            screen.min.y += hud_h;
+        if self.debug_hud.is_some() {
+            // Overlay lives in the top-right corner without shifting layout.
+            self.debug_hud_rect = Some(screen);
         }
         let bar_h = if screen.height() < 620.0 { 94.0 } else { theme::PLAYER_H }.min(screen.height() * 0.25);
         let content_h = (screen.height() - bar_h).max(1.0);
