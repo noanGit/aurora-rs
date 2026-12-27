@@ -21,7 +21,7 @@ const SETTINGS_PANES: &[(&str, &str, &str)] = &[
     ("downloads", "Downloads", "download"),
     ("made", "Made For You", "sparkle"),
     ("lastfm", "Last.fm", "heart"),
-    ("discord", "Discord RPC", "person"),
+    ("discord", "Discord RPC", "discord"),
     ("radar", "Release Radar", "radar"),
     ("appearance", "Appearance", "gear"),
     ("translation", "Lyrics Translation", "search"),
@@ -3827,7 +3827,7 @@ fn pane_discord_rpc(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
         }
         note_block(
             ui,
-            "Show the track you're listening to in Discord. On by default; turning it off keeps listening history and scrobbles on.",
+            "Show the track you're listening to in Discord. Turning it off keeps listening history and scrobbles on.",
             theme.muted,
             12.0,
         );
