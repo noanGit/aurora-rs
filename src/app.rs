@@ -3388,7 +3388,7 @@ impl App {
         }
     }
 
-    fn update_misc(&mut self, ctx: &egui::Context) {
+    fn update_misc(&mut self, ctx: &egui::Context, minimized: bool) {
         // Now Playing transition alpha.
         let now = ctx.input(|i| i.time);
         let dt = (now - self.ui.np_last_time).clamp(0.0, 0.2) as f32;
@@ -3396,7 +3396,9 @@ impl App {
         let target = if self.ui.now_playing_open { 1.0 } else { 0.0 };
         if self.ui.np_alpha < target { self.ui.np_alpha = (self.ui.np_alpha + dt / 0.28).min(1.0); }
         else if self.ui.np_alpha > target { self.ui.np_alpha = (self.ui.np_alpha - dt / 0.28).max(0.0); }
-        if (self.ui.np_alpha - target).abs() > 0.001 { ctx.request_repaint_after(Duration::from_millis(16)); }
+        if !minimized && (self.ui.np_alpha - target).abs() > 0.001 {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
         self.poll_favorites_refresh(ctx);
 
         // Discord Rich Presence is controlled by its own setting and is also
@@ -3567,15 +3569,34 @@ impl App {
                     }
                 }
             }
-            ctx.request_repaint_after(Duration::from_millis(if self.ui.now_playing_open || self.ui.lyrics_open { 16 } else { 50 }));
+            if !minimized {
+                ctx.request_repaint_after(Duration::from_millis(if self.ui.now_playing_open || self.ui.lyrics_open { 16 } else { 50 }));
+            }
         } else {
             self.listen_last_tick = Some(Instant::now());
         }
-        if self.lyrics.loading || self.ui.queue_open || self.ui.now_playing_open && self.playing {
-            ctx.request_repaint_after(Duration::from_millis(100));
-        }
-        if self.connecting || self.home.loading || self.search.loading || self.playlists_loading || self.detail.loading || self.lyrics.loading || self.mixes_loading || self.prefetch_started && !(self.albums_loaded && self.songs_loaded) {
-            ctx.request_repaint_after(Duration::from_millis(100));
+        if !minimized {
+            if self.lyrics.loading || self.ui.queue_open || self.ui.now_playing_open && self.playing {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            if self.connecting || self.home.loading || self.search.loading || self.playlists_loading || self.detail.loading || self.lyrics.loading || self.mixes_loading || self.prefetch_started && !(self.albums_loaded && self.songs_loaded) {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        } else {
+            // While minimized, avoid 60/144 Hz repaint churn (which also thrashes
+            // textures and swapchain resources on Windows), but keep playback
+            // events and pending network/startup work ticking.
+            let busy = self.playing
+                || self.connecting
+                || !self.startup_loaded
+                || self.home.loading
+                || self.search.loading
+                || self.detail.loading
+                || self.lyrics.loading
+                || self.mixes_loading;
+            if busy {
+                ctx.request_repaint_after(Duration::from_millis(300));
+            }
         }
         let eq_now = eq_gains_for(&self.cfg.eq_preset, &self.cfg.eq_custom_bands);
         if eq_now != self.last_eq {
@@ -3971,13 +3992,28 @@ impl App {
 impl eframe::App for App {
     fn on_exit(&mut self) { self.flush_config(); }
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // On Windows a minimized eframe window keeps receiving paint/redraw
+        // work unless the app stops requesting it. Rendering full UI and
+        // replacing glow/backdrop textures while minimized leaked swapchain /
+        // texture memory and burned CPU, so keep only background state alive.
+        let viewport = ctx.input(|i| i.viewport().clone());
+        let minimized = viewport.minimized.unwrap_or(false)
+            || viewport
+                .inner_rect
+                .is_some_and(|r| r.width() <= 0.0 || r.height() <= 0.0);
         if self.debug_hud.is_some() {
-            let adapter = frame.wgpu_render_state().map(|rs| {
-                let info = rs.adapter.get_info();
-                (format!("{:?}", info.backend), info.name)
-            });
-            if let Some(hud) = self.debug_hud.as_mut() {
-                hud.record_frame(adapter.as_ref().map(|(b, n)| (b.as_str(), n.as_str())));
+            if minimized {
+                if let Some(hud) = self.debug_hud.as_mut() {
+                    hud.pause_frame_clock();
+                }
+            } else {
+                let adapter = frame.wgpu_render_state().map(|rs| {
+                    let info = rs.adapter.get_info();
+                    (format!("{:?}", info.backend), info.name)
+                });
+                if let Some(hud) = self.debug_hud.as_mut() {
+                    hud.record_frame(adapter.as_ref().map(|(b, n)| (b.as_str(), n.as_str())));
+                }
             }
         }
         // egui's native zoom (Ctrl+Plus / Ctrl+Minus / Ctrl+0 or pinch) changes
@@ -3992,7 +4028,9 @@ impl eframe::App for App {
         if self.update_quit_requested {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        self.images.poll(ctx);
+        if !minimized {
+            self.images.poll(ctx);
+        }
         let app_light = !self.theme().dark;
         if !self.theme_synced || self.is_light != app_light {
             self.is_light = app_light;
@@ -4004,7 +4042,10 @@ impl eframe::App for App {
                 egui::SystemTheme::Dark
             }));
         }
-        self.update_misc(ctx);
+        self.update_misc(ctx, minimized);
+        if minimized {
+            return;
+        }
         // Keep window geometry/mode in sync with config.json (debounced via config_dirty).
         let (inner, max_opt, full_opt) = ctx.input(|i| {
             let vp = i.viewport();

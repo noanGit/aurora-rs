@@ -559,8 +559,10 @@ fn glow_frame_image(phase: f64, hue: f64) -> egui::ColorImage {
     egui::ColorImage { size: [W, H], pixels, source_size: egui::vec2(W as f32, H as f32) }
 }
 
-/// Seconds between baked aurora frames: 60 fps when motion is enabled.
-const GLOW_STEP_SECS: f64 = 1.0 / 60.0;
+/// Seconds between baked aurora frames when motion is enabled. The UI still
+/// repaints at the display refresh rate; keeping the slow aurora texture at
+/// 30 fps avoids uploading a fresh full texture on every vsync.
+const GLOW_STEP_SECS: f64 = 1.0 / 30.0;
 
 fn draw_glow(ui: &mut egui::Ui, rect: Rect, cfg: &Config) {
     let glow_h = 420.0_f32.min(rect.height());
@@ -588,7 +590,9 @@ fn draw_glow(ui: &mut egui::Ui, rect: Rect, cfg: &Config) {
             let hue = day_hue();
             let image = glow_frame_image(phase, hue);
             let handle = if let Some((_, mut h)) = other {
-                h.set(image, egui::TextureOptions::LINEAR);
+                // Reuse the existing GPU texture/bind group instead of
+                // recreating it on every glow frame.
+                h.set_partial([0, 0], image, egui::TextureOptions::LINEAR);
                 h
             } else {
                 ui.ctx().load_texture("aura_glow_texture", image, egui::TextureOptions::LINEAR)

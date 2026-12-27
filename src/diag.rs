@@ -52,6 +52,12 @@ impl DebugHud {
         }
     }
 
+    pub fn pause_frame_clock(&mut self) {
+        self.last_frame = None;
+        self.frames = 0;
+        self.frames_time = 0.0;
+    }
+
     pub fn record_frame(&mut self, adapter: Option<(&str, &str)>) {
         let now = Instant::now();
         if let Some(last) = self.last_frame {

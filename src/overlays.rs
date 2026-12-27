@@ -541,7 +541,7 @@ fn baked_backdrop_texture(
     let image = egui::ColorImage { size: [OUT_W, OUT_H], pixels, source_size: egui::vec2(OUT_W as f32, OUT_H as f32) };
     let existing = ctx.data(|d| d.get_temp::<(String, egui::TextureHandle)>(state_key));
     let handle = if let Some((_, mut h_tex)) = existing {
-        h_tex.set(image, egui::TextureOptions::LINEAR);
+        h_tex.set_partial([0, 0], image, egui::TextureOptions::LINEAR);
         h_tex
     } else {
         ctx.load_texture("aura_np_backdrop_baked", image, egui::TextureOptions::LINEAR)
