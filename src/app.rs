@@ -692,7 +692,7 @@ fn urlencode_query(s: &str) -> String {
 }
 
 impl App {
-    pub fn new(paths: Paths, cfg: Config, debug_hud: bool) -> Self {
+    pub fn new(paths: Paths, cfg: Config) -> Self {
         crate::i18n::init(&cfg.language);
         let (tx, rx) = mpsc::channel();
         let images = ImageCache::new(paths.clone());
@@ -728,7 +728,7 @@ impl App {
             images, audio, ui, tx, rx, connect_started: false, initial_connect_done: false, startup_time: Instant::now(), last_save: Instant::now(), config_dirty: false,
             cover_ready_seq: 0, pending_cover_size: CoverSize::Large, is_light: false, theme_synced: false,
             update_release: None, update_downloading: false, update_progress: 0, update_error: String::new(), update_quit_requested: false, tick_last: Instant::now(),
-            listen_elapsed: 0.0, listen_last_tick: None, listen_song_id: String::new(), listen_recorded_index: None, listen_recorded_secs: 0, last_eq: [0.0; 5], last_audio_vol: 1.0, bg_tint_cache: HashMap::new(), bg_tint_pending: HashSet::new(), mpris: None, discord: None, last_discord_enabled: false, discord_art_key: String::new(), discord_art_url: String::new(), debug_hud: debug_hud.then(crate::diag::DebugHud::new), crossfade_next: false, splash: crate::splash::SplashState::default(),
+            listen_elapsed: 0.0, listen_last_tick: None, listen_song_id: String::new(), listen_recorded_index: None, listen_recorded_secs: 0, last_eq: [0.0; 5], last_audio_vol: 1.0, bg_tint_cache: HashMap::new(), bg_tint_pending: HashSet::new(), mpris: None, discord: None, last_discord_enabled: false, discord_art_key: String::new(), discord_art_url: String::new(), debug_hud: None, debug_hud_rect: None, crossfade_next: false, splash: crate::splash::SplashState::default(),
         };
         app.last_audio_vol = app.cfg.volume as f32;
         app.ui.narrow = narrow;
@@ -797,7 +797,19 @@ impl App {
                 }
             });
         }
+        app.sync_debug_hud();
         app
+    }
+
+    /// Start or stop the live performance HUD to match the config setting.
+    pub fn sync_debug_hud(&mut self) {
+        if self.cfg.debug_overlay_enabled {
+            if self.debug_hud.is_none() {
+                self.debug_hud = Some(crate::diag::DebugHud::new());
+            }
+        } else {
+            self.debug_hud = None;
+        }
     }
 
     pub fn start_update_download(&mut self) {
@@ -3769,6 +3781,7 @@ impl App {
     }
 
     fn ui_update(&mut self, ui: &mut egui::Ui) {
+        self.debug_hud_rect = None;
         let theme = self.theme();
         let full_screen = ui.max_rect();
         theme::apply_style(ui.ctx(), &theme);
@@ -3788,13 +3801,24 @@ impl App {
         let bg_tint = self.current_bg_tint(ui.ctx());
         theme::draw_background_with_tint(ui, &theme, &self.cfg, bg_tint);
         let topbar_h = crate::titlebar::height(ui.ctx(), self.cfg.mac_titlebar);
-        let screen = Rect::from_min_max(
+        let mut screen = Rect::from_min_max(
             Pos2::new(full_screen.min.x, full_screen.min.y + topbar_h),
             full_screen.max,
         );
+        let w = screen.width();
+        // Reserve a strip for the debug HUD so the shell lays out below it;
+        // the non-interactable HUD never covers clickable controls.
+        let hud_h = if self.debug_hud.is_some() {
+            crate::diag::HUD_HEIGHT.min((screen.height() - 80.0).max(0.0))
+        } else {
+            0.0
+        };
+        if hud_h > 0.0 {
+            self.debug_hud_rect = Some(Rect::from_min_size(screen.min, Vec2::new(w, hud_h)));
+            screen.min.y += hud_h;
+        }
         let bar_h = if screen.height() < 620.0 { 94.0 } else { theme::PLAYER_H }.min(screen.height() * 0.25);
         let content_h = (screen.height() - bar_h).max(1.0);
-        let w = screen.width();
         let narrow = w < 1000.0;
         if !self.ui.sidebar_initialized { self.ui.sidebar_initialized = true; self.ui.narrow = narrow; self.ui.sidebar_open = !narrow; }
         else if narrow != self.ui.narrow { self.ui.narrow = narrow; self.ui.sidebar_open = !narrow; }
@@ -4149,8 +4173,8 @@ impl eframe::App for App {
         if self.ui.route_fade.is_some() {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
-        if let Some(hud) = &self.debug_hud {
-            hud.draw(ctx);
+        if let (Some(hud), Some(rect)) = (&self.debug_hud, self.debug_hud_rect) {
+            hud.draw(ctx, rect);
         }
     }
 }

@@ -126,6 +126,7 @@ pub struct Config {
     #[serde(default = "yes")] pub cache_enabled: bool,
     #[serde(default = "cache_mb")] pub cache_max_size_mb: i32,
     #[serde(default)] pub beta_features_enabled: bool,
+    #[serde(default)] pub debug_overlay_enabled: bool,
     #[serde(default = "ext_url")] pub external_service_url: String,
     #[serde(default = "ext_port")] pub external_service_port: i32,
     #[serde(default = "slskd")] pub slskd_username: String,
@@ -248,7 +249,7 @@ impl Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            current_server: String::new(), servers: vec![], volume: 1.0, accent: default_accent(), appearance: dark(), motion: standard(), language: crate::i18n::normalize_language_setting("").to_string(), stream_quality: lossless(), max_bitrate: normalize_stream_quality("lossless").1, shuffle: false, repeat: off(), fade_ms: 50, crossfade: false, crossfade_sec: 3, last_queue: vec![], last_track: 0, replay_gain: false, scrobble_enabled: true, scrobble_threshold: 0.5, beta_karaoke_lyrics: true, translate_lyrics: false, lyrics_offset: 0.0, download_quality: high(), offline_mode: false, cache_enabled: true, cache_max_size_mb: 2048, beta_features_enabled: false, external_service_url: ext_url(), external_service_port: 5030, slskd_username: slskd(), lastfm_username: String::new(), listenbrainz_username: String::new(), wrapped_show_on_home: false, radar_enabled: true, home_title_style: server_style(), home_custom_title: String::new(), show_stats_on_home: true, home_section_order: home_order(), selected_music_folder_ids: vec![], cover_size: large(), mix_preferences: MixPreferences::default(), lyrics_server_enabled: false, lyrics_server_address: String::new(), lyrics_server_user: String::new(), discord_enabled: true, discord_rpc_enabled: true, discord_client_id: String::new(), eq_preset: eq_default(), eq_custom_bands: eq_bands(), window_width: 1440, window_height: 900, window_mode: windowed(), window_x: None, window_y: None, zoom_factor: 1.0, mac_titlebar: false, pitch_algorithm: repitch(),
+            current_server: String::new(), servers: vec![], volume: 1.0, accent: default_accent(), appearance: dark(), motion: standard(), language: crate::i18n::normalize_language_setting("").to_string(), stream_quality: lossless(), max_bitrate: normalize_stream_quality("lossless").1, shuffle: false, repeat: off(), fade_ms: 50, crossfade: false, crossfade_sec: 3, last_queue: vec![], last_track: 0, replay_gain: false, scrobble_enabled: true, scrobble_threshold: 0.5, beta_karaoke_lyrics: true, translate_lyrics: false, lyrics_offset: 0.0, download_quality: high(), offline_mode: false, cache_enabled: true, cache_max_size_mb: 2048, beta_features_enabled: false, debug_overlay_enabled: false, external_service_url: ext_url(), external_service_port: 5030, slskd_username: slskd(), lastfm_username: String::new(), listenbrainz_username: String::new(), wrapped_show_on_home: false, radar_enabled: true, home_title_style: server_style(), home_custom_title: String::new(), show_stats_on_home: true, home_section_order: home_order(), selected_music_folder_ids: vec![], cover_size: large(), mix_preferences: MixPreferences::default(), lyrics_server_enabled: false, lyrics_server_address: String::new(), lyrics_server_user: String::new(), discord_enabled: true, discord_rpc_enabled: true, discord_client_id: String::new(), eq_preset: eq_default(), eq_custom_bands: eq_bands(), window_width: 1440, window_height: 900, window_mode: windowed(), window_x: None, window_y: None, zoom_factor: 1.0, mac_titlebar: false, pitch_algorithm: repitch(),
         }
     }
 }
@@ -719,6 +720,18 @@ mod tests {
     fn default_config_language_is_canonical() {
         assert_eq!(Config::default().language, "system");
         assert!(Config::default().discord_rpc_enabled);
+    }
+
+    #[test]
+    fn debug_overlay_defaults_off_and_roundtrips() {
+        assert!(!Config::default().debug_overlay_enabled);
+        let legacy: Config = serde_json::from_str("{}").expect("legacy config without field");
+        assert!(!legacy.debug_overlay_enabled);
+        let mut cfg = Config::default();
+        cfg.debug_overlay_enabled = true;
+        let raw = serde_json::to_string(&cfg).unwrap();
+        let restored: Config = serde_json::from_str(&raw).unwrap();
+        assert!(restored.debug_overlay_enabled);
     }
 
     #[test]

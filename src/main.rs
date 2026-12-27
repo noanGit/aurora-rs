@@ -43,7 +43,6 @@ fn window_icon() -> Option<Arc<egui::IconData>> {
 }
 
 fn main() -> eframe::Result {
-    let debug_hud = std::env::args().skip(1).any(|arg| arg == "--debug");
     let paths = Paths::default_paths();
     paths.ensure();
     let mut cfg = config::load_config(&paths);
@@ -97,7 +96,7 @@ fn main() -> eframe::Result {
             theme::install_fonts(&cc.egui_ctx);
             // Restore the user's saved egui zoom factor before the first pass.
             cc.egui_ctx.options_mut(|o| o.zoom_factor = initial_zoom);
-            Ok(Box::new(state::App::new(paths, cfg, debug_hud)))
+            Ok(Box::new(state::App::new(paths, cfg)))
         }),
     )
 }

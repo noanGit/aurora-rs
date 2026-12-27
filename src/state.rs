@@ -1,4 +1,4 @@
-use eframe::egui::{Color32, Pos2};
+use eframe::egui::{Color32, Pos2, Rect};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
@@ -561,6 +561,7 @@ pub struct App {
     pub discord_art_key: String,
     pub discord_art_url: String,
     pub debug_hud: Option<crate::diag::DebugHud>,
+    pub debug_hud_rect: Option<Rect>,
     pub crossfade_next: bool,
     pub splash: crate::splash::SplashState,
 }

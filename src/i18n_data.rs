@@ -442,6 +442,7 @@ pub static RU: &[(&str, &str)] = &[
     ("Electro", "Электро"),
     ("Electronic", "Электроника"),
     ("Enable Beta Features", "Включить бета-функции"),
+    ("Enable Debug Overlay", "Включить отладочный оверлей"),
     ("Enable Discord RPC", "Включить Discord RPC"),
     ("Enable Radar", "Включить радар"),
     ("Enabled", "Включено"),

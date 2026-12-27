@@ -1,9 +1,9 @@
-//! `--debug` performance HUD: per-process CPU/RAM/GPU/VRAM plus frame rate.
+//! Debug performance HUD: per-process CPU/RAM/GPU/VRAM plus frame rate.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, Order, Pos2, RichText};
+use eframe::egui::{self, Color32, Order, Pos2, Rect, RichText};
 
 #[derive(Clone, Default, Debug)]
 struct ProcessStats {
@@ -12,6 +12,11 @@ struct ProcessStats {
     gpu_pct: Option<f32>,
     vram_bytes: Option<u64>,
 }
+
+/// Height reserved at the top of the shell while the HUD is shown.
+pub const HUD_HEIGHT: f32 = 124.0;
+const HUD_WIDTH: f32 = 420.0;
+const HUD_MARGIN: f32 = 12.0;
 
 pub struct DebugHud {
     shared: Arc<Mutex<ProcessStats>>,
@@ -27,15 +32,16 @@ pub struct DebugHud {
 impl DebugHud {
     pub fn new() -> Self {
         let shared = Arc::new(Mutex::new(ProcessStats::default()));
-        let monitor = shared.clone();
+        let monitor = Arc::downgrade(&shared);
         let _ = std::thread::Builder::new()
             .name("aurora-debug-monitor".into())
             .spawn(move || {
                 let mut sampler = Sampler::new();
                 loop {
                     std::thread::sleep(Duration::from_secs(1));
+                    let Some(shared) = monitor.upgrade() else { break };
                     let stats = sampler.sample();
-                    if let Ok(mut guard) = monitor.lock() {
+                    if let Ok(mut guard) = shared.lock() {
                         *guard = stats;
                     }
                 }
@@ -82,12 +88,20 @@ impl DebugHud {
         }
     }
 
-    pub fn draw(&self, ctx: &egui::Context) {
+    pub fn draw(&self, ctx: &egui::Context, strip: Rect) {
         let stats = self
             .shared
             .try_lock()
             .map(|s| s.clone())
             .unwrap_or_default();
+        let box_w = HUD_WIDTH.min((strip.width() - HUD_MARGIN * 2.0).max(0.0));
+        if box_w < 80.0 {
+            return;
+        }
+        let pos = Pos2::new(
+            (strip.right() - HUD_MARGIN - box_w).max(strip.left() + HUD_MARGIN),
+            strip.top() + 4.0,
+        );
         let text = Color32::from_rgb(0xF2, 0xF2, 0xF4);
         let dim = Color32::from_rgb(0xA9, 0xA9, 0xB2);
         let font = crate::widgets::font(12.0);
@@ -97,13 +111,20 @@ impl DebugHud {
             .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 0x26)))
             .corner_radius(egui::CornerRadius::same(8))
             .inner_margin(egui::Margin::same(10));
+        // The HUD is paint-only: keep it out of hit testing, non-movable and
+        // clipped to its reserved strip so clicks pass through to the shell.
         egui::Area::new(egui::Id::new("aura_debug_hud"))
             .order(Order::Foreground)
-            .default_pos(Pos2::new(12.0, 44.0))
-            .movable(true)
+            .fixed_pos(pos)
+            .movable(false)
+            .interactable(false)
+            .constrain(false)
             .show(ctx, |ui| {
+                ui.set_clip_rect(strip);
                 frame.show(ui, |ui| {
-                    ui.set_max_width(420.0);
+                    let inner_w = (box_w - 20.0).max(40.0);
+                    ui.set_min_width(inner_w);
+                    ui.set_max_width(inner_w);
                     if let (Some(backend), Some(adapter)) = (&self.backend, &self.adapter) {
                         ui.label(
                             RichText::new(format!("{} · {}", backend, adapter))

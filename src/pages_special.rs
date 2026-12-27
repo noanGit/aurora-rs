@@ -4246,6 +4246,17 @@ fn pane_developer(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
             app.cfg.beta_features_enabled = !app.cfg.beta_features_enabled;
             dirty = true;
         }
+        if toggle_row(
+            ui,
+            "Enable Debug Overlay",
+            "",
+            app.cfg.debug_overlay_enabled,
+            theme,
+        ) {
+            app.cfg.debug_overlay_enabled = !app.cfg.debug_overlay_enabled;
+            app.sync_debug_hud();
+            dirty = true;
+        }
     });
     vspace(ui, 14.0);
 
