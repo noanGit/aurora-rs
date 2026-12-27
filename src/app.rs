@@ -3399,18 +3399,20 @@ impl App {
         if (self.ui.np_alpha - target).abs() > 0.001 { ctx.request_repaint_after(Duration::from_millis(16)); }
         self.poll_favorites_refresh(ctx);
 
-        // Discord Rich Presence (also gated by Incognito Mode = !discord_enabled).
-        if self.cfg.discord_enabled && self.discord.is_none() {
+        // Discord Rich Presence is controlled by its own setting and is also
+        // hidden while Incognito Mode (legacy `discord_enabled = false`) is on.
+        let discord_rpc_enabled = self.cfg.discord_rpc_active();
+        if discord_rpc_enabled && self.discord.is_none() {
             self.discord = Some(crate::discord::DiscordRpc::start(&self.cfg.discord_client_id));
             self.discord_art_key.clear();
             self.discord_art_url.clear();
-        } else if !self.cfg.discord_enabled && self.discord.is_some() {
+        } else if !discord_rpc_enabled && self.discord.is_some() {
             if let Some(d) = self.discord.take() { d.stop(); }
             self.discord_art_key.clear();
             self.discord_art_url.clear();
         }
-        self.last_discord_enabled = self.cfg.discord_enabled;
-        let discord_activity = if self.cfg.discord_enabled {
+        self.last_discord_enabled = discord_rpc_enabled;
+        let discord_activity = if discord_rpc_enabled {
             if let Some(song) = self.current_song.as_ref().filter(|_| self.track_loaded).cloned() {
                 let cover_id = song.cover_id();
                 if self.discord_art_key != cover_id {

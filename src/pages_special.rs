@@ -21,6 +21,7 @@ const SETTINGS_PANES: &[(&str, &str, &str)] = &[
     ("downloads", "Downloads", "download"),
     ("made", "Made For You", "sparkle"),
     ("lastfm", "Last.fm", "heart"),
+    ("discord", "Discord RPC", "person"),
     ("radar", "Release Radar", "radar"),
     ("appearance", "Appearance", "gear"),
     ("translation", "Lyrics Translation", "search"),
@@ -1518,6 +1519,7 @@ fn draw_settings(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
                     "downloads" => pane_settings_downloads(app, ui, &theme),
                     "made" => pane_made(app, ui, &theme),
                     "lastfm" => pane_lastfm(app, ui, &theme),
+                    "discord" => pane_discord_rpc(app, ui, &theme),
                     "radar" => pane_radar(app, ui, &theme),
                     "appearance" => pane_appearance(app, ui, &theme),
                     "translation" => pane_translation(app, ui, &theme),
@@ -3799,6 +3801,44 @@ fn pane_lastfm(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
             theme.muted,
             12.0,
         );
+    });
+    vspace(ui, 14.0);
+    dirty
+}
+
+// ---------------------------------------------------------------------------
+// 8b. Discord RPC
+// ---------------------------------------------------------------------------
+
+fn pane_discord_rpc(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
+    let mut dirty = false;
+    pane_heading(ui, "Discord RPC", theme);
+    vspace(ui, 14.0);
+    card(ui, theme, Some("Discord RPC"), |ui| {
+        if toggle_row(
+            ui,
+            "Enable Discord RPC",
+            "",
+            app.cfg.discord_rpc_enabled,
+            theme,
+        ) {
+            app.cfg.discord_rpc_enabled = !app.cfg.discord_rpc_enabled;
+            dirty = true;
+        }
+        note_block(
+            ui,
+            "Show the track you're listening to in Discord. On by default; turning it off keeps listening history and scrobbles on.",
+            theme.muted,
+            12.0,
+        );
+        if !app.cfg.discord_enabled {
+            note_block(
+                ui,
+                "Incognito Mode is on, so Discord RPC stays hidden.",
+                theme.muted,
+                12.0,
+            );
+        }
     });
     vspace(ui, 14.0);
     dirty

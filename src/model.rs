@@ -143,7 +143,10 @@ pub struct Config {
     #[serde(default)] pub lyrics_server_enabled: bool,
     #[serde(default)] pub lyrics_server_address: String,
     #[serde(default)] pub lyrics_server_user: String,
+    /// False means Incognito Mode (legacy config key name).
     #[serde(default = "yes")] pub discord_enabled: bool,
+    /// Independent switch for Discord Rich Presence; on by default.
+    #[serde(default = "yes")] pub discord_rpc_enabled: bool,
     #[serde(default)] pub discord_client_id: String,
     #[serde(default = "eq_default")] pub eq_preset: String,
     #[serde(default = "eq_bands")] pub eq_custom_bands: Vec<f64>,
@@ -232,10 +235,18 @@ fn win_w() -> i32 { 1440 }
 fn win_h() -> i32 { 900 }
 fn windowed() -> String { "windowed".into() }
 fn zoom_one() -> f32 { 1.0 }
+impl Config {
+    /// Discord Rich Presence is shown only when its own switch is on and
+    /// Incognito Mode (stored as the legacy `discord_enabled = false`) is off.
+    pub fn discord_rpc_active(&self) -> bool {
+        self.discord_enabled && self.discord_rpc_enabled
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
-            current_server: String::new(), servers: vec![], volume: 1.0, accent: default_accent(), appearance: dark(), motion: standard(), language: crate::i18n::normalize_language_setting("").to_string(), stream_quality: lossless(), max_bitrate: normalize_stream_quality("lossless").1, shuffle: false, repeat: off(), fade_ms: 50, crossfade: false, crossfade_sec: 3, last_queue: vec![], last_track: 0, replay_gain: false, scrobble_enabled: true, scrobble_threshold: 0.5, beta_karaoke_lyrics: true, translate_lyrics: false, lyrics_offset: 0.0, download_quality: high(), offline_mode: false, cache_enabled: true, cache_max_size_mb: 2048, beta_features_enabled: false, external_service_url: ext_url(), external_service_port: 5030, slskd_username: slskd(), lastfm_username: String::new(), listenbrainz_username: String::new(), wrapped_show_on_home: false, radar_enabled: true, home_title_style: server_style(), home_custom_title: String::new(), show_stats_on_home: true, home_section_order: home_order(), selected_music_folder_ids: vec![], cover_size: large(), mix_preferences: MixPreferences::default(), lyrics_server_enabled: false, lyrics_server_address: String::new(), lyrics_server_user: String::new(), discord_enabled: true, discord_client_id: String::new(), eq_preset: eq_default(), eq_custom_bands: eq_bands(), window_width: 1440, window_height: 900, window_mode: windowed(), zoom_factor: 1.0, mac_titlebar: false, pitch_algorithm: repitch(),
+            current_server: String::new(), servers: vec![], volume: 1.0, accent: default_accent(), appearance: dark(), motion: standard(), language: crate::i18n::normalize_language_setting("").to_string(), stream_quality: lossless(), max_bitrate: normalize_stream_quality("lossless").1, shuffle: false, repeat: off(), fade_ms: 50, crossfade: false, crossfade_sec: 3, last_queue: vec![], last_track: 0, replay_gain: false, scrobble_enabled: true, scrobble_threshold: 0.5, beta_karaoke_lyrics: true, translate_lyrics: false, lyrics_offset: 0.0, download_quality: high(), offline_mode: false, cache_enabled: true, cache_max_size_mb: 2048, beta_features_enabled: false, external_service_url: ext_url(), external_service_port: 5030, slskd_username: slskd(), lastfm_username: String::new(), listenbrainz_username: String::new(), wrapped_show_on_home: false, radar_enabled: true, home_title_style: server_style(), home_custom_title: String::new(), show_stats_on_home: true, home_section_order: home_order(), selected_music_folder_ids: vec![], cover_size: large(), mix_preferences: MixPreferences::default(), lyrics_server_enabled: false, lyrics_server_address: String::new(), lyrics_server_user: String::new(), discord_enabled: true, discord_rpc_enabled: true, discord_client_id: String::new(), eq_preset: eq_default(), eq_custom_bands: eq_bands(), window_width: 1440, window_height: 900, window_mode: windowed(), zoom_factor: 1.0, mac_titlebar: false, pitch_algorithm: repitch(),
         }
     }
 }
@@ -705,6 +716,19 @@ mod tests {
     #[test]
     fn default_config_language_is_canonical() {
         assert_eq!(Config::default().language, "system");
+        assert!(Config::default().discord_rpc_enabled);
+    }
+
+    #[test]
+    fn discord_rpc_switch_is_independent_of_incognito() {
+        let mut cfg = Config::default();
+        assert!(cfg.discord_rpc_active());
+        cfg.discord_rpc_enabled = false;
+        assert!(cfg.discord_enabled, "turning RPC off must not enable Incognito Mode");
+        assert!(!cfg.discord_rpc_active());
+        cfg.discord_rpc_enabled = true;
+        cfg.discord_enabled = false;
+        assert!(!cfg.discord_rpc_active(), "Incognito Mode hides RPC");
     }
 
     #[test]
