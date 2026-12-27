@@ -3827,7 +3827,7 @@ fn pane_discord_rpc(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
         }
         note_block(
             ui,
-            "Show the track you're listening to in Discord. Turning it off keeps listening history and scrobbles on.",
+            "Show the track you're listening to in Discord.",
             theme.muted,
             12.0,
         );

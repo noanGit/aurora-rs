@@ -1247,7 +1247,7 @@ pub static RU: &[(&str, &str)] = &[
     ("Show player options", "Показать параметры плеера"),
     ("Show queue", "Показать очередь"),
     ("Show song, album and artist counts under the Home title", "Показывать количество песен, альбомов и исполнителей под заголовком главной"),
-    ("Show the track you're listening to in Discord. Turning it off keeps listening history and scrobbles on.", "Показывать трек, который ты слушаешь, в Discord. При выключении история прослушиваний и скробблы продолжают работать."),
+    ("Show the track you're listening to in Discord.", "Показывать трек, который ты слушаешь, в Discord."),
     ("Show track in file manager", "Показать трек в файловом менеджере"),
     ("Show your year and month in music on the Home screen", "Показывать твои год и месяц в музыке на главном экране"),
     ("Shows %lld more", "Показывает еще %lld"),
