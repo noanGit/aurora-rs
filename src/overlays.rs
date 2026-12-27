@@ -431,7 +431,10 @@ fn blurred_backdrop_texture(
         }
     }
     let mut source = None;
-    for size in [72, 340, 640] {
+    // Prefer the largest cached rendition for the blurred backdrop. Current
+    // covers are stored at canonical sizes 72/168/640/1024; older caches may
+    // still contain the legacy sizes.
+    for size in [1024, 640, 340, 168, 132, 85, 72, 48, 46, 27, 23] {
         let path = app.images.cover_path(cover_id, size);
         if std::fs::metadata(&path)
             .map(|m| m.len() > 0)
@@ -1453,7 +1456,7 @@ fn np_lyrics(
                 col,
             );
         }
-        ctx.request_repaint_after(Duration::from_millis(33));
+        ctx.request_repaint_after(Duration::from_millis(16));
         return;
     }
 

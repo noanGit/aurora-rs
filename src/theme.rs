@@ -559,8 +559,8 @@ fn glow_frame_image(phase: f64, hue: f64) -> egui::ColorImage {
     egui::ColorImage { size: [W, H], pixels, source_size: egui::vec2(W as f32, H as f32) }
 }
 
-/// Seconds between baked aurora frames: 30 fps when motion is enabled.
-const GLOW_STEP_SECS: f64 = 1.0 / 30.0;
+/// Seconds between baked aurora frames: 60 fps when motion is enabled.
+const GLOW_STEP_SECS: f64 = 1.0 / 60.0;
 
 fn draw_glow(ui: &mut egui::Ui, rect: Rect, cfg: &Config) {
     let glow_h = 420.0_f32.min(rect.height());
@@ -606,7 +606,10 @@ fn draw_glow(ui: &mut egui::Ui, rect: Rect, cfg: &Config) {
         Color32::WHITE,
     );
     if animate {
-        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(GLOW_STEP_SECS));
+        // The animated backdrop is always visible, so keep repainting at the
+        // display refresh rate. A delayed repaint here (it used to be 1/30 s)
+        // throttled every animation and interaction in the whole app to ~30 fps.
+        ui.ctx().request_repaint();
     }
 }
 
