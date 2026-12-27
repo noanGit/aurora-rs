@@ -3406,11 +3406,10 @@ impl App {
             self.discord = Some(crate::discord::DiscordRpc::start(&self.cfg.discord_client_id));
             self.discord_art_key.clear();
             self.discord_art_url.clear();
-        } else if !discord_rpc_enabled && self.discord.is_some() {
-            if let Some(d) = self.discord.take() { d.stop(); }
-            self.discord_art_key.clear();
-            self.discord_art_url.clear();
         }
+        // When presence is disabled (Discord RPC off or Incognito Mode), keep
+        // the IPC worker alive and only clear its activity. Dropping it here
+        // left Discord unable to restore the presence when re-enabled.
         self.last_discord_enabled = discord_rpc_enabled;
         let discord_activity = if discord_rpc_enabled {
             if let Some(song) = self.current_song.as_ref().filter(|_| self.track_loaded).cloned() {
