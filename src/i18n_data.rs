@@ -302,6 +302,7 @@ pub static RU: &[(&str, &str)] = &[
     ("Couldn't load playlist", "Не удалось загрузить плейлист"),
     ("Couldn't play \"%@\"", "Не удалось воспроизвести «%@»"),
     ("Couldn't play \"%@\" — skipped", "Не удалось воспроизвести «%@» — пропущено"),
+    ("Couldn't play \"{}\" — skipped", "Не удалось воспроизвести «{}» — пропущено"),
     ("Couldn't reach Google for translation.", "Не удалось связаться с Google для перевода."),
     ("Couldn't reach the server", "Не удалось связаться с сервером"),
     ("Couldn't read the Last.fm response.", "Не удалось прочитать ответ Last.fm."),

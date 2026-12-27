@@ -1,6 +1,7 @@
 use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureId, TextureOptions};
 use image::imageops::FilterType;
 use std::collections::{HashMap, VecDeque};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -19,9 +20,19 @@ const MAX_IMAGE_JOBS: usize = 96;
 const COVER_CACHE_LIMIT: usize = 128;
 /// Stale failed keys are pruned and the map itself is capped.
 const FAILED_CACHE_LIMIT: usize = 512;
-const FAILED_TTL: Duration = Duration::from_secs(45);
+const FAILED_TTL: Duration = Duration::from_secs(120);
+const FAILED_BASE_COOLDOWN: Duration = Duration::from_secs(5);
+const REMOTE_FAILED_BASE_COOLDOWN: Duration = Duration::from_secs(8);
+const FAILED_MAX_COOLDOWN: Duration = Duration::from_secs(60);
 /// A pending key whose worker vanished should not block loading forever.
-const PENDING_TIMEOUT: Duration = Duration::from_secs(600);
+const PENDING_TIMEOUT: Duration = Duration::from_secs(60);
+/// Image HTTP requests are bounded per attempt and retried with a short
+/// exponential backoff for transient network/HTTP failures.
+const IMAGE_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const IMAGE_HTTP_TIMEOUT: Duration = Duration::from_secs(12);
+const IMAGE_HTTP_ATTEMPTS: u32 = 3;
+const IMAGE_RETRY_BASE: Duration = Duration::from_millis(350);
+const IMAGE_RETRY_MAX: Duration = Duration::from_secs(2);
 
 /// Keep the on-disk cache in a few canonical sizes, while uploading textures
 /// resampled to their exact physical display size. Large covers fetch a
@@ -126,6 +137,12 @@ enum ImgMsg {
     Failed { epoch: u64, key: CoverKey },
 }
 
+#[derive(Clone, Copy)]
+struct FailedEntry {
+    at: Instant,
+    attempts: u32,
+}
+
 enum ImgJob {
     Cover {
         epoch: u64,
@@ -161,11 +178,8 @@ impl JobQueue {
     }
 
     fn push(&self, job: ImgJob) -> bool {
-        if self.closed.load(Ordering::Relaxed) {
-            return false;
-        }
         let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        if jobs.len() >= MAX_IMAGE_JOBS {
+        if self.closed.load(Ordering::Relaxed) || jobs.len() >= MAX_IMAGE_JOBS {
             return false;
         }
         jobs.push_back(job);
@@ -203,70 +217,237 @@ fn temp_download_path(path: &Path) -> PathBuf {
     path.with_file_name(format!("{}.{}.{}.tmp", name, std::process::id(), n))
 }
 
-fn finish_image(
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create image cache dir: {e}"))?;
+    }
+    let tmp = temp_download_path(path);
+    if let Err(e) = std::fs::write(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("write image cache: {e}"));
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::write(path, bytes).map_err(|e| format!("write image cache: {e}"))?;
+    }
+    Ok(())
+}
+
+fn is_remote_url(s: &str) -> bool {
+    let lower = s.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+/// Retry only failures that are likely to clear up on their own: timeouts,
+/// connection resets, rate limits and transient server errors. Other 4xx
+/// responses (bad auth, missing cover, bad content type) are permanent.
+fn is_retryable_http_status(status: u16) -> bool {
+    matches!(status, 408 | 425 | 429) || (500..=599).contains(&status)
+}
+
+fn retry_delay(attempt: u32) -> Duration {
+    let shift = attempt.min(5);
+    let ms = (IMAGE_RETRY_BASE.as_millis() as u64).saturating_mul(1u64 << shift);
+    Duration::from_millis(ms.min(IMAGE_RETRY_MAX.as_millis() as u64))
+}
+
+struct FetchFailure {
+    retryable: bool,
+    message: String,
+}
+
+fn fetch_bytes_once(
+    http: &reqwest::blocking::Client,
+    url: &str,
+    headers: &[(String, String)],
+    require_image_content_type: bool,
+) -> Result<Vec<u8>, FetchFailure> {
+    let mut req = http.get(url);
+    for (k, v) in headers {
+        let name = reqwest::header::HeaderName::from_bytes(k.to_ascii_lowercase().as_bytes());
+        let val = reqwest::header::HeaderValue::from_str(v);
+        if let (Ok(name), Ok(val)) = (name, val) {
+            req = req.header(name, val);
+        }
+    }
+    let resp = req.send().map_err(|e| FetchFailure {
+        retryable: true,
+        message: format!("network error: {e}"),
+    })?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(FetchFailure {
+            retryable: is_retryable_http_status(status.as_u16()),
+            message: format!("HTTP {}", status.as_u16()),
+        });
+    }
+    if require_image_content_type {
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !content_type.is_empty() && !content_type.starts_with("image/") {
+            return Err(FetchFailure {
+                retryable: false,
+                message: format!("unexpected cover content type {content_type}"),
+            });
+        }
+    }
+    let bytes = resp.bytes().map_err(|e| FetchFailure {
+        retryable: true,
+        message: format!("image body read failed: {e}"),
+    })?;
+    if bytes.is_empty() {
+        return Err(FetchFailure {
+            retryable: true,
+            message: "empty image response".into(),
+        });
+    }
+    Ok(bytes.to_vec())
+}
+
+fn fetch_bytes_with_retry(
+    http: &reqwest::blocking::Client,
+    url: &str,
+    headers: &[(String, String)],
+    require_image_content_type: bool,
+) -> Result<Vec<u8>, String> {
+    let mut attempt = 0u32;
+    loop {
+        match fetch_bytes_once(http, url, headers, require_image_content_type) {
+            Ok(bytes) => return Ok(bytes),
+            Err(failure) => {
+                if !failure.retryable || attempt + 1 >= IMAGE_HTTP_ATTEMPTS {
+                    return Err(failure.message);
+                }
+                std::thread::sleep(retry_delay(attempt));
+                attempt += 1;
+            }
+        }
+    }
+}
+
+fn decode_file_message(
     path: &Path,
     display_px: i32,
     key: CoverKey,
     epoch: u64,
-    ctx: &egui::Context,
-    tx: &Sender<ImgMsg>,
-) {
+) -> ImgMsg {
     match std::fs::read(path).ok().and_then(|b| image::load_from_memory(&b).ok()) {
         Some(img) => {
             let rgba = prepare_cover_texture(img, display_px);
             let (w, h) = rgba.dimensions();
             let image = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
-            let _ = tx.send(ImgMsg::Loaded { epoch, key, px: display_px, image });
+            ImgMsg::Loaded { epoch, key, px: display_px, image }
         }
-        None => { let _ = tx.send(ImgMsg::Failed { epoch, key }); }
+        None => ImgMsg::Failed { epoch, key },
     }
-    ctx.request_repaint();
+}
+
+fn process_job(job: ImgJob, http: &Option<Arc<reqwest::blocking::Client>>) -> ImgMsg {
+    match job {
+        ImgJob::Cover { epoch, key, cover_id, disk_size, display_px, path, client, .. } => {
+            let exists = std::fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false);
+            if !exists {
+                let Some(client) = client else {
+                    return ImgMsg::Failed { epoch, key };
+                };
+                let Ok(url) = client.cover_url(&cover_id, disk_size) else {
+                    return ImgMsg::Failed { epoch, key };
+                };
+                let headers: Vec<(String, String)> = if is_remote_url(&cover_id) {
+                    Vec::new()
+                } else {
+                    client.server.headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                };
+                let Some(http) = http.as_ref() else {
+                    return ImgMsg::Failed { epoch, key };
+                };
+                match fetch_bytes_with_retry(http, &url, &headers, true)
+                    .and_then(|bytes| write_file_atomic(&path, &bytes))
+                {
+                    Ok(()) => {}
+                    Err(_) => return ImgMsg::Failed { epoch, key },
+                }
+            }
+            decode_file_message(&path, display_px, key, epoch)
+        }
+        ImgJob::Remote { epoch, key, url, display_px, path, dir, http: job_http, .. } => {
+            let exists = std::fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false);
+            if !exists {
+                let client = job_http.or_else(|| http.clone());
+                let Some(client) = client else {
+                    return ImgMsg::Failed { epoch, key };
+                };
+                let _ = std::fs::create_dir_all(&dir);
+                match fetch_bytes_with_retry(&client, &url, &[], false)
+                    .and_then(|bytes| write_file_atomic(&path, &bytes))
+                {
+                    Ok(()) => {}
+                    Err(_) => return ImgMsg::Failed { epoch, key },
+                }
+            }
+            decode_file_message(&path, display_px, key, epoch)
+        }
+    }
 }
 
 fn worker_loop(queue: Arc<JobQueue>, tx: Sender<ImgMsg>, http: Option<Arc<reqwest::blocking::Client>>) {
     while let Some(job) = queue.pop() {
-        match job {
-            ImgJob::Cover { epoch, key, cover_id, disk_size, display_px, path, client, ctx } => {
-                let exists = std::fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false);
-                if !exists {
-                    if let Some(c) = client {
-                        let _ = c.download_cover_file(&cover_id, disk_size, &path);
-                    }
-                }
-                finish_image(&path, display_px, key, epoch, &ctx, &tx);
+        let (epoch, key, ctx) = match &job {
+            ImgJob::Cover { epoch, key, ctx, .. } | ImgJob::Remote { epoch, key, ctx, .. } => {
+                (*epoch, key.clone(), ctx.clone())
             }
-            ImgJob::Remote { epoch, key, url, display_px, path, dir, http: job_http, ctx } => {
-                let exists = std::fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false);
-                if !exists {
-                    let _ = std::fs::create_dir_all(&dir);
-                    let client = job_http.or_else(|| http.clone());
-                    if let Some(client) = client {
-                        if let Ok(resp) = client.get(&url).send() {
-                            if resp.status().is_success() {
-                                if let Ok(bytes) = resp.bytes() {
-                                    let tmp = temp_download_path(&path);
-                                    if std::fs::write(&tmp, &bytes).is_ok() {
-                                        if std::fs::rename(&tmp, &path).is_err() {
-                                            let _ = std::fs::remove_file(&tmp);
-                                        }
-                                    } else {
-                                        let _ = std::fs::write(&path, &bytes);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                finish_image(&path, display_px, key, epoch, &ctx, &tx);
-            }
-        }
+        };
+        // A malformed image or unexpected panic in one job must not kill a
+        // worker and permanently wedge the shared queue.
+        let msg = match catch_unwind(AssertUnwindSafe(|| process_job(job, &http))) {
+            Ok(msg) => msg,
+            Err(_) => ImgMsg::Failed { epoch, key },
+        };
+        let _ = tx.send(msg);
+        ctx.request_repaint();
     }
 }
 
-fn prune_failed_map(map: &mut HashMap<CoverKey, Instant>, now: Instant) {
-    map.retain(|_, t| now.saturating_duration_since(*t) < FAILED_TTL);
+fn failed_cooldown(attempts: u32, base: Duration) -> Duration {
+    let shift = attempts.saturating_sub(1).min(5);
+    base.saturating_mul(1u32 << shift).min(FAILED_MAX_COOLDOWN)
+}
+
+fn is_failed_recently(
+    failed: &HashMap<CoverKey, FailedEntry>,
+    key: &str,
+    base: Duration,
+    now: Instant,
+) -> bool {
+    failed.get(key).is_some_and(|entry| {
+        now.saturating_duration_since(entry.at) < failed_cooldown(entry.attempts, base)
+    })
+}
+
+fn record_failed(
+    failed: &mut HashMap<CoverKey, FailedEntry>,
+    pending: &mut HashMap<CoverKey, (i32, Instant)>,
+    key: CoverKey,
+    now: Instant,
+) {
+    pending.remove(&key);
+    let attempts = failed.get(&key).map(|e| e.attempts.saturating_add(1)).unwrap_or(1);
+    failed.insert(key, FailedEntry { at: now, attempts });
+    if failed.len() > FAILED_CACHE_LIMIT {
+        prune_failed_map(failed, now);
+    }
+}
+
+fn prune_failed_map(map: &mut HashMap<CoverKey, FailedEntry>, now: Instant) {
+    map.retain(|_, e| now.saturating_duration_since(e.at) < FAILED_TTL);
     while map.len() > FAILED_CACHE_LIMIT {
-        let oldest = map.iter().min_by_key(|(_, t)| **t).map(|(k, _)| k.clone());
+        let oldest = map.iter().min_by_key(|(_, e)| e.at).map(|(k, _)| k.clone());
         match oldest {
             Some(key) => { map.remove(&key); }
             None => break,
@@ -278,7 +459,7 @@ pub struct ImageCache {
     covers: LruMap<CoverKey, CachedCover>,
     icons: HashMap<String, TextureHandle>,
     pending: HashMap<CoverKey, (i32, Instant)>,
-    failed: HashMap<CoverKey, Instant>,
+    failed: HashMap<CoverKey, FailedEntry>,
     last_prune: Instant,
     epoch: u64,
     queue: Arc<JobQueue>,
@@ -299,7 +480,8 @@ impl ImageCache {
         let (tx, rx) = mpsc::channel();
         let queue = JobQueue::new();
         let http = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(15))
+            .connect_timeout(IMAGE_HTTP_CONNECT_TIMEOUT)
+            .timeout(IMAGE_HTTP_TIMEOUT)
             .build()
             .ok()
             .map(Arc::new);
@@ -354,12 +536,7 @@ impl ImageCache {
                     if epoch != self.epoch {
                         continue;
                     }
-                    self.pending.remove(&key);
-                    let now = Instant::now();
-                    self.failed.insert(key, now);
-                    if self.failed.len() > FAILED_CACHE_LIMIT {
-                        prune_failed_map(&mut self.failed, now);
-                    }
+                    record_failed(&mut self.failed, &mut self.pending, key, Instant::now());
                 }
             }
         }
@@ -367,8 +544,20 @@ impl ImageCache {
             let now = Instant::now();
             self.last_prune = now;
             prune_failed_map(&mut self.failed, now);
-            self.pending.retain(|_, (_, t)| now.saturating_duration_since(*t) < PENDING_TIMEOUT);
+            self.expire_pending(now);
         }
+    }
+    fn expire_pending(&mut self, now: Instant) -> usize {
+        let expired: Vec<CoverKey> = self
+            .pending
+            .iter()
+            .filter(|(_, (_, t))| now.saturating_duration_since(*t) >= PENDING_TIMEOUT)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in &expired {
+            record_failed(&mut self.failed, &mut self.pending, key.clone(), now);
+        }
+        expired.len()
     }
     pub fn cover_path(&self, cover_id: &str, size: i32) -> PathBuf {
         self.paths.cover_dir.join(cover_file_name(cover_id, size))
@@ -387,7 +576,7 @@ impl ImageCache {
             // before the album grid). Keep showing the old texture while the
             // upgrade runs so the cover never flickers back to a placeholder.
             if self.pending.contains_key(&key)
-                || self.failed.get(&key).is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+                || is_failed_recently(&self.failed, &key, FAILED_BASE_COOLDOWN, Instant::now())
             {
                 return Some(id);
             }
@@ -408,7 +597,7 @@ impl ImageCache {
             }
             return Some(id);
         }
-        if self.failed.get(&key).is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
+        if is_failed_recently(&self.failed, &key, FAILED_BASE_COOLDOWN, Instant::now()) {
             return None;
         }
         if self.pending.contains_key(&key) { return None; }
@@ -444,7 +633,7 @@ impl ImageCache {
                 return Some(id);
             }
             if self.pending.contains_key(&key)
-                || self.failed.get(&key).is_some_and(|t| t.elapsed() < Duration::from_secs(8))
+                || is_failed_recently(&self.failed, &key, REMOTE_FAILED_BASE_COOLDOWN, Instant::now())
             {
                 return Some(id);
             }
@@ -466,7 +655,7 @@ impl ImageCache {
             }
             return Some(id);
         }
-        if self.failed.get(&key).is_some_and(|t| t.elapsed() < Duration::from_secs(8)) {
+        if is_failed_recently(&self.failed, &key, REMOTE_FAILED_BASE_COOLDOWN, Instant::now()) {
             return None;
         }
         if self.pending.contains_key(&key) { return None; }
@@ -581,18 +770,70 @@ mod tests {
     }
 
     #[test]
+    fn retry_backoff_is_exponential_and_bounded() {
+        assert_eq!(retry_delay(0), Duration::from_millis(350));
+        assert_eq!(retry_delay(1), Duration::from_millis(700));
+        assert_eq!(retry_delay(2), Duration::from_millis(1400));
+        assert_eq!(retry_delay(3), Duration::from_secs(2));
+        for attempt in 0..32 {
+            assert!(retry_delay(attempt) <= IMAGE_RETRY_MAX);
+        }
+    }
+
+    #[test]
+    fn transient_http_statuses_are_classified_for_retry() {
+        for status in [408, 425, 429, 500, 502, 503, 504] {
+            assert!(is_retryable_http_status(status), "status {status}");
+        }
+        for status in [400, 401, 403, 404, 410, 422] {
+            assert!(!is_retryable_http_status(status), "status {status}");
+        }
+    }
+
+    #[test]
+    fn failed_and_pending_state_cleanup_backs_off() {
+        let now = Instant::now();
+        let mut failed: HashMap<CoverKey, FailedEntry> = HashMap::new();
+        let mut pending: HashMap<CoverKey, (i32, Instant)> = HashMap::new();
+        pending.insert("k".into(), (48, now));
+
+        record_failed(&mut failed, &mut pending, "k".into(), now);
+        assert!(!pending.contains_key("k"));
+        let entry = failed.get("k").copied().unwrap();
+        assert_eq!(entry.attempts, 1);
+        assert!(is_failed_recently(&failed, "k", FAILED_BASE_COOLDOWN, now));
+        assert!(!is_failed_recently(
+            &failed,
+            "k",
+            FAILED_BASE_COOLDOWN,
+            now + FAILED_BASE_COOLDOWN
+        ));
+
+        record_failed(&mut failed, &mut pending, "k".into(), now + Duration::from_secs(6));
+        assert_eq!(failed.get("k").unwrap().attempts, 2);
+        assert_eq!(
+            failed_cooldown(2, FAILED_BASE_COOLDOWN),
+            FAILED_BASE_COOLDOWN * 2
+        );
+        for _ in 0..10 {
+            record_failed(&mut failed, &mut pending, "k".into(), now);
+        }
+        assert_eq!(failed_cooldown(failed.get("k").unwrap().attempts, FAILED_BASE_COOLDOWN), FAILED_MAX_COOLDOWN);
+    }
+
+    #[test]
     fn failed_pruning_removes_stale_and_bounds_size() {
         let now = Instant::now();
-        let mut map: HashMap<CoverKey, Instant> = HashMap::new();
-        map.insert("stale".into(), now - FAILED_TTL - Duration::from_secs(1));
-        map.insert("fresh".into(), now);
+        let mut map: HashMap<CoverKey, FailedEntry> = HashMap::new();
+        map.insert("stale".into(), FailedEntry { at: now - FAILED_TTL - Duration::from_secs(1), attempts: 1 });
+        map.insert("fresh".into(), FailedEntry { at: now, attempts: 1 });
         prune_failed_map(&mut map, now);
         assert!(!map.contains_key("stale"));
         assert!(map.contains_key("fresh"));
 
-        let mut capped: HashMap<CoverKey, Instant> = HashMap::new();
+        let mut capped: HashMap<CoverKey, FailedEntry> = HashMap::new();
         for i in 0..(FAILED_CACHE_LIMIT + 16) {
-            capped.insert(format!("k{}", i), now);
+            capped.insert(format!("k{}", i), FailedEntry { at: now, attempts: 1 });
         }
         prune_failed_map(&mut capped, now);
         assert_eq!(capped.len(), FAILED_CACHE_LIMIT);

@@ -1040,7 +1040,25 @@ impl SubsonicClient {
         let mut resp = send(existing).map_err(|e| e.message)?;
         let mut status = resp.status();
         if status.as_u16() == 416 && existing > 0 {
-            // The server rejected our stale partial range: restart cleanly.
+            // The partial file already covers the whole remote object, or its
+            // size no longer matches the server's resource. Finish the rename
+            // when it matches; otherwise restart cleanly from zero.
+            let remote_total = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.rsplit('/').next())
+                .and_then(|v| v.trim().parse::<u64>().ok());
+            drop(resp);
+            if remote_total == Some(existing) {
+                if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    let _ = fs::create_dir_all(parent);
+                }
+                rename_replace(partial, dest).map_err(|e| {
+                    format!("subsonic: write {}: {}", dest.display(), e)
+                })?;
+                return Ok(existing);
+            }
             let _ = fs::remove_file(partial);
             existing = 0;
             resp = send(0).map_err(|e| e.message)?;
@@ -1097,6 +1115,12 @@ impl SubsonicClient {
         if done == 0 {
             let _ = fs::remove_file(partial);
             return Err("subsonic: empty stream".into());
+        }
+        if total > 0 && done < total {
+            // Keep the partial file so the next attempt resumes with Range.
+            return Err(format!(
+                "subsonic: download incomplete ({done}/{total} bytes)"
+            ));
         }
         rename_replace(partial, dest).map_err(|e| format!("subsonic: write {}: {}", dest.display(), e))?;
         Ok(done)

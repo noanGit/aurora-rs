@@ -1,11 +1,12 @@
 use std::collections::VecDeque;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rodio::{Decoder, MixerDeviceSink, Player, Source};
 use rodio::source::SeekError;
@@ -16,6 +17,7 @@ use crate::model::PitchAlgorithm;
 pub enum AudioEvent {
     Loaded { duration_ms: i64 },
     Failed(String),
+    StreamFailed(String),
     TrackEnded,
 }
 
@@ -35,6 +37,7 @@ enum Cmd {
         duration_hint_ms: i64,
         fade_in_ms: u32,
         keep_old: bool,
+        progress: Arc<StreamProgress>,
     },
     Toggle,
     Play,
@@ -77,6 +80,7 @@ impl AudioEngine {
             player_pos: None,
             player_rate: None,
             player_params: None,
+            stream_progress: None,
             output_sample_rate: 48_000,
             output_channels: 2,
             pitch_algorithm: PitchAlgorithm::Repitch,
@@ -240,6 +244,7 @@ struct ThreadState {
     player_pos: Option<Arc<AtomicI64>>,
     player_rate: Option<Arc<AtomicU32>>,
     player_params: Option<Arc<PitchParams>>,
+    stream_progress: Option<Arc<StreamProgress>>,
     output_sample_rate: u32,
     output_channels: u16,
     pitch_algorithm: PitchAlgorithm,
@@ -285,6 +290,7 @@ impl ThreadState {
         self.player_pos = None;
         self.player_rate = None;
         self.player_params = None;
+        self.stream_progress = None;
         self.fade_out = None;
         self.fade_in_remaining = 0.0;
         self.fade_in_total = 0.0;
@@ -452,6 +458,8 @@ impl ThreadState {
                     return;
                 }
                 self.current_generation = generation;
+                // Any previous stream watcher belongs to the outgoing player.
+                self.stream_progress = None;
                 // Every new track starts at its normal pitch. During a
                 // crossfade the outgoing player keeps its own pitch state.
                 self.pitch_semitones = 0;
@@ -489,7 +497,7 @@ impl ThreadState {
                     }
                 }
                 let progress = Arc::new(StreamProgress::new());
-                let part_path = part_path_for(&dest);
+                let part_path = part_path_for(&dest, generation);
                 let tx = self.cmd_tx.clone();
                 let desired = self.desired_generation.clone();
                 let generation_for_worker = generation;
@@ -503,20 +511,34 @@ impl ThreadState {
                         let dl_spawned = std::thread::Builder::new()
                             .name("aura-audio-download".to_string())
                             .spawn(move || {
-                                stream_download_to_cache(
-                                    &url,
-                                    &headers,
-                                    &dest_dl,
-                                    &part_dl,
-                                    &progress_dl,
-                                    &desired_dl,
-                                    generation_for_worker,
-                                );
+                                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                                    stream_download_to_cache(
+                                        &url,
+                                        &headers,
+                                        &dest_dl,
+                                        &part_dl,
+                                        &progress_dl,
+                                        &desired_dl,
+                                        generation_for_worker,
+                                    );
+                                }));
+                                if outcome.is_err() {
+                                    progress_dl.set_error("Audio stream failed unexpectedly".into());
+                                }
                             });
                         if dl_spawned.is_err() {
                             progress.set_error("Failed to start download".into());
-                        } else {
-                            wait_for_stream_ready(&progress, &desired, generation_for_worker);
+                        } else if let Err(err) = wait_for_stream_ready(
+                            &progress,
+                            &desired,
+                            generation_for_worker,
+                            STREAM_START_TIMEOUT,
+                        ) {
+                            if desired.load(Ordering::SeqCst) == generation_for_worker
+                                && progress.error().is_none()
+                            {
+                                progress.set_error(err);
+                            }
                         }
                         let decoder = if desired.load(Ordering::SeqCst) != generation_for_worker {
                             Err("cancelled".into())
@@ -538,6 +560,7 @@ impl ThreadState {
                             duration_hint_ms,
                             fade_in_ms,
                             keep_old,
+                            progress: progress.clone(),
                         });
                     });
                 if let Err(e) = spawned {
@@ -550,6 +573,7 @@ impl ThreadState {
                 duration_hint_ms,
                 fade_in_ms,
                 keep_old,
+                progress,
             } => {
                 if generation != self.current_generation
                     || generation != self.desired_generation.load(Ordering::SeqCst)
@@ -557,11 +581,16 @@ impl ThreadState {
                     return;
                 }
                 match decoder {
-                    Ok(dec) => self.load_decoder(dec, duration_hint_ms, sink, sink_error, fade_in_ms, keep_old),
+                    Ok(dec) => {
+                        self.load_decoder(dec, duration_hint_ms, sink, sink_error, fade_in_ms, keep_old);
+                        if self.player.is_some() {
+                            self.stream_progress = Some(progress);
+                        }
+                    }
                     Err(e) => {
                         self.stop_current();
                         self.pos.store(0, Ordering::Relaxed);
-                        self.emit(AudioEvent::Failed(e));
+                        self.emit(AudioEvent::StreamFailed(e));
                     }
                 }
             }
@@ -714,6 +743,14 @@ impl ThreadState {
             }
         }
         if self.player.is_none() {
+            return;
+        }
+        let stream_error = self.stream_progress.as_ref().and_then(|p| p.error());
+        if let Some(err) = stream_error {
+            self.stream_progress = None;
+            self.stop_current();
+            self.pos.store(0, Ordering::Relaxed);
+            self.emit(AudioEvent::StreamFailed(err));
             return;
         }
         self.sync_player_pos();
@@ -885,13 +922,49 @@ fn stream_cache_path(url: &str) -> PathBuf {
     std::env::temp_dir().join(format!("aurora-egui-stream-{hash}.{ext}"))
 }
 
-fn part_path_for(dest: &Path) -> PathBuf {
+fn part_path_for(dest: &Path, generation: u64) -> PathBuf {
     let mut name = dest
         .file_name()
         .map(|n| n.to_os_string())
         .unwrap_or_else(|| std::ffi::OsString::from("aurora-egui-stream"));
-    name.push(".part");
+    name.push(format!(".{generation}.part"));
     dest.with_file_name(name)
+}
+
+const START_BUFFER_BYTES: u64 = 256 * 1024;
+/// Streaming HTTP is bounded per operation so a dead connection cannot stall
+/// playback for minutes. Transient failures retry with backoff and resume
+/// from the partially written cache file using HTTP Range when possible.
+const STREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(12);
+const STREAM_START_TIMEOUT: Duration = Duration::from_secs(35);
+const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(20);
+const STREAM_ATTEMPTS: u32 = 3;
+const STREAM_RETRY_BASE: Duration = Duration::from_millis(400);
+const STREAM_RETRY_MAX: Duration = Duration::from_secs(3);
+
+fn is_retryable_stream_status(status: u16) -> bool {
+    matches!(status, 408 | 425 | 429) || (500..=599).contains(&status)
+}
+
+fn stream_retry_delay(attempt: u32) -> Duration {
+    let shift = attempt.min(5);
+    let ms = (STREAM_RETRY_BASE.as_millis() as u64).saturating_mul(1u64 << shift);
+    Duration::from_millis(ms.min(STREAM_RETRY_MAX.as_millis() as u64))
+}
+
+fn sleep_unless_cancelled(desired: &AtomicU64, generation: u64, duration: Duration) -> bool {
+    let deadline = Instant::now() + duration;
+    loop {
+        if desired.load(Ordering::SeqCst) != generation {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(50)));
+    }
 }
 
 struct StreamState {
@@ -929,10 +1002,16 @@ impl StreamProgress {
         self.lock().error.clone()
     }
 
+    fn has_error(&self) -> bool {
+        self.lock().error.is_some()
+    }
+
     fn set_error(&self, err: String) {
         {
             let mut st = self.lock();
-            st.error = Some(err);
+            if st.error.is_none() {
+                st.error = Some(err);
+            }
             st.complete = true;
             st.ready = true;
         }
@@ -944,17 +1023,31 @@ fn wait_for_stream_ready(
     progress: &Arc<StreamProgress>,
     desired: &Arc<AtomicU64>,
     generation: u64,
-) {
+    timeout: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
     let mut st = progress.lock();
     while !st.ready && !st.complete && st.error.is_none() {
         if desired.load(Ordering::SeqCst) != generation {
-            return;
+            return Err("cancelled".into());
         }
+        let now = Instant::now();
+        if now >= deadline {
+            drop(st);
+            let msg = "Audio stream timed out".to_string();
+            progress.set_error(msg.clone());
+            return Err(msg);
+        }
+        let wait = (deadline - now).min(Duration::from_millis(50));
         let (guard, _) = progress
             .cv
-            .wait_timeout(st, Duration::from_millis(50))
+            .wait_timeout(st, wait)
             .unwrap_or_else(|e| e.into_inner());
         st = guard;
+    }
+    match &st.error {
+        Some(err) => Err(err.clone()),
+        None => Ok(()),
     }
 }
 
@@ -987,6 +1080,7 @@ impl Read for ProgressiveReader {
         if buf.is_empty() {
             return Ok(0);
         }
+        let deadline = Instant::now() + STREAM_STALL_TIMEOUT;
         let mut st = self.progress.lock();
         loop {
             if let Some(err) = &st.error {
@@ -1010,10 +1104,18 @@ impl Read for ProgressiveReader {
             if st.complete {
                 return Ok(0);
             }
+            let now = Instant::now();
+            if now >= deadline {
+                drop(st);
+                let msg = "Audio stream stalled".to_string();
+                self.progress.set_error(msg.clone());
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, msg));
+            }
+            let wait = (deadline - now).min(Duration::from_millis(100));
             let (guard, _) = self
                 .progress
                 .cv
-                .wait_timeout(st, Duration::from_millis(100))
+                .wait_timeout(st, wait)
                 .unwrap_or_else(|e| e.into_inner());
             st = guard;
         }
@@ -1042,6 +1144,31 @@ impl Seek for ProgressiveReader {
     }
 }
 
+enum StreamDownloadError {
+    Cancelled,
+    Failed(String),
+}
+
+fn build_stream_request(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    headers: &[(String, String)],
+    range_from: Option<u64>,
+) -> reqwest::blocking::RequestBuilder {
+    let mut request = client.get(url);
+    for (key, value) in headers {
+        let name = reqwest::header::HeaderName::from_bytes(key.to_ascii_lowercase().as_bytes());
+        let val = reqwest::header::HeaderValue::from_str(value);
+        if let (Ok(name), Ok(val)) = (name, val) {
+            request = request.header(name, val);
+        }
+    }
+    if let Some(from) = range_from {
+        request = request.header(reqwest::header::RANGE, format!("bytes={}-", from));
+    }
+    request
+}
+
 fn stream_download_to_cache(
     url: &str,
     headers: &[(String, String)],
@@ -1051,77 +1178,9 @@ fn stream_download_to_cache(
     desired: &Arc<AtomicU64>,
     generation: u64,
 ) {
-    let result = (|| -> Result<(), String> {
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create cache directory: {e}"))?;
-        }
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(300))
-            .build()
-            .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
-
-        let mut request = client.get(url);
-        for (key, value) in headers {
-            let name = reqwest::header::HeaderName::from_bytes(key.to_ascii_lowercase().as_bytes());
-            let val = reqwest::header::HeaderValue::from_str(value);
-            if let (Ok(name), Ok(val)) = (name, val) {
-                request = request.header(name, val);
-            }
-        }
-
-        let mut response = request
-            .send()
-            .map_err(|e| format!("Download request failed: {e}"))?;
-        if !response.status().is_success() {
-            return Err(format!("Download failed with HTTP {}", response.status()));
-        }
-        let total = response.content_length();
-        let mut file =
-            File::create(part_path).map_err(|e| format!("Failed to create cache file: {e}"))?;
-        const START_BUFFER_BYTES: u64 = 256 * 1024;
-        let start_buffer = total
-            .map(|t| t.min(START_BUFFER_BYTES))
-            .unwrap_or(START_BUFFER_BYTES);
-        {
-            let mut st = progress.lock();
-            st.total = total;
-        }
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            if desired.load(Ordering::SeqCst) != generation {
-                return Err("cancelled".into());
-            }
-            let n = response
-                .read(&mut buf)
-                .map_err(|e| format!("Failed to write audio data: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            file.write_all(&buf[..n])
-                .map_err(|e| format!("Failed to write audio data: {e}"))?;
-            {
-                let mut st = progress.lock();
-                st.downloaded += n as u64;
-                if !st.ready && st.downloaded >= start_buffer {
-                    st.ready = true;
-                }
-            }
-            progress.cv.notify_all();
-        }
-        let _ = file.flush();
-        drop(file);
-        if desired.load(Ordering::SeqCst) != generation {
-            return Err("cancelled".into());
-        }
-        if let Err(e) = std::fs::rename(part_path, dest) {
-            // Playback can still continue from the part file; caching just
-            // misses for this track.
-            let _ = e;
-        }
-        Ok(())
-    })();
-
+    let result = stream_download_inner(
+        url, headers, dest, part_path, progress, desired, generation,
+    );
     match result {
         Ok(()) => {
             let mut st = progress.lock();
@@ -1130,10 +1189,207 @@ fn stream_download_to_cache(
             drop(st);
             progress.cv.notify_all();
         }
-        Err(e) => {
+        Err(StreamDownloadError::Cancelled) => {
             let _ = std::fs::remove_file(part_path);
-            progress.set_error(e);
+            if progress.error().is_none() {
+                progress.set_error("cancelled".into());
+            }
         }
+        Err(StreamDownloadError::Failed(e)) => {
+            let _ = std::fs::remove_file(part_path);
+            if progress.error().is_none() {
+                progress.set_error(e);
+            } else {
+                progress.cv.notify_all();
+            }
+        }
+    }
+}
+
+fn stream_download_inner(
+    url: &str,
+    headers: &[(String, String)],
+    dest: &Path,
+    part_path: &Path,
+    progress: &Arc<StreamProgress>,
+    desired: &Arc<AtomicU64>,
+    generation: u64,
+) -> Result<(), StreamDownloadError> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| StreamDownloadError::Failed(format!("Failed to create cache directory: {e}")))?;
+    }
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(STREAM_CONNECT_TIMEOUT)
+        .timeout(STREAM_IO_TIMEOUT)
+        .build()
+        .map_err(|e| StreamDownloadError::Failed(format!("Failed to build HTTP client: {e}")))?;
+    let mut file = File::create(part_path)
+        .map_err(|e| StreamDownloadError::Failed(format!("Failed to create cache file: {e}")))?;
+    let mut downloaded: u64 = 0;
+    let mut attempts_used: u32 = 0;
+    let mut buf = [0u8; 64 * 1024];
+
+    loop {
+        if desired.load(Ordering::SeqCst) != generation {
+            return Err(StreamDownloadError::Cancelled);
+        }
+        if progress.has_error() {
+            return Err(StreamDownloadError::Cancelled);
+        }
+        let request = build_stream_request(
+            &client,
+            url,
+            headers,
+            (downloaded > 0).then_some(downloaded),
+        );
+        let mut response = match request.send() {
+            Ok(resp) => resp,
+            Err(e) => {
+                if attempts_used + 1 < STREAM_ATTEMPTS {
+                    let delay = stream_retry_delay(attempts_used);
+                    attempts_used += 1;
+                    if !sleep_unless_cancelled(desired, generation, delay) {
+                        return Err(StreamDownloadError::Cancelled);
+                    }
+                    continue;
+                }
+                return Err(StreamDownloadError::Failed(format!("Download request failed: {e}")));
+            }
+        };
+        let status = response.status();
+        if status.as_u16() == 416 && downloaded > 0 {
+            // The partial file already covers the whole remote object.
+            let _ = file.flush();
+            drop(file);
+            if desired.load(Ordering::SeqCst) != generation {
+                return Err(StreamDownloadError::Cancelled);
+            }
+            let _ = std::fs::rename(part_path, dest);
+            return Ok(());
+        }
+        if !status.is_success() {
+            if is_retryable_stream_status(status.as_u16())
+                && attempts_used + 1 < STREAM_ATTEMPTS
+            {
+                let delay = stream_retry_delay(attempts_used);
+                attempts_used += 1;
+                if !sleep_unless_cancelled(desired, generation, delay) {
+                    return Err(StreamDownloadError::Cancelled);
+                }
+                continue;
+            }
+            return Err(StreamDownloadError::Failed(format!(
+                "Download failed with HTTP {}",
+                status
+            )));
+        }
+        let resumed = downloaded > 0 && status.as_u16() == 206;
+        if downloaded > 0 && !resumed {
+            // The server ignored our Range request. Restarting from zero is
+            // only safe before the decoder starts reading the shared file.
+            let playing = progress.lock().ready;
+            if playing {
+                return Err(StreamDownloadError::Failed(
+                    "Stream server ignored resume range".into(),
+                ));
+            }
+            file = File::create(part_path).map_err(|e| {
+                StreamDownloadError::Failed(format!("Failed to write audio data: {e}"))
+            })?;
+            downloaded = 0;
+        }
+        let total = response.content_length().map(|n| {
+            if resumed {
+                downloaded + n
+            } else {
+                n
+            }
+        });
+        let expected_total = total;
+        let start_buffer = total
+            .map(|t| t.min(START_BUFFER_BYTES))
+            .unwrap_or(START_BUFFER_BYTES);
+        {
+            let mut st = progress.lock();
+            if st.error.is_some() {
+                return Err(StreamDownloadError::Cancelled);
+            }
+            st.total = total;
+            st.downloaded = downloaded;
+            if !st.ready && downloaded >= start_buffer {
+                st.ready = true;
+            }
+        }
+        progress.cv.notify_all();
+
+        let mut read_failed = None;
+        loop {
+            if desired.load(Ordering::SeqCst) != generation {
+                return Err(StreamDownloadError::Cancelled);
+            }
+            if progress.has_error() {
+                return Err(StreamDownloadError::Cancelled);
+            }
+            let n = match response.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) => {
+                    read_failed = Some(e);
+                    break;
+                }
+            };
+            if progress.has_error() {
+                return Err(StreamDownloadError::Cancelled);
+            }
+            file.write_all(&buf[..n])
+                .map_err(|e| StreamDownloadError::Failed(format!("Failed to write audio data: {e}")))?;
+            downloaded += n as u64;
+            {
+                let mut st = progress.lock();
+                if st.error.is_some() {
+                    return Err(StreamDownloadError::Cancelled);
+                }
+                st.downloaded = downloaded;
+                if !st.ready && st.downloaded >= start_buffer {
+                    st.ready = true;
+                }
+            }
+            progress.cv.notify_all();
+        }
+        if read_failed.is_none() {
+            if let Some(expected) = expected_total {
+                if downloaded < expected {
+                    read_failed = Some(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!("stream ended early ({downloaded}/{expected} bytes)"),
+                    ));
+                }
+            }
+        }
+        if let Some(e) = read_failed {
+            if attempts_used + 1 < STREAM_ATTEMPTS {
+                let delay = stream_retry_delay(attempts_used);
+                attempts_used += 1;
+                if !sleep_unless_cancelled(desired, generation, delay) {
+                    return Err(StreamDownloadError::Cancelled);
+                }
+                continue;
+            }
+            return Err(StreamDownloadError::Failed(format!(
+                "Stream interrupted: {e}"
+            )));
+        }
+        let _ = file.flush();
+        drop(file);
+        if desired.load(Ordering::SeqCst) != generation {
+            return Err(StreamDownloadError::Cancelled);
+        }
+        if std::fs::rename(part_path, dest).is_err() {
+            // Playback can still continue from the part file; caching just
+            // misses for this track.
+        }
+        return Ok(());
     }
 }
 
@@ -2704,4 +2960,58 @@ mod tests {
     }
 
     const TAU_F64: f64 = std::f64::consts::TAU;
+
+    #[test]
+    fn stream_retry_backoff_is_exponential_and_bounded() {
+        assert_eq!(stream_retry_delay(0), Duration::from_millis(400));
+        assert_eq!(stream_retry_delay(1), Duration::from_millis(800));
+        assert_eq!(stream_retry_delay(2), Duration::from_millis(1600));
+        assert_eq!(stream_retry_delay(3), Duration::from_secs(3));
+        for attempt in 0..32 {
+            assert!(stream_retry_delay(attempt) <= STREAM_RETRY_MAX);
+        }
+    }
+
+    #[test]
+    fn stream_status_classification_retries_transient_only() {
+        for status in [408, 425, 429, 500, 502, 503, 504] {
+            assert!(is_retryable_stream_status(status), "status {status}");
+        }
+        for status in [400, 401, 403, 404, 416, 422] {
+            assert!(!is_retryable_stream_status(status), "status {status}");
+        }
+    }
+
+    #[test]
+    fn cancelled_retry_sleep_wakes_promptly() {
+        let desired = Arc::new(AtomicU64::new(2));
+        let started = Instant::now();
+        assert!(!sleep_unless_cancelled(&desired, 1, Duration::from_secs(5)));
+        assert!(started.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn stream_progress_error_and_cancellation_clear_waits() {
+        let progress = Arc::new(StreamProgress::new());
+        let desired = Arc::new(AtomicU64::new(7));
+        // A stale generation does not block waiting for initial buffering.
+        assert_eq!(
+            wait_for_stream_ready(&progress, &desired, 6, Duration::from_secs(5)),
+            Err("cancelled".into())
+        );
+        progress.set_error("boom".into());
+        {
+            let st = progress.lock();
+            assert!(st.ready && st.complete);
+            assert_eq!(st.error.as_deref(), Some("boom"));
+        }
+        // Errors wake blocked readers instead of hanging playback forever.
+        let tmp = std::env::temp_dir().join(format!("aurora-stream-test-{}.bin", std::process::id()));
+        let file = File::create(&tmp).unwrap();
+        let mut reader = ProgressiveReader::new(progress.clone(), file);
+        let mut buf = [0u8; 16];
+        let err = reader.read(&mut buf).unwrap_err();
+        assert!(err.to_string().contains("boom"));
+        let _ = std::fs::remove_file(&tmp);
+    }
 }

@@ -865,7 +865,7 @@ impl App {
             playlists: vec![], playlists_loaded: false, playlists_loading: false, playlists_error: String::new(),
             search: SearchState::default(), search_seq: 0,
             fav_overrides: HashMap::new(), album_fav_overrides: HashMap::new(), artist_fav_overrides: HashMap::new(), starred_song_ids: HashSet::new(), starred_album_ids: HashSet::new(), starred_artist_ids: HashSet::new(), ratings: HashMap::new(),
-            queue: vec![], queue_pos: 0, shuffle: false, repeat: "off".into(), current_song: None, playing: false, track_loaded: false,
+            queue: vec![], queue_pos: 0, shuffle: false, repeat: "off".into(), current_song: None, playing: false, track_loaded: false, playback_fail_streak: 0,
             position_ms: 0, duration_ms: 0, pitch_semitones: 0, pitch_algorithm, lyrics: LyricsState::default(), lyrics_loading_seq: 0, downloads: vec![], download_raw: HashMap::new(), download_cancel: HashMap::new(), mixes: vec![], mixes_ready: false, mixes_loading: false, mixes_nonce: 0, mixes_job_seq: 0,
             wrapped: WrappedState::default(), radar_releases: vec![], radar_loaded: false, radar_loading: false, radar_auto_requested: false, radar_error: String::new(), radar_in_library: HashSet::new(), radar_hidden: HashSet::new(), radar_unfollowed: Vec::new(), lyrics_server_testing: false, lyrics_server_check_ok: false, lyrics_server_check_error: String::new(), radar_track_lists: HashMap::new(), radar_track_loading: HashSet::new(), radar_track_errors: HashMap::new(), radar_store_seq: 0, startup_loaded: false, history_records: vec![], play_history_path: paths.data_dir.join("play-history.json"),
             images, audio, ui, tx, rx, connect_started: false, initial_connect_done: false,
@@ -874,7 +874,7 @@ impl App {
             startup_time: Instant::now(), last_save: Instant::now(), config_dirty: false,
             cover_ready_seq: 0, pending_cover_size: CoverSize::Large, is_light: false, theme_synced: false,
             update_release: None, update_downloading: false, update_progress: 0, update_error: String::new(), update_quit_requested: false, tick_last: Instant::now(),
-            listen_elapsed: 0.0, listen_last_tick: None, listen_song_id: String::new(), listen_recorded_index: None, listen_recorded_secs: 0, last_eq: [0.0; 5], last_audio_vol: 1.0, bg_tint_cache: HashMap::new(), bg_tint_pending: HashSet::new(), mpris: None, discord: None, last_discord_enabled: false, discord_art_key: String::new(), discord_art_url: String::new(), debug_hud: None, debug_hud_rect: None, crossfade_next: false, splash: crate::splash::SplashState::default(),
+            listen_elapsed: 0.0, listen_last_tick: None, listen_song_id: String::new(), listen_recorded_index: None, listen_recorded_secs: 0, last_eq: [0.0; 5], last_audio_vol: 1.0, bg_tint_cache: HashMap::new(), mpris: None, discord: None, last_discord_enabled: false, discord_art_key: String::new(), discord_art_url: String::new(), debug_hud: None, debug_hud_rect: None, crossfade_next: false, splash: crate::splash::SplashState::default(),
         };
         app.last_audio_vol = app.cfg.volume as f32;
         app.ui.narrow = narrow;
@@ -3902,9 +3902,17 @@ impl App {
         match ev {
             AudioEvent::Loaded { duration_ms } => {
                 self.track_loaded = true;
+                self.playback_fail_streak = 0;
                 if duration_ms > 0 { self.duration_ms = duration_ms; } else if let Some(s) = &self.current_song { self.duration_ms = s.duration as i64 * 1000; }
             }
-            AudioEvent::Failed(e) => { self.set_note_error(i18n::tf("Playback error: {}", &[&e])); self.playing = false; }
+            AudioEvent::Failed(e) => {
+                self.playback_fail_streak = 0;
+                self.track_loaded = false;
+                self.position_ms = 0;
+                self.playing = false;
+                self.set_note_error(i18n::tf("Playback error: {}", &[&e]));
+            }
+            AudioEvent::StreamFailed(e) => self.handle_stream_failed(&e),
             AudioEvent::TrackEnded => {
                 let qualified = self.listen_recorded_index.is_some();
                 self.finalize_listen_session(true);
@@ -3919,6 +3927,42 @@ impl App {
                 self.next_track();
             }
         }
+    }
+
+    fn handle_stream_failed(&mut self, err: &str) {
+        const MAX_STREAM_SKIPS: u32 = 2;
+        self.track_loaded = false;
+        self.position_ms = 0;
+        let next_exists = self.repeat != "one"
+            && ((self.queue_pos.max(0) as usize + 1) < self.queue.len()
+                || (self.repeat == "all" && self.queue.len() > 1));
+        if next_exists && self.playback_fail_streak < MAX_STREAM_SKIPS {
+            self.playback_fail_streak += 1;
+            let title = self
+                .current_song
+                .as_ref()
+                .map(|s| s.title.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| i18n::t("Unknown title").to_string());
+            self.set_note_error(i18n::tf("Couldn't play \"{}\" — skipped", &[&title]));
+            self.finalize_listen_session(false);
+            if (self.queue_pos.max(0) as usize + 1) < self.queue.len() {
+                self.queue_pos += 1;
+            } else {
+                self.queue_pos = 0;
+            }
+            self.play_current();
+            if !self.playing {
+                self.playback_fail_streak = 0;
+                self.set_note_error(i18n::t("Playback stopped — server unreachable"));
+            }
+            return;
+        }
+        self.playback_fail_streak = 0;
+        self.playing = false;
+        self.audio.stop();
+        self.append_log(format!("Playback stream error: {err}"));
+        self.set_note_error(i18n::t("Playback stopped — server unreachable"));
     }
 
     fn update_misc(&mut self, ctx: &egui::Context, minimized: bool) {
@@ -4228,7 +4272,8 @@ impl App {
         let cover_id = self.detail_cover_id();
         if cover_id.is_empty() { return None; }
         if let Some(v) = self.bg_tint_cache.get(&cover_id) { return Some(*v); }
-        for size in [340, 320, 150] {
+        // Canonical cover sizes (plus legacy sizes from older caches).
+        for size in [1024, 640, 340, 320, 168, 150, 72] {
             let path = self.paths.cover_dir.join(cover_file_name(&cover_id, size));
             if let Ok(bytes) = std::fs::read(&path) {
                 if let Ok(img) = image::load_from_memory(&bytes) {
@@ -4242,23 +4287,11 @@ impl App {
                 }
             }
         }
-        // Cover art can still be downloading when a detail page opens (and on
-        // narrow layouts the page cover may be requested at another canonical
-        // size). Never cache a miss permanently: fetch the 340px tint source
-        // once and recompute as soon as it lands on disk.
-        let primary = self.paths.cover_dir.join(cover_file_name(&cover_id, 340));
-        let has_primary = std::fs::metadata(&primary).map(|m| m.len() > 0).unwrap_or(false);
-        if !has_primary && !self.bg_tint_pending.contains(&cover_id) {
-            if let Some(client) = self.client.clone() {
-                self.bg_tint_pending.insert(cover_id.clone());
-                let path = primary;
-                let ctx = ctx.clone();
-                std::thread::spawn(move || {
-                    let _ = client.download_cover_file(&cover_id, 340, &path);
-                    ctx.request_repaint();
-                });
-            }
-        }
+        // Cover art can still be downloading when a detail page opens. Route
+        // it through the shared image cache so retries/cooldowns are bounded
+        // and the request cannot stay pending forever; the next frame picks
+        // up the landed cover and computes the tint.
+        let _ = self.images.cover(ctx, &cover_id, 340.0);
         None
     }
 
