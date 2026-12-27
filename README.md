@@ -56,7 +56,7 @@
   <img src="docs/screenshots/album.webp" alt="Album view with release metadata and track list" width="850" />
 </p>
 
-<p align="center"><sub>Screenshots use a local demo library with real-world album metadata and artwork. Album artwork and music belong to their respective owners.</sub></p>
+<p align="center"><sub>Screenshots use a local library with real-world album metadata and artwork. Album artwork and music belong to their respective owners.</sub></p>
 
 ---
 
@@ -83,7 +83,7 @@ Aurora plays the music on your own server. Point it at **Navidrome**, or any ser
 * **Playlists, ratings & favorites** — star songs, albums and artists, rate songs from 1 to 5, create, rename and delete playlists, and add songs to playlists from any track menu.
 * **Sharing & song info** — share songs, albums and artists to Spotify, Apple Music, YouTube Music, Deezer, Yandex Music or a universal link; copy song links; inspect codec, bitrate, path, IDs and current playback format in Track Info.
 * **Linux integration** — custom macOS-style title bar with traffic-light window controls, drag, double-click maximize and resize edges; native **MPRIS2** (`org.mpris.MediaPlayer2.aurora`, works with `playerctl --player=aurora`); X11 and Wayland; Vulkan rendering; AppImage self-updates.
-* **Windows integration** — single standalone `.exe` with no installer, Direct3D 12 rendering with Vulkan fallback, WASAPI audio via CPAL, native title bar theme sync, Discord Rich Presence over named pipes, and self-updates with SHA-256 verification.
+* **Windows integration** — single standalone `.exe` with no installer, Vulkan rendering only (never Direct3D/DX12), WASAPI audio via CPAL, native title bar theme sync, Discord Rich Presence over named pipes, and self-updates with SHA-256 verification.
 * **Discord Rich Presence** — shows the current track, artist, playback state and album art (resolved through OpenSubsonic `getAlbumInfo2`, with Last.fm fallback). Disabled in Incognito Mode.
 * **Extra settings** — Last.fm, Google Gemini and File Browser sign-in / key checks; cache size controls; Home title style, section order and stats toggle; Small / Medium / Large covers; window geometry and fullscreen persistence.
 
@@ -124,7 +124,7 @@ Local data uses `~/.config/aurora`, `~/.local/share/aurora` and `~/.cache/aurora
 
 * Rust **1.85+** (edition 2024)
 * A working audio output (PipeWire / PulseAudio / ALSA on Linux, WASAPI on Windows)
-* A GPU supported by wgpu (Vulkan on Linux; Direct3D 12 or Vulkan on Windows)
+* A Vulkan-capable GPU and driver on Linux and Windows (Aurora uses Vulkan only, never Direct3D/DX12)
 * On Linux: the usual X11 / Wayland libraries and audio development packages for the Rust crates
 
 ### Build and run
@@ -154,7 +154,7 @@ The executable is written to `target/x86_64-pc-windows-gnu/release/aurora.exe`.
 
 * **Language:** Rust 1.85+ (edition 2024)
 * **UI:** egui 0.32 + eframe, custom Aurora dark/light themes, Vavin Condensed headings, embedded PNG icons and rounded cover cache
-* **Rendering:** wgpu 25 — Vulkan on Linux; Direct3D 12 with Vulkan fallback on Windows; vsync present mode
+* **Rendering:** wgpu 25 — Vulkan only on Linux and Windows (never Direct3D/DX12); FIFO vsync present mode
 * **Audio:** rodio + CPAL, MP3 / FLAC / WAV decoding, varispeed pitch, fades, crossfade and a 5-band peaking equalizer
 * **Backend:** Subsonic / OpenSubsonic REST 1.16.1 with blocking `reqwest` + rustls, resumable HTTP Range downloads, local API/cover/audio caches
 * **Metadata & extras:** LRCLIB lyrics, Deezer public catalogue for Radar and artwork, GitHub Releases API for self-updates
@@ -177,7 +177,9 @@ The executable is written to `target/x86_64-pc-windows-gnu/release/aurora.exe`.
 - `src/overlays.rs` — fullscreen Now Playing, context menus, Share / Track Info / Add to Playlist modals, pitch tuner and update modal.
 - `src/titlebar.rs` — Linux macOS-style custom title bar and resize handles.
 - `src/discord.rs`, `src/mpris.rs` — Discord Rich Presence and Linux MPRIS2 integrations.
-- `src/platform.rs` — cross-platform external URL/folder opening.
+- `src/platform.rs` — cross-platform external URL/folder opening and Windows move-loop repaint suppression.
+- `src/window_geometry.rs` — saves and restores window position, size and mode, clamped to monitor work areas.
+- `src/diag.rs` — Developer debug overlay telemetry (FPS, per-process CPU/RAM/GPU/VRAM).
 - `src/updater.rs` — self-updater for Windows `.exe` and Linux AppImage.
 - `src/splash.rs` — startup splash screen.
 - `assets/` — fonts, icons and the original Aurora app icon, embedded at compile time via `build.rs`.
@@ -192,7 +194,7 @@ The executable is written to `target/x86_64-pc-windows-gnu/release/aurora.exe`.
 * Aura, its name, design and original assets belong to [adrbn](https://github.com/adrbn). Aurora has its own name and icon. Please report bugs and support questions about Aura itself to the [official Aura repository](https://github.com/adrbn/aura).
 * Aurora is a client, not a music service. You need a Navidrome or Subsonic-compatible server that you own or have access to; Aurora does not host, provide or find music.
 * Aurora is not affiliated with or endorsed by Navidrome, Subsonic, Apple, Deezer, LRCLIB, Last.fm, Google, Discord or any other third-party service. All trademarks belong to their respective owners.
-* Screenshots in this README use a local demo library with real album metadata and artwork. Album covers and music belong to their respective artists and labels.
+* Screenshots in this README use a local library with real album metadata and artwork. Album covers and music belong to their respective artists and labels.
 
 ---
 

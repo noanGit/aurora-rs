@@ -22,6 +22,6 @@ official Aura project: https://github.com/adrbn/aura
 
 UI conventions: dark `#121212` canvas, aurora glow background, 16dp grid, sidebar 258dp, player bar 108dp, Vavin Condensed headings, PNG icons, rounded glass panels, accent `#FF2E54` by default. On Linux config/cache paths remain `~/.config/aurora`, `~/.local/share/aurora`, `~/.cache/aurora` for compatibility with existing Aura setups; on Windows they use `%AppData%\aurora` and `%LocalAppData%\aurora` (XDG overrides are still honored).
 
-Platform integration: Linux uses MPRIS2 via zbus (Linux-only dependency); other platforms use a no-op MPRIS stub. Discord RPC uses Unix sockets on Unix and `\\.\pipe\discord-ipc-N` named pipes on Windows. wgpu uses Vulkan on Linux and DX12 with Vulkan fallback on Windows.
+Platform integration: Linux uses MPRIS2 via zbus (Linux-only dependency); other platforms use a no-op MPRIS stub. Discord RPC uses Unix sockets on Unix and `\\.\pipe\discord-ipc-N` named pipes on Windows. wgpu uses Vulkan only on Linux and Windows (never Direct3D/DX12).
 
 App identity: **Aurora** in the UI, system integration, splash and sidebar wordmark. The longer **Aurora. Based on Aura.** credit appears only in the About pane and documentation, with a link to https://github.com/adrbn/aura.
