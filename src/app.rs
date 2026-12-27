@@ -1963,9 +1963,10 @@ impl App {
         if let Some(server) = self.current_server() { self.start_connect(server); }
     }
     pub fn use_server(&mut self, id: &str) {
-        self.cfg.current_server = id.to_string();
-        self.persist_config();
-        if let Some(s) = self.cfg.servers.iter().find(|s| s.id == id).cloned() { self.start_connect(s); }
+        if let Some(server) = crate::config::activate_server(&mut self.cfg, &mut self.secrets, id) {
+            self.persist_config();
+            self.start_connect(server);
+        }
     }
     pub fn ping_server(&mut self, id: &str) {
         let Some(server) = self.cfg.servers.iter().find(|s| s.id == id).cloned() else { return; };
@@ -1981,29 +1982,27 @@ impl App {
         let url = url.trim().to_string();
         if url.is_empty() || user.trim().is_empty() { self.set_note_error_scoped(i18n::t("Server URL and username are required."), NoteScope::Servers); return; }
         let url = if url.starts_with("http://") || url.starts_with("https://") { url } else { format!("http://{}", url) };
-        let id = make_id();
-        let srv = Server { id: id.clone(), url: url.clone(), local_url: String::new(), username: user.trim().to_string(), friendly_name: friendly.trim().to_string(), password: String::new(), api_key: String::new(), headers: HashMap::new() };
-        self.cfg.servers.push(srv.clone());
-        self.cfg.current_server = id.clone();
-        self.secrets.insert(id.clone(), Secret { password: pass, ..Default::default() });
+        let user = user.trim().to_string();
+        let srv = crate::config::add_or_update_server(
+            &mut self.cfg,
+            &mut self.secrets,
+            &url,
+            &user,
+            &pass,
+            &friendly,
+            make_id,
+        );
         self.persist_config();
         self.start_connect(srv);
     }
     pub fn update_server(&mut self, id: &str, friendly: &str, url: &str, user: &str, pass: Option<&str>) -> Result<(), String> {
-        let url = url.trim();
-        let user = user.trim();
-        if url.is_empty() || user.is_empty() { return Err(i18n::t("Server URL and username are required.").into()); }
-        let url = if url.starts_with("http://") || url.starts_with("https://") { url.to_string() } else { format!("http://{}", url) };
-        let Some(idx) = self.cfg.servers.iter().position(|s| s.id == id) else { return Err(i18n::t("Server not found.").into()); };
-        self.cfg.servers[idx].friendly_name = friendly.trim().to_string();
-        self.cfg.servers[idx].url = url;
-        self.cfg.servers[idx].username = user.to_string();
-        if let Some(p) = pass {
-            let sec = self.secrets.entry(id.to_string()).or_default();
-            sec.password = p.to_string();
-        }
+        let active_id = self.cfg.current_server.clone();
+        crate::config::update_saved_server(&mut self.cfg, &mut self.secrets, id, friendly, url, user, pass)?;
         self.persist_config();
-        if self.cfg.current_server == id {
+        if self.cfg.current_server == id || active_id == id {
+            if let Some(client) = self.client.as_ref() {
+                client.clear_api_cache();
+            }
             if let Some(srv) = self.current_server() { self.start_connect(srv); }
         }
         self.set_note_success_scoped(i18n::t("Server updated."), NoteScope::Servers);
@@ -3964,15 +3963,33 @@ impl App {
         let form_x = rect.min.x + panel_w + 58.0;
         let form_w = (rect.max.x - form_x - 58.0).min(900.0).max(300.0);
         let id = |s: &str| egui::Id::new(s);
-        if ui.data_mut(|d| d.get_temp::<String>(id("welcome_url")).is_none()) {
-            let srv = self.current_server();
-            ui.data_mut(|d| {
-                d.insert_temp(id("welcome_url"), srv.as_ref().map(|s| s.url.clone()).unwrap_or_default());
-                d.insert_temp(id("welcome_user"), srv.as_ref().map(|s| s.username.clone()).unwrap_or_default());
-                d.insert_temp(id("welcome_pass"), srv.as_ref().map(|s| self.secrets.get(&s.id).map(|x| x.password.clone()).unwrap_or_default()).unwrap_or_default());
-                d.insert_temp(id("welcome_friendly"), srv.as_ref().map(|s| s.friendly_name.clone()).unwrap_or_default());
-            });
-        }
+        let srv = self.current_server();
+        let srv_url = srv.as_ref().map(|s| s.url.clone()).unwrap_or_default();
+        let srv_user = srv.as_ref().map(|s| s.username.clone()).unwrap_or_default();
+        let srv_pass = srv
+            .as_ref()
+            .map(|s| self.secrets.get(&s.id).map(|x| x.password.clone()).unwrap_or_default())
+            .unwrap_or_default();
+        let srv_friendly = srv.as_ref().map(|s| s.friendly_name.clone()).unwrap_or_default();
+        let source_key = format!(
+            "{}\n{}\n{}\n{}\n{}",
+            srv.as_ref().map(|s| s.id.as_str()).unwrap_or(""),
+            srv_url,
+            srv_user,
+            srv_pass,
+            srv_friendly
+        );
+        ui.data_mut(|d| {
+            let previous = d.get_temp::<String>(id("welcome_source"));
+            if previous.as_deref() == Some(source_key.as_str()) {
+                return;
+            }
+            d.insert_temp(id("welcome_source"), source_key);
+            d.insert_temp(id("welcome_url"), srv_url);
+            d.insert_temp(id("welcome_user"), srv_user);
+            d.insert_temp(id("welcome_pass"), srv_pass);
+            d.insert_temp(id("welcome_friendly"), srv_friendly);
+        });
         let title_h = 80.0;
         let y0 = rect.min.y + (rect.height() - 360.0) * 0.5;
         widgets::paint_text(ui, Rect::from_min_size(Pos2::new(form_x, y0), Vec2::new(form_w, 64.0)), i18n::t("Connect to your server"), widgets::heading_font(47.0), theme.text, egui::Align2::LEFT_TOP, true);
@@ -3998,15 +4015,17 @@ impl App {
             let err = if !self.connect_error.is_empty() { self.connect_error.clone() } else { self.note.clone() };
             widgets::paint_text(ui, Rect::from_min_size(Pos2::new(form_x, fy), Vec2::new(form_w, 24.0)), &err, widgets::font(13.0), Color32::from_rgb(0xFF,0x9F,0x0A), egui::Align2::LEFT_TOP, true);
         }
-        let btn = Rect::from_min_size(Pos2::new(form_x, fy + 30.0), Vec2::new(140.0, 40.0));
-        if widgets::accent_pill_button(ui, btn, i18n::t("Connect"), None, &mut self.images, theme).clicked() {
-            let (url, user, pass, friendly) = ui.data_mut(|d| (
-                d.get_temp::<String>(id("welcome_url")).unwrap_or_default(),
-                d.get_temp::<String>(id("welcome_user")).unwrap_or_default(),
-                d.get_temp::<String>(id("welcome_pass")).unwrap_or_default(),
-                d.get_temp::<String>(id("welcome_friendly")).unwrap_or_default(),
-            ));
-            self.save_new_server(url, user, pass, friendly);
+        if !self.connecting {
+            let btn = Rect::from_min_size(Pos2::new(form_x, fy + 30.0), Vec2::new(140.0, 40.0));
+            if widgets::accent_pill_button(ui, btn, i18n::t("Connect"), None, &mut self.images, theme).clicked() {
+                let (url, user, pass, friendly) = ui.data_mut(|d| (
+                    d.get_temp::<String>(id("welcome_url")).unwrap_or_default(),
+                    d.get_temp::<String>(id("welcome_user")).unwrap_or_default(),
+                    d.get_temp::<String>(id("welcome_pass")).unwrap_or_default(),
+                    d.get_temp::<String>(id("welcome_friendly")).unwrap_or_default(),
+                ));
+                self.save_new_server(url, user, pass, friendly);
+            }
         }
     }
 

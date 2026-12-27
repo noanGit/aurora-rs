@@ -1880,29 +1880,24 @@ fn pane_servers(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
             set_temp_string(ui, "settings.server.user", String::new());
             set_temp_string(ui, "settings.server.pass", String::new());
         } else {
-            let url = if url_trim.starts_with("http://") || url_trim.starts_with("https://") {
-                url_trim
-            } else {
-                format!("http://{}", url_trim)
-            };
-            if let Some(srv) = app.cfg.servers.iter_mut().find(|x| x.id == cur_edit) {
-                srv.url = url;
-                srv.friendly_name = name.trim().to_string();
-                srv.username = user_trim;
-            }
-            app.secrets.entry(cur_edit.clone()).or_default().password = pass;
-            app.persist_config();
             let active = app.cfg.current_server == cur_edit;
-            set_temp_string(ui, "settings.server.edit_id", String::new());
-            set_temp_string(ui, "settings.server.name", String::new());
-            set_temp_string(ui, "settings.server.url", String::new());
-            set_temp_string(ui, "settings.server.user", String::new());
-            set_temp_string(ui, "settings.server.pass", String::new());
-            if active {
-                app.refresh_server();
-                set_temp_string(ui, "settings.server.note", connecting_label.to_string());
-            } else {
-                set_temp_string(ui, "settings.server.note", String::new());
+            match app.update_server(&cur_edit, &name, &url_trim, &user_trim, Some(&pass)) {
+                Ok(()) => {
+                    set_temp_string(ui, "settings.server.edit_id", String::new());
+                    set_temp_string(ui, "settings.server.name", String::new());
+                    set_temp_string(ui, "settings.server.url", String::new());
+                    set_temp_string(ui, "settings.server.user", String::new());
+                    set_temp_string(ui, "settings.server.pass", String::new());
+                    if active && app.cfg.current_server == cur_edit {
+                        set_temp_string(ui, "settings.server.note", connecting_label.to_string());
+                    } else {
+                        set_temp_string(ui, "settings.server.note", String::new());
+                    }
+                }
+                Err(msg) => {
+                    app.set_note_error_scoped(msg.clone(), NoteScope::Servers);
+                    set_temp_string(ui, "settings.server.note", msg);
+                }
             }
         }
     }
