@@ -717,6 +717,10 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         Pos2::new(rect.left(), nav_y),
         Pos2::new(rect.right(), nav_y + nav_h),
     );
+    // Highlight the route the user just picked right away, even while the
+    // old page is still fading out; `app.route` itself only commits at the
+    // midpoint of the transition.
+    let displayed_route = app.displayed_route().clone();
     // Remember the most recent root section so detail / search / settings
     // routes can keep their ancestor highlighted even if the shell resets
     // `section_route` to the current route's own section.
@@ -725,22 +729,21 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         .data(|d| d.get_temp::<String>(last_root_id))
         .unwrap_or_default();
     if !matches!(
-        &app.route,
+        &displayed_route,
         Route::Detail(..) | Route::Search | Route::Settings
     ) {
-        let sec = app.route.section();
+        let sec = displayed_route.section();
         if last_root != sec {
             last_root = sec.to_string();
             ui.data_mut(|d| d.insert_temp(last_root_id, last_root.clone()));
         }
     }
-    let ancestor_section: String = if matches!(&app.route, Route::Search | Route::Settings)
-        && (app.section_route == "search" || app.section_route == "settings")
+    let ancestor_section: String = if matches!(&displayed_route, Route::Search | Route::Settings)
         && !last_root.is_empty()
     {
         last_root
     } else {
-        app.section_route.clone()
+        displayed_route.section().to_string()
     };
     let total_nav_h = nav_total_height();
     let nav_scroll_id = Id::new("aura_sidebar_nav_scroll_offset");
@@ -779,10 +782,10 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                         Pos2::new(nav_area.left() + 12.0, origin.y + y),
                         Pos2::new(nav_area.right() - 12.0, origin.y + y + 38.0),
                     );
-                    let active_root = &app.route == route;
+                    let active_root = &displayed_route == route;
                     let selected_ancestor = !active_root
                         && matches!(
-                            &app.route,
+                            &displayed_route,
                             Route::Detail(..) | Route::Search | Route::Settings
                         )
                         && ancestor_section == route.section();

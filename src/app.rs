@@ -1357,6 +1357,15 @@ impl App {
             history_target,
         });
     }
+    /// Route that navigation UI should treat as active. During the fade-out
+    /// half of a page transition the target is already chosen, so selectors
+    /// can highlight it immediately instead of waiting for the fade to finish.
+    pub fn displayed_route(&self) -> &Route {
+        match &self.ui.route_fade {
+            Some(fade) if fade.phase == crate::state::RouteFadePhase::Out => &fade.target,
+            _ => &self.route,
+        }
+    }
     pub fn select_route(&mut self, route: Route) {
         self.begin_route_transition(route, None);
     }
