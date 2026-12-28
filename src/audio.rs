@@ -105,6 +105,8 @@ impl AudioEngine {
             cross_base_volume: 1.0,
             last_tick: std::time::Instant::now(),
             preloader: preloader.clone(),
+            tail_until: None,
+            rejected_rates: Vec::new(),
         };
 
         let _ = std::thread::Builder::new()
@@ -292,7 +294,17 @@ struct ThreadState {
     cross_base_volume: f32,
     last_tick: std::time::Instant,
     preloader: Arc<Preloader>,
+    /// When the device has played the end of the track that ended last.
+    tail_until: Option<Instant>,
+    /// Sample rates that the device does not accept.
+    rejected_rates: Vec<u32>,
 }
+
+/// A track has ended for us when its last samples are in the output buffer.
+/// That holds up to 100 ms, and the system adds some of its own.
+const OUTPUT_TAIL: Duration = Duration::from_millis(150);
+/// DACs are mute for a moment when their sample rate changes.
+const RATE_CHANGE_SILENCE: Duration = Duration::from_millis(300);
 
 impl ThreadState {
     fn emit(&self, ev: AudioEvent) {
@@ -359,6 +371,26 @@ impl ThreadState {
         self.load_decoder(decoder, duration_hint_ms, sink, sink_error, fade_in_ms, keep_old);
     }
 
+    /// Move the output to another sample rate without losing the end of the
+    /// last track or the start of the next one.
+    fn reopen_sink(&mut self, sink: &mut Option<MixerDeviceSink>, old_rate: u32, new_rate: u32) {
+        if let Some(until) = self.tail_until.take() {
+            std::thread::sleep(until.saturating_duration_since(Instant::now()));
+        }
+        // Close the old stream first. The system can only change the rate of
+        // the device once nothing uses it any more.
+        *sink = None;
+        *sink = open_sink_at_rate(new_rate);
+        if sink.is_some() {
+            // An empty sink plays silence.
+            std::thread::sleep(RATE_CHANGE_SILENCE);
+        } else {
+            self.rejected_rates.push(new_rate);
+            *sink = open_sink_at_rate(old_rate)
+                .or_else(|| rodio::DeviceSinkBuilder::open_default_sink().ok());
+        }
+    }
+
     fn load_decoder<S>(
         &mut self,
         decoder: S,
@@ -408,11 +440,14 @@ impl ThreadState {
                 .as_ref()
                 .map(|s| s.config().sample_rate().get())
                 .unwrap_or(0);
-            if current_rate != source_rate {
-                if let Some(new_sink) = open_sink_at_rate(source_rate) {
-                    *sink = Some(new_sink);
-                }
+            if current_rate != source_rate && !self.rejected_rates.contains(&source_rate) {
+                self.reopen_sink(sink, current_rate, source_rate);
             }
+        }
+        if sink.is_none() {
+            self.stop_current();
+            self.emit(AudioEvent::Failed("No audio output device".to_string()));
+            return;
         }
         if let Some(s) = sink.as_ref() {
             self.output_sample_rate = s.config().sample_rate().get();
@@ -484,6 +519,10 @@ impl ThreadState {
                     return;
                 }
                 self.current_generation = generation;
+                if sink.is_none() {
+                    // The device may be back.
+                    *sink = rodio::DeviceSinkBuilder::open_default_sink().ok();
+                }
                 // Any previous stream watcher belongs to the outgoing player.
                 self.stream_progress = None;
                 // Every new track starts at its normal pitch. During a
@@ -797,6 +836,7 @@ impl ThreadState {
         if ended_now {
             if !self.ended {
                 self.ended = true;
+                self.tail_until = Some(Instant::now() + OUTPUT_TAIL);
                 self.set_playing(false);
                 self.emit(AudioEvent::TrackEnded);
             }
