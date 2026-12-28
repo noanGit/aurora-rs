@@ -1040,9 +1040,6 @@ fn urlencode_query(s: &str) -> String {
     out
 }
 
-/// How many tracks of the queue to download ahead of the current one.
-const PRELOAD_TRACKS: usize = 3;
-
 /// Where the audio of a song comes from.
 enum SongSource {
     Local(PathBuf),
@@ -2304,7 +2301,7 @@ impl App {
     fn update_preload(&mut self) {
         use std::hash::{Hash, Hasher};
         if !self.track_loaded { return; }
-        let next = upcoming_tracks(self.queue_pos, self.queue.len(), &self.repeat, PRELOAD_TRACKS);
+        let next = upcoming_tracks(self.queue_pos, self.queue.len(), &self.repeat, self.cfg.preload_count());
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         for &i in &next {
             self.queue[i].id.hash(&mut hasher);
@@ -3052,22 +3049,9 @@ impl App {
                 }
             }
         }
+        self.audio.clear_cache();
         self.images.clear_cover_memory();
         self.set_note_success(i18n::t("Cache cleared."));
-    }
-    pub fn cache_size_bytes(&self) -> i64 {
-        fn walk(p: &std::path::Path) -> i64 {
-            let mut total = 0;
-            if let Ok(rd) = std::fs::read_dir(p) {
-                for e in rd.flatten() {
-                    let path = e.path();
-                    if path.is_dir() { total += walk(&path); }
-                    else if let Ok(m) = e.metadata() { total += m.len() as i64; }
-                }
-            }
-            total
-        }
-        walk(&self.paths.cache_dir)
     }
 
     fn save_downloads_file(&mut self) {
@@ -4673,6 +4657,7 @@ impl App {
         // Audio events and position.
         let events = self.audio.poll();
         for ev in events { self.handle_audio_event(ev); }
+        self.audio.set_cache_limit(self.cfg.audio_cache_limit());
         self.update_preload();
         self.apply_audio_volume();
         if self.playing {

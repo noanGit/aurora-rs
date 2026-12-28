@@ -2211,6 +2211,30 @@ fn pane_playback(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
     });
     vspace(ui, 14.0);
 
+    card(ui, theme, Some("Queue"), |ui| {
+        if let Some(v) = spin_row(
+            ui,
+            "pb:preload",
+            "Songs to preload",
+            app.cfg.preload_count() as i32,
+            0,
+            crate::model::MAX_PRELOAD_TRACKS,
+            1,
+            theme,
+            &mut app.images,
+        ) {
+            app.cfg.preload_tracks = v;
+            dirty = true;
+        }
+        note_block(
+            ui,
+            "The next songs in the queue are downloaded ahead of time, so playback doesn't have to wait for them. 0 turns this off.",
+            theme.muted,
+            12.0,
+        );
+    });
+    vspace(ui, 14.0);
+
     card(ui, theme, Some("Sound"), |ui| {
         if toggle_row(
             ui,
@@ -3014,15 +3038,15 @@ fn downloads_dir_bytes(ui: &egui::Ui, dir: &std::path::Path) -> i64 {
     v
 }
 
-fn cache_size_bytes_cached(ui: &egui::Ui, app: &App) -> i64 {
+fn cache_size_bytes_cached(ui: &egui::Ui) -> i64 {
     let now = ui.input(|i| i.time);
     let id = egui::Id::new("aura_cached_cache_size_bytes");
     if let Some((t, v)) = ui.data(|d| d.get_temp::<(f64, i64)>(id)) {
-        if now >= t && now - t < 60.0 {
+        if now >= t && now - t < 2.0 {
             return v;
         }
     }
-    let v = app.cache_size_bytes();
+    let v = crate::audio::stream_cache_size().min(i64::MAX as u64) as i64;
     ui.data_mut(|d| d.insert_temp(id, (now, v)));
     v
 }
@@ -3143,7 +3167,7 @@ fn pane_settings_downloads(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> b
 
     let cache_enabled = app.cfg.cache_enabled;
     let cache_bytes = if cache_enabled {
-        cache_size_bytes_cached(ui, app)
+        cache_size_bytes_cached(ui)
     } else {
         0
     };
@@ -3212,6 +3236,12 @@ fn pane_settings_downloads(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> b
                 dirty = true;
             }
             value_row(ui, "Audio Cache", &format_bytes(cache_bytes), theme);
+            note_block(
+                ui,
+                "When the cache is full, the songs you haven't played for the longest are removed first.",
+                theme.muted,
+                12.0,
+            );
 
             let w = ui.available_width().max(160.0);
             let (_, r) = ui.allocate_space(Vec2::new(w, 46.0));

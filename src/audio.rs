@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use rodio::{Decoder, MixerDeviceSink, Player, Source};
 use rodio::source::SeekError;
@@ -178,6 +178,17 @@ impl AudioEngine {
     /// current one is complete. Replaces the previous list.
     pub fn preload(&mut self, tracks: Vec<PreloadTrack>) {
         self.preloader.set(tracks);
+    }
+
+    /// How many bytes of streamed audio to keep. Past that, the tracks that
+    /// have not been played for the longest time are removed.
+    pub fn set_cache_limit(&mut self, bytes: u64) {
+        self.preloader.set_limit(bytes);
+    }
+
+    /// Remove all streamed audio except for the current track and the next ones.
+    pub fn clear_cache(&mut self) {
+        self.preloader.prune(0);
     }
 
     pub fn toggle(&mut self) {
@@ -508,6 +519,7 @@ impl ThreadState {
                 let dest = stream_cache_path(&url);
                 let preload = self.preloader.start_track(Some(&dest));
                 if preload.is_none() && is_cached(&dest) {
+                    set_last_played(&dest, SystemTime::now());
                     self.load_path(&dest, duration_hint_ms, sink, sink_error, fade_in_ms, keep_old);
                     return;
                 }
@@ -943,7 +955,7 @@ fn stream_cache_path(url: &str) -> PathBuf {
         }
     }
 
-    std::env::temp_dir().join(format!("aurora-egui-stream-{hash}.{ext}"))
+    std::env::temp_dir().join(format!("{STREAM_CACHE_PREFIX}{hash}.{ext}"))
 }
 
 fn part_path_for(dest: &Path, generation: u64) -> PathBuf {
@@ -953,6 +965,55 @@ fn part_path_for(dest: &Path, generation: u64) -> PathBuf {
         .unwrap_or_else(|| std::ffi::OsString::from("aurora-egui-stream"));
     name.push(format!(".{generation}.part"));
     dest.with_file_name(name)
+}
+
+const STREAM_CACHE_PREFIX: &str = "aurora-egui-stream-";
+/// Unfinished downloads that are this old were left behind by a crash.
+const STALE_PART_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+struct CachedStream {
+    path: PathBuf,
+    size: u64,
+    /// The modification time. Tracks that were only preloaded have the epoch.
+    last_played: SystemTime,
+}
+
+fn set_last_played(path: &Path, time: SystemTime) {
+    // Windows needs write access for this.
+    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
+        let _ = file.set_modified(time);
+    }
+}
+
+/// The tracks in the stream cache and the unfinished downloads next to them.
+fn cached_streams(dir: &Path) -> (Vec<CachedStream>, Vec<CachedStream>) {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(STREAM_CACHE_PREFIX))
+        .filter_map(|e| {
+            let meta = e.metadata().ok().filter(|m| m.is_file())?;
+            let last_played = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            Some(CachedStream { path: e.path(), size: meta.len(), last_played })
+        })
+        .partition(|s| s.path.extension().is_none_or(|e| e != "part"))
+}
+
+/// Size of the streamed audio that is kept on disk.
+pub fn stream_cache_size() -> u64 {
+    cached_streams(&std::env::temp_dir()).0.iter().map(|s| s.size).sum()
+}
+
+/// What to remove to get below `limit`, longest unplayed first.
+fn streams_over_limit(mut streams: Vec<CachedStream>, limit: u64) -> impl Iterator<Item = CachedStream> {
+    streams.sort_by_key(|s| s.last_played);
+    let mut total: u64 = streams.iter().map(|s| s.size).sum();
+    streams.into_iter().take_while(move |s| {
+        let over = total > limit;
+        total = total.saturating_sub(s.size);
+        over
+    })
 }
 
 fn is_cached(dest: &Path) -> bool {
@@ -980,6 +1041,17 @@ struct PreloadState {
     /// The stream being played. It gets the whole connection until complete.
     playing: Option<Arc<StreamProgress>>,
     count: u32,
+    /// Cache paths of the current track and of the ones to preload. They stay
+    /// in the cache whatever its limit is.
+    current: Option<PathBuf>,
+    upcoming: Vec<PathBuf>,
+    limit: Option<u64>,
+    prune: bool,
+}
+
+enum CacheJob {
+    Prune(u64),
+    Preload(PreloadTrack, ActivePreload),
 }
 
 #[derive(Clone)]
@@ -1000,13 +1072,14 @@ impl Preloader {
     }
 
     fn set(&self, tracks: Vec<PreloadTrack>) {
+        let upcoming: Vec<PathBuf> = tracks.iter().map(|t| stream_cache_path(&t.url)).collect();
         let mut st = self.lock();
         if let Some(active) = &st.active {
-            let playing = st.playing.as_ref().is_some_and(|p| Arc::ptr_eq(p, &active.progress));
-            if !playing && !tracks.iter().any(|t| stream_cache_path(&t.url) == active.dest) {
+            if !st.is_playing(active) && !upcoming.contains(&active.dest) {
                 active.live.store(0, Ordering::SeqCst);
             }
         }
+        st.upcoming = upcoming;
         st.wanted = tracks.into();
         drop(st);
         self.cv.notify_all();
@@ -1018,6 +1091,8 @@ impl Preloader {
     fn start_track(&self, dest: Option<&Path>) -> Option<(Arc<StreamProgress>, PathBuf)> {
         let mut st = self.lock();
         st.wanted.clear();
+        st.upcoming.clear();
+        st.current = dest.map(Path::to_path_buf);
         st.playing = None;
         let active = st.active.clone()?;
         let usable = dest == Some(active.dest.as_path())
@@ -1033,13 +1108,52 @@ impl Preloader {
 
     fn wait_for(&self, playing: Arc<StreamProgress>) {
         self.lock().playing = Some(playing);
+        self.cv.notify_all();
     }
 
-    fn next(&self) -> (PreloadTrack, ActivePreload) {
+    fn set_limit(&self, bytes: u64) {
+        let mut st = self.lock();
+        if st.limit == Some(bytes) {
+            return;
+        }
+        st.limit = Some(bytes);
+        st.prune = true;
+        drop(st);
+        self.cv.notify_all();
+    }
+
+    fn prune(&self, limit: u64) {
+        self.prune_dir(&std::env::temp_dir(), limit);
+    }
+
+    fn prune_dir(&self, dir: &Path, limit: u64) {
+        let (streams, parts) = cached_streams(dir);
+        for part in parts {
+            if part.last_played.elapsed().is_ok_and(|age| age > STALE_PART_AGE) {
+                let _ = std::fs::remove_file(part.path);
+            }
+        }
+        // Locked, so that playback can't move to a track while it is removed.
+        let st = self.lock();
+        let kept = |s: &CachedStream| st.current.as_ref() == Some(&s.path) || st.upcoming.contains(&s.path);
+        let (kept, removable): (Vec<_>, Vec<_>) = streams.into_iter().partition(kept);
+        let kept: u64 = kept.iter().map(|s| s.size).sum();
+        for stream in streams_over_limit(removable, limit.saturating_sub(kept)) {
+            let _ = std::fs::remove_file(stream.path);
+        }
+    }
+
+    fn next(&self) -> CacheJob {
         let mut st = self.lock();
         loop {
             if st.playing.as_ref().is_some_and(|p| p.is_complete()) {
                 st.playing = None;
+                st.prune = true;
+            }
+            if std::mem::take(&mut st.prune) {
+                if let Some(limit) = st.limit {
+                    return CacheJob::Prune(limit);
+                }
             }
             if st.playing.is_none() {
                 while let Some(track) = st.wanted.pop_front() {
@@ -1056,10 +1170,10 @@ impl Preloader {
                         live: Arc::new(AtomicU64::new(PRELOAD_LIVE)),
                     };
                     st.active = Some(active.clone());
-                    return (track, active);
+                    return CacheJob::Preload(track, active);
                 }
             }
-            st = if st.wanted.is_empty() {
+            st = if st.wanted.is_empty() && st.playing.is_none() {
                 self.cv.wait(st).unwrap_or_else(|e| e.into_inner())
             } else {
                 self.cv.wait_timeout(st, PRELOAD_POLL).unwrap_or_else(|e| e.into_inner()).0
@@ -1069,7 +1183,13 @@ impl Preloader {
 
     fn run(&self) {
         loop {
-            let (track, active) = self.next();
+            let (track, active) = match self.next() {
+                CacheJob::Preload(track, active) => (track, active),
+                CacheJob::Prune(limit) => {
+                    self.prune(limit);
+                    continue;
+                }
+            };
             // A track that fails here is streamed as usual when its turn comes.
             let outcome = catch_unwind(AssertUnwindSafe(|| {
                 stream_download_to_cache(
@@ -1085,8 +1205,19 @@ impl Preloader {
             if outcome.is_err() {
                 active.progress.set_error("Audio stream failed unexpectedly".into());
             }
-            self.lock().active = None;
+            let mut st = self.lock();
+            if !st.is_playing(&active) {
+                set_last_played(&active.dest, SystemTime::UNIX_EPOCH);
+            }
+            st.active = None;
+            st.prune = true;
         }
+    }
+}
+
+impl PreloadState {
+    fn is_playing(&self, active: &ActivePreload) -> bool {
+        self.playing.as_ref().is_some_and(|p| Arc::ptr_eq(p, &active.progress))
     }
 }
 
@@ -3318,5 +3449,75 @@ mod tests {
         eventually("preload dropped", || preloader.lock().active.is_none());
         assert!(!part_path.exists());
         assert!(!is_cached(&stream_cache_path(&slow.url)));
+    }
+
+    #[test]
+    fn removes_the_longest_unplayed_tracks_over_the_limit() {
+        let dir = std::env::temp_dir().join(format!("aurora-prune-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let day = Duration::from_secs(24 * 60 * 60);
+        let now = SystemTime::now();
+        let file = |name: &str, last_played: SystemTime| {
+            let path = dir.join(name);
+            std::fs::write(&path, [0u8; 100]).unwrap();
+            set_last_played(&path, last_played);
+            path
+        };
+        let name = |n: &str| format!("{STREAM_CACHE_PREFIX}{n}.bin");
+        // Created newest first, so the creation order can't be what counts.
+        let yesterday = file(&name("yesterday"), now - day);
+        let last_week = file(&name("last-week"), now - 7 * day);
+        let last_month = file(&name("last-month"), now - 30 * day);
+        let never = file(&name("never"), SystemTime::UNIX_EPOCH);
+        let next = file(&name("next"), SystemTime::UNIX_EPOCH);
+        let current = file(&name("current"), now - 60 * day);
+        let old_part = file(&format!("{}.1.part", name("x")), now - 2 * day);
+        let new_part = file(&format!("{}.2.part", name("x")), now);
+        let unrelated = file("notes.txt", now - 90 * day);
+
+        let preloader = Preloader::default();
+        preloader.start_track(Some(&current));
+        preloader.lock().upcoming = vec![next.clone()];
+        let left = |files: &[&PathBuf]| files.iter().map(|f| f.exists()).collect::<Vec<_>>();
+        let tracks = [&current, &next, &yesterday, &last_week, &last_month, &never];
+
+        preloader.prune_dir(&dir, 600);
+        assert_eq!(left(&tracks), [true; 6]);
+        assert_eq!(left(&[&old_part, &new_part, &unrelated]), [false, true, true]);
+        preloader.prune_dir(&dir, 599);
+        assert_eq!(left(&tracks), [true, true, true, true, true, false]);
+        // Playing a track again makes it the last to go.
+        set_last_played(&last_month, now);
+        preloader.prune_dir(&dir, 450);
+        assert_eq!(left(&tracks), [true, true, true, false, true, false]);
+        preloader.prune_dir(&dir, 0);
+        assert_eq!(left(&tracks), [true, true, false, false, false, false]);
+        assert!(unrelated.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preloaded_tracks_count_as_unplayed() {
+        let (base, _, release) = stream_server();
+        let (plain, slow) = (track(&base, "plain"), track(&base, "slow"));
+        let preloader = start_preloader();
+        preloader.set(vec![plain.clone(), slow.clone()]);
+        eventually("second preload started", || {
+            preloader.lock().active.as_ref().is_some_and(|a| {
+                a.dest == stream_cache_path(&slow.url) && a.progress.lock().ready
+            })
+        });
+        let last_played = |t: &PreloadTrack| {
+            std::fs::metadata(stream_cache_path(&t.url)).unwrap().modified().unwrap()
+        };
+        assert_eq!(last_played(&plain), SystemTime::UNIX_EPOCH);
+        // Playback gets to this one before it is complete.
+        assert!(preloader.start_track(Some(&stream_cache_path(&slow.url))).is_some());
+        release.store(true, Ordering::SeqCst);
+        eventually("preload finished", || preloader.lock().active.is_none());
+        assert!(last_played(&slow).elapsed().unwrap() < Duration::from_secs(60));
+        for t in [plain, slow] {
+            let _ = std::fs::remove_file(stream_cache_path(&t.url));
+        }
     }
 }
