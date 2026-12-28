@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Vec2};
+use eframe::egui::emath::GuiRounding as _;
 
 use crate::i18n;
 use crate::images::{IconColor, ImageCache};
@@ -2075,13 +2076,11 @@ fn eq_faders_ui(
     let col_w = w / 5.0;
     let fader_top = area.top() + value_h + gap;
     let p = ui.painter().clone();
-    let zero_all_y = fader_top + fader_h / 2.0;
+    let ppp = ui.ctx().pixels_per_point();
+    let zero_y = widgets::line_center(fader_top + fader_h / 2.0, 1.0, ppp);
     p.line_segment(
-        [
-            Pos2::new(area.left(), zero_all_y),
-            Pos2::new(area.right(), zero_all_y),
-        ],
-        Stroke::new(1.0, theme::surface_alpha(theme, 0x18)),
+        [Pos2::new(area.left(), zero_y), Pos2::new(area.right(), zero_y)],
+        Stroke::new((ppp.round() / ppp).max(1.0 / ppp), theme::surface_alpha(theme, 0x18)),
     );
     let labels = ["60 Hz", "230 Hz", "910 Hz", "3.6 kHz", "14 kHz"];
     let mut out = gains;
@@ -2143,8 +2142,9 @@ fn eq_faders_ui(
         if resp.drag_stopped() || resp.clicked() {
             finished = true;
         }
-        let cx = fader_rect.center().x;
         let track_w = 4.0_f32;
+        let cx = widgets::line_center(fader_rect.center().x, track_w, ppp);
+        let track_w = track_w.round_to_pixels(ppp);
         let track = Rect::from_min_max(
             Pos2::new(cx - track_w / 2.0, fader_rect.top() + pad),
             Pos2::new(cx + track_w / 2.0, fader_rect.bottom() - pad),
@@ -2152,10 +2152,8 @@ fn eq_faders_ui(
         theme::fill_rrect(&p, track, 2.0, theme.track_bg);
         let usable = fader_rect.height() - 2.0 * pad;
         let y_for = |g: f64| -> f32 {
-            let frac = ((g + 12.0) / 24.0).clamp(0.0, 1.0) as f32;
-            fader_rect.top() + pad + (1.0 - frac) * usable
+            zero_y - (g / 24.0).clamp(-0.5, 0.5) as f32 * usable
         };
-        let zero_y = fader_rect.top() + pad + 0.5 * usable;
         let knob_y = y_for(gain);
         if gain.abs() > 1e-6 {
             let (top, bot) = if zero_y < knob_y {
@@ -2173,20 +2171,11 @@ fn eq_faders_ui(
                 theme::with_alpha(theme.accent, 0xF0),
             );
         }
-        let knob_r = 7.0_f32;
-        p.circle_filled(
-            Pos2::new(cx, knob_y + 1.0),
-            knob_r + 2.0,
-            Color32::from_black_alpha(0x40),
-        );
-        p.circle_filled(
+        widgets::paint_knob(
+            &p,
             Pos2::new(cx, knob_y),
-            knob_r,
+            7.0,
             Color32::from_rgb(0xF7, 0xF7, 0xFA),
-        );
-        p.circle_stroke(
-            Pos2::new(cx, knob_y),
-            knob_r,
             Stroke::new(1.5, theme.accent),
         );
     }

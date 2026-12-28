@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use eframe::egui::{self, Align2, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Response, RichText, Sense, Ui, Vec2};
+use eframe::egui::{self, Align2, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Response, RichText, Sense, Stroke, Ui, Vec2};
 use eframe::egui::emath::GuiRounding as _;
 
 use crate::images::{IconColor, ImageCache};
@@ -331,13 +331,41 @@ pub struct SliderEvent {
     pub released: Option<f32>,
 }
 
+/// Center of a line of `width` drawn around `center` on whole physical
+/// pixels. egui moves lines and rectangles there by itself, but not circles,
+/// so a knob has to be placed on this instead of `center` to look centered.
+pub fn line_center(center: f32, width: f32, ppp: f32) -> f32 {
+    let width = (width * ppp).round().max(1.0);
+    ((center * ppp - width / 2.0).round() + width / 2.0) / ppp
+}
+
+/// Round slider knob with an optional outline around it.
+pub fn paint_knob(painter: &egui::Painter, center: Pos2, radius: f32, fill: Color32, outline: Stroke) {
+    // Half pixels keep the knob symmetric on lines of odd and even width.
+    let center = center.round_to_pixels(painter.pixels_per_point() * 2.0);
+    let outer = radius + outline.width;
+    // The same on every side: an offset shadow makes the knob look shifted.
+    let shadow = egui::Shadow { offset: [0, 0], blur: 4, spread: 1, color: Color32::from_black_alpha(0x60) };
+    let rect = Rect::from_center_size(center, Vec2::splat(outer * 2.0));
+    painter.add(shadow.as_shape(rect, CornerRadius::same(outer.ceil() as u8)).with_round_to_pixels(false));
+    // A larger disc below rather than a ring around, which would leave a gap
+    // of see-through pixels between the two.
+    if !outline.is_empty() {
+        painter.circle_filled(center, outer, outline.color);
+    }
+    painter.circle_filled(center, radius, fill);
+}
+
 pub fn draw_slider_events(ui: &mut Ui, rect: Rect, value: f32, theme: &Theme, enabled: bool) -> SliderEvent {
     let resp = ui.allocate_rect(rect, if enabled { Sense::click_and_drag() } else { Sense::hover() });
     let cy = rect.center().y;
     let t_hover = theme::animate_hover(ui.ctx(), resp.id, resp.hovered() || resp.dragged());
     let thumb_r = 6.5_f32 + (7.2_f32 - 6.5_f32) * t_hover;
     let left = rect.min.x + thumb_r; let right = rect.max.x - thumb_r;
-    let track_h = 4.0;
+    let track_h = 4.0_f32;
+    let ppp = ui.ctx().pixels_per_point();
+    let cy = line_center(cy, track_h, ppp);
+    let track_h = track_h.round_to_pixels(ppp);
     let track = Rect::from_min_max(Pos2::new(left, cy - track_h / 2.0), Pos2::new(right, cy + track_h / 2.0));
     ui.painter().rect_filled(track, CornerRadius::same(2), theme.track_bg);
     let v = value.clamp(0.0, 1.0);
@@ -346,10 +374,8 @@ pub fn draw_slider_events(ui: &mut Ui, rect: Rect, value: f32, theme: &Theme, en
         let active = Rect::from_min_max(track.min, Pos2::new(tx, track.max.y));
         ui.painter().rect_filled(active, CornerRadius::same(2), theme::with_alpha(theme.accent, 0xF0));
     }
-    let shadow = Rect::from_center_size(Pos2::new(tx, cy + 1.0), Vec2::new(thumb_r * 2.0 + 2.0, thumb_r * 2.0 + 2.0));
-    ui.painter().rect_filled(shadow, CornerRadius::same((thumb_r + 1.0) as u8), Color32::from_black_alpha(0x38));
     let knob_col = if enabled { Color32::from_rgb(0xF7, 0xF7, 0xFA) } else { Color32::from_rgb(0x7A, 0x7A, 0x82) };
-    ui.painter().rect_filled(Rect::from_center_size(Pos2::new(tx, cy), Vec2::splat(thumb_r * 2.0)), CornerRadius::same((thumb_r * 2.0) as u8), knob_col);
+    paint_knob(ui.painter(), Pos2::new(tx, cy), thumb_r, knob_col, Stroke::NONE);
     let mut ev = SliderEvent::default();
     if enabled {
         let px = ui.ctx().pointer_interact_pos().map(|p| p.x).unwrap_or(tx);
@@ -373,17 +399,18 @@ pub fn draw_slider(ui: &mut Ui, rect: Rect, value: f32, theme: &Theme, enabled: 
 
 pub fn draw_toggle_switch(ui: &mut Ui, rect: Rect, on: bool, theme: &Theme) -> Response {
     let resp = ui.allocate_rect(rect, Sense::click());
+    let rect = snap_to_pixels(ui.ctx(), rect);
     let t = theme::animate_hover(ui.ctx(), resp.id, on);
     let on_col = theme.accent;
     let off_col = Color32::from_rgba_unmultiplied(0x3A, 0x37, 0x42, 0xE0);
     let track = theme::lerp_color(off_col, on_col, t);
     ui.painter().rect_filled(rect, CornerRadius::same((rect.height() / 2.0) as u8), track);
-    theme::stroke_rrect(ui.painter(), rect.shrink(0.5), rect.height() / 2.0, 1.0, Color32::from_white_alpha(0x28));
-    let x0 = rect.min.x + 3.0;
-    let x1 = rect.max.x - 21.0;
-    let knob_x = x0 + (x1 - x0) * t;
-    let knob = Rect::from_min_size(Pos2::new(knob_x, rect.min.y + 3.0), Vec2::new(18.0, 18.0));
-    ui.painter().rect_filled(knob, CornerRadius::same(9), Color32::from_rgb(0xF7, 0xF5, 0xFA));
+    theme::stroke_rrect(ui.painter(), rect, rect.height() / 2.0, 1.0, Color32::from_white_alpha(0x28));
+    let inset = rect.height() / 2.0;
+    let x0 = rect.min.x + inset;
+    let x1 = rect.max.x - inset;
+    let knob = Pos2::new(x0 + (x1 - x0) * t, rect.center().y);
+    ui.painter().circle_filled(knob, inset - 3.0, Color32::from_rgb(0xF7, 0xF5, 0xFA));
     resp
 }
 
@@ -422,6 +449,23 @@ pub fn response_clicked(ui: &mut egui::Ui, rect: Rect) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_centers_match_where_egui_draws_them() {
+        for ppp in [1.0_f32, 1.1, 1.25, 1.5, 2.0, 2.5] {
+            for step in 0..40 {
+                let wanted = 100.0 + step as f32 * 0.13;
+                for width in [1.0_f32, 4.0] {
+                    let px = (width * ppp).round();
+                    let center = line_center(wanted, width, ppp);
+                    // Both edges on whole pixels, and no more than half a pixel away.
+                    let edge = center * ppp - px / 2.0;
+                    assert!((edge - edge.round()).abs() < 0.01, "{wanted} {width} at {ppp}");
+                    assert!((center - wanted).abs() * ppp < 0.51, "{wanted} {width} at {ppp}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn cache_keys_distinguish_text_font_size_and_width() {
