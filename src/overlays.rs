@@ -3202,7 +3202,7 @@ fn modal_shell(
         .movable(false)
         .show(ctx, |ui| {
             ui.painter()
-                .rect_filled(screen, 0.0, Color32::from_black_alpha(140));
+                .rect_filled(screen, 0.0, Color32::from_black_alpha(0x73));
             let pointer_in_panel = ctx
                 .pointer_interact_pos()
                 .map(|p| panel.contains(p))
@@ -3212,7 +3212,7 @@ fn modal_shell(
                 dismiss = true;
             }
             let _panel_resp = ui.allocate_rect(panel, Sense::click());
-            theme::dialog_panel(ui.painter(), panel, 16.0, theme);
+            theme::dialog_panel(ui.painter(), panel, 18.0, theme);
             if body(app, ui, panel, theme) {
                 dismiss = true;
             }
@@ -3256,8 +3256,8 @@ fn modal_button(
     if hovered && enabled {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let radius = 8.0_f32;
-    let (bg, fg, border) = match style {
+    let radius = 7.0_f32;
+    let (bg, fg) = match style {
         BtnStyle::Accent => {
             let bg = if !enabled {
                 theme::with_alpha(theme.accent, 0x66)
@@ -3269,44 +3269,27 @@ fn modal_button(
             } else {
                 bg
             };
-            (bg, theme.accent_fg, None)
+            (bg, theme.accent_fg)
         }
-        BtnStyle::Active => {
-            if !enabled {
-                (
-                    theme::surface_alpha(theme, 0x0E),
-                    theme.faint,
-                    Some(theme::surface_alpha(theme, 0x0C)),
-                )
-            } else {
-                (theme::with_alpha(theme.accent, 0x28), theme.text, None)
-            }
-        }
+        BtnStyle::Active if enabled => (theme::with_alpha(theme.accent, 0x2E), theme.text),
         BtnStyle::Flat => {
-            let a = if !enabled { 0.0 } else { 0x12 as f32 * hover_t + if pressed { 0.06 } else { 0.0 } };
+            let a = if !enabled { 0.0 } else { 0x14 as f32 * hover_t + if pressed { 0.06 } else { 0.0 } };
             let bg = if a > 0.5 { theme::surface_alpha(theme, a.round().clamp(0.0, 255.0) as u8) } else { Color32::TRANSPARENT };
-            (bg, if enabled { theme.text_dim } else { theme.faint }, None)
+            (bg, if enabled { theme.text_dim } else { theme.faint })
         }
-        BtnStyle::Secondary => {
-            let a = if !enabled {
-                0x0E
+        BtnStyle::Secondary | BtnStyle::Active => {
+            let bg = if !enabled {
+                theme::surface_alpha(theme, 0x0E)
             } else {
-                let v = 0x1B as f32 + (0x26 - 0x1B) as f32 * hover_t + if pressed { 0.08 } else { 0.0 };
-                v.round().clamp(0.0, 255.0) as u8
+                let base = theme::card_fill(theme, hover_t);
+                if pressed { theme::lerp_color(base, theme::surface_alpha(theme, 0x24), 0.5) } else { base }
             };
-            (
-                theme::surface_alpha(theme, a),
-                if enabled { theme.text } else { theme.faint },
-                Some(theme::surface_alpha(theme, 0x0C)),
-            )
+            (bg, if enabled { theme.text } else { theme.faint })
         }
     };
     let painter = ui.painter();
     if bg != Color32::TRANSPARENT {
         theme::fill_rrect(painter, rect, radius, bg);
-    }
-    if let Some(b) = border {
-        theme::stroke_rrect(painter, rect.shrink(0.5), radius, 1.0, b);
     }
     widgets::paint_text(
         ui,
@@ -3331,14 +3314,14 @@ fn text_input(
     let hint = i18n::t(hint);
     let focused = ui.ctx().memory(|m| m.has_focus(widget_id));
     let p = ui.painter().clone();
-    theme::glass_control(&p, rect, 9.0, theme);
+    theme::fill_rrect(&p, rect, 7.0, theme::surface_alpha(theme, 0x0F));
     if focused {
         theme::stroke_rrect(
             &p,
             rect.shrink(0.75),
-            9.0,
+            7.0,
             1.5,
-            theme::with_alpha(theme.accent, 0xB0),
+            theme.accent,
         );
     }
     let pad_x = 10.0_f32;
@@ -3353,7 +3336,7 @@ fn text_input(
             .margin(egui::Margin::ZERO)
             .vertical_align(Align::Center)
             .hint_text(RichText::new(hint).color(theme.muted))
-            .font(widgets::font(15.0))
+            .font(widgets::font(13.0))
             .text_color(theme.text);
         ui.add_sized(
             Vec2::new(inner.width().max(8.0), inner.height().max(8.0)),
@@ -5320,7 +5303,7 @@ pub fn draw_update_modal(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
         .movable(false)
         .show(&ctx, |ui| {
             ui.painter()
-                .rect_filled(screen, 0.0, Color32::from_black_alpha(140));
+                .rect_filled(screen, 0.0, Color32::from_black_alpha(0x73));
             let pointer_in_panel = ctx
                 .pointer_interact_pos()
                 .map(|p| panel.contains(p))
@@ -5330,7 +5313,7 @@ pub fn draw_update_modal(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
                 outside_clicked = true;
             }
             let _panel_resp = ui.allocate_rect(panel, Sense::click());
-            theme::dialog_panel(ui.painter(), panel, 16.0, &theme);
+            theme::dialog_panel(ui.painter(), panel, 18.0, &theme);
 
             let pad = 24.0_f32;
             let btn_h = 36.0_f32;

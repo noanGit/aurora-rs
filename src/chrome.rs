@@ -889,7 +889,7 @@ fn search_dropdown_panel(painter: &egui::Painter, r: Rect, radius: f32, theme: &
     theme::glass_dropdown_panel(painter, r, radius, theme);
 }
 
-const SUGGEST_ROW_H: f32 = 40.0;
+const SUGGEST_ROW_H: f32 = 44.0;
 const HISTORY_HEADER_H: f32 = 28.0;
 
 fn top_search_geometry(app: &App, rect: Rect) -> (Rect, Option<Rect>) {
@@ -909,7 +909,7 @@ fn top_search_geometry(app: &App, rect: Rect) -> (Rect, Option<Rect>) {
     let search_w = default_w
         .min((max_right - search_x).max(100.0))
         .max(100.0);
-    let search_h = 36.0_f32;
+    let search_h = 34.0_f32;
     let search_y = rect.top() + 16.0;
     let search_rect = Rect::from_min_size(Pos2::new(search_x, search_y), Vec2::new(search_w, search_h));
     let history_visible_now = app.ui.search_query.trim().is_empty()
@@ -1012,8 +1012,16 @@ fn draw_top_search_inner(app: &mut App, ui: &mut Ui, rect: Rect) {
                 &painter,
                 search_rect.shrink(0.5),
                 search_h / 2.0,
-                1.6,
-                theme::with_alpha(theme.accent, 0xD8),
+                1.5,
+                theme::with_alpha(theme.accent, 0xD9),
+            );
+        } else {
+            theme::stroke_rrect(
+                &painter,
+                search_rect.shrink(0.5),
+                search_h / 2.0,
+                1.0,
+                theme::surface_alpha(&theme, 0x12),
             );
         }
     }
@@ -1023,16 +1031,16 @@ fn draw_top_search_inner(app: &mut App, ui: &mut Ui, rect: Rect) {
         &mut app.images,
         Rect::from_min_size(
             Pos2::new(search_rect.left() + 14.0, search_rect.top()),
-            Vec2::new(15.0, search_h),
+            Vec2::new(13.0, search_h),
         ),
         "search",
-        15.0,
+        13.0,
         IconColor::Custom(icon_tint),
     );
 
-    let text_x = search_rect.left() + 38.0;
-    let text_w = (search_w - 38.0 - 44.0).max(20.0);
-    let search_font = widgets::font(14.0);
+    let text_x = search_rect.left() + 35.0;
+    let text_w = (search_w - 35.0 - 46.0).max(20.0);
+    let search_font = widgets::font(13.0);
     let line_h = ui.fonts_mut(|f| f.row_height(&search_font));
     let line_top = widgets::row_text_top(ui.ctx(), search_rect, &search_font);
     let text_rect = Rect::from_min_size(
@@ -1059,11 +1067,11 @@ fn draw_top_search_inner(app: &mut App, ui: &mut Ui, rect: Rect) {
         .text_color(theme.text)
         .hint_text(egui::WidgetText::from(egui::text::LayoutJob::simple_singleline(
             i18n::t("Search").to_string(),
-            widgets::font(14.0),
+            widgets::font(13.0),
             ui.visuals().weak_text_color(),
         )))
         .desired_width(text_w)
-        .min_size(Vec2::new(text_w, 28.0))
+        .min_size(Vec2::new(text_w, 26.0))
         .margin(Margin::ZERO)
         .vertical_align(Align::Center);
     let resp = ui.put(text_rect, te);
@@ -1080,8 +1088,8 @@ fn draw_top_search_inner(app: &mut App, ui: &mut Ui, rect: Rect) {
                 Pos2::new(search_rect.right() - 14.0, search_rect.bottom()),
             ),
             "Ctrl F",
-            widgets::font(11.0),
-            11.0,
+            widgets::font(10.0),
+            10.0,
             ui.visuals().weak_text_color(),
             Align::Max,
             0.0,
@@ -1194,7 +1202,7 @@ fn draw_top_search_inner(app: &mut App, ui: &mut Ui, rect: Rect) {
                 .on_hover_cursor(CursorIcon::PointingHand);
             let ht = theme::animate_hover(ui.ctx(), resp.id, resp.hovered() || resp.is_pointer_button_down_on());
             if ht > 0.001 {
-                theme::fill_rrect(ui.painter(), row_rect, 8.0, theme::hover_alpha(&theme, (0x0E as f32 * ht).round() as u8));
+                theme::fill_rrect(ui.painter(), row_rect, 7.0, theme::surface_alpha(&theme, (0x14 as f32 * ht).round() as u8));
             }
             let kind = i18n::t(sug.kind.label());
             let kind_w = (widgets::text_size(ui, kind, widgets::font(11.0)).x + 6.0).max(52.0);
@@ -1205,8 +1213,8 @@ fn draw_top_search_inner(app: &mut App, ui: &mut Ui, rect: Rect) {
                     Pos2::new(row_rect.right() - 10.0 - kind_w, row_rect.bottom()),
                 ),
                 &sug.text,
-                widgets::font(14.0),
-                14.0,
+                widgets::font(13.0),
+                13.0,
                 theme.text,
                 Align::Min,
                 0.0,
@@ -1220,7 +1228,7 @@ fn draw_top_search_inner(app: &mut App, ui: &mut Ui, rect: Rect) {
                 kind,
                 widgets::font(11.0),
                 11.0,
-                theme.muted,
+                theme.text_dim,
                 Align::Max,
                 0.0,
             );
@@ -1275,9 +1283,9 @@ fn draw_top_search_inner(app: &mut App, ui: &mut Ui, rect: Rect) {
             ui,
             Rect::from_min_max(header_rect.min, Pos2::new(clear_rect.left() - 4.0, header_rect.bottom())),
             i18n::t("Recently Searched"),
-            widgets::font(11.0),
+            widgets::bold_font(11.0),
             11.0,
-            theme.muted,
+            theme.text_dim,
             Align::Min,
             0.0,
         );
@@ -1290,7 +1298,7 @@ fn draw_top_search_inner(app: &mut App, ui: &mut Ui, rect: Rect) {
             i18n::t("Clear"),
             widgets::font(11.0),
             11.0,
-            if clear_resp.hovered() { theme.accent } else { theme.muted },
+            theme.accent,
             Align::Max,
             0.0,
         );
@@ -1323,8 +1331,8 @@ fn draw_top_search_inner(app: &mut App, ui: &mut Ui, rect: Rect) {
                 theme::fill_rrect(
                     ui.painter(),
                     row_rect,
-                    8.0,
-                    theme::hover_alpha(&theme, (0x0E as f32 * row_ht).round() as u8),
+                    7.0,
+                    theme::surface_alpha(&theme, (0x14 as f32 * row_ht).round() as u8),
                 );
             }
             paint_text_row(
@@ -1334,8 +1342,8 @@ fn draw_top_search_inner(app: &mut App, ui: &mut Ui, rect: Rect) {
                     Pos2::new(close_rect.left() - 3.0, row_rect.bottom()),
                 ),
                 entry,
-                widgets::font(14.0),
-                14.0,
+                widgets::font(13.0),
+                13.0,
                 theme.text,
                 Align::Min,
                 0.0,
@@ -1724,7 +1732,7 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                 Pos2::new(rect.right(), rect.top() + 1.0),
             ),
             0.0,
-            theme::surface_alpha(&theme, 0x18),
+            theme::surface_alpha(&theme, 0x12),
         );
 
         let compact = w < 900.0;
@@ -2303,7 +2311,12 @@ pub fn draw_right_pane(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
 
     stable_scope(ui, rect, "aura_right_pane", |ui| {
         let painter = ui.painter().with_clip_rect(rect);
-        painter.rect_filled(rect, 0.0, Color32::from_black_alpha(0x38));
+        let pane_bg = if theme.dark {
+            Color32::from_black_alpha(0x38)
+        } else {
+            Color32::from_white_alpha(0x59)
+        };
+        painter.rect_filled(rect, 0.0, pane_bg);
         painter.rect_filled(
             Rect::from_min_max(
                 Pos2::new(rect.left(), rect.top()),

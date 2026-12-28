@@ -798,7 +798,7 @@ fn circle_play(
         rect,
         "play",
         icon_size,
-        th.accent_fg,
+        Color32::from_rgb(0x0A, 0x0A, 0x0A),
         alpha,
     );
     resp.clicked()
@@ -868,15 +868,15 @@ fn go_button(
         if disabled {
             base = theme::with_alpha(base, 0x66);
         }
-        theme::fill_rrect(&painter, rect, 8.0, base);
+        theme::fill_rrect(&painter, rect, 7.0, base);
         fg = th.accent_fg;
     } else {
         if disabled {
-            theme::fill_rrect(&painter, rect, 8.0, theme::surface_alpha(th, 0x0E));
+            theme::fill_rrect(&painter, rect, 7.0, theme::surface_alpha(th, 0x10));
         } else {
-            theme::fill_rrect(&painter, rect, 8.0, theme::card_fill(th, hover_t));
+            theme::fill_rrect(&painter, rect, 7.0, theme::card_fill(th, hover_t));
             if pressed {
-                theme::fill_rrect(&painter, rect, 8.0, theme::surface_alpha(th, 0x0E));
+                theme::fill_rrect(&painter, rect, 7.0, theme::surface_alpha(th, 0x10));
             }
         }
         fg = if disabled { th.faint } else { th.text };
@@ -1118,16 +1118,14 @@ fn draw_pager(
         let box_rect = Rect::from_min_size(pos2(ox + 33.0, oy + 2.0), vec2(44.0, 30.0));
         let box_focused = focused_at_start;
         let border = if box_focused {
-            theme::accent_alpha(th, 0xCC)
-        } else if th.dark {
-            th.glass_edge
+            th.accent
         } else {
-            Color32::from_black_alpha(0x28)
+            theme::surface_alpha(th, 0x12)
         };
         let hint_col = if th.dark { th.faint } else { th.muted };
         let fill_a = if box_focused { 0x1A } else { 0x12 };
-        theme::fill_rrect(ui.painter(), box_rect, 8.0, theme::surface_alpha(th, fill_a));
-        theme::stroke_rrect(ui.painter(), box_rect.shrink(0.5), 8.0, 1.0, border);
+        theme::fill_rrect(ui.painter(), box_rect, 7.0, theme::surface_alpha(th, if box_focused { 0x1A } else { 0x0F }));
+        theme::stroke_rrect(ui.painter(), box_rect.shrink(0.5), 7.0, if box_focused { 1.5 } else { 1.0 }, border);
         let edit_rect = Rect::from_min_size(
             pos2(box_rect.left() + 4.0, box_rect.top() + 2.0),
             vec2(box_rect.width() - 8.0, box_rect.height() - 4.0),
@@ -1415,8 +1413,8 @@ fn paged_scroll(
 }
 
 fn draw_pinned_back(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme) {
-    let bs = 34.0;
-    let br = Rect::from_min_size(pos2(rect.left() + 20.0, rect.top() + 18.0), Vec2::splat(bs));
+    let bs = 30.0;
+    let br = Rect::from_min_size(pos2(rect.left() + 18.0, rect.top() + 18.0), Vec2::splat(bs));
     abs_ui(ui, br, |ui| {
         let resp = ui.allocate_rect(br, Sense::click());
         let hovered = pointer_in(ui, br) || resp.hovered();
@@ -1446,7 +1444,7 @@ fn draw_pinned_back(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme) {
             &mut app.images,
             br,
             "chevron-left",
-            15.0,
+            13.0,
             IconColor::Custom(th.text),
         );
         if resp.clicked() {
@@ -2181,8 +2179,8 @@ fn quick_pick_card_in(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let painter = ui.painter().clone();
-    let ht = theme::animate_hover(ui.ctx(), parent.id, hovered);
-    theme::fill_rrect(&painter, rect, 7.0, theme::card_fill(th, ht));
+    let _ht = theme::animate_hover(ui.ctx(), parent.id, hovered);
+    theme::fill_rrect(&painter, rect, 7.0, theme::surface_alpha(th, 0x12));
     let cover = rect.height().min(58.0);
     let cover_rect = Rect::from_min_size(rect.min, Vec2::splat(cover));
     let title = if al.name.is_empty() {
@@ -2198,22 +2196,18 @@ fn quick_pick_card_in(
         title,
         &al.id,
         &cid,
-        6.0,
+        0.0,
         if hovered { 1.0 } else { 0.0 },
         card_id,
         false,
     );
-    let mut nested_play = false;
-    if ht > 0.01 {
-        nested_play = cover_play_overlay(app, ui, th, cover_rect, ht, &al.id);
-    }
     let tx = rect.left() + cover + 12.0;
     let card_h = rect.height();
     draw_row_text(
         ui,
         Rect::from_min_max(
-            pos2(tx, rect.top() + card_h * 0.5 - 15.0),
-            pos2(rect.right() - 10.0, rect.top() + card_h * 0.5 + 1.0),
+            pos2(tx, rect.top() + card_h * 0.5 - 14.0),
+            pos2(rect.right() - 12.0, rect.top() + card_h * 0.5 + 1.0),
         ),
         title,
         12.0,
@@ -2223,17 +2217,11 @@ fn quick_pick_card_in(
         true,
     );
     let artist_rect = Rect::from_min_max(
-        pos2(tx, rect.top() + card_h * 0.5 + 1.0),
-        pos2(rect.right() - 10.0, rect.top() + card_h * 0.5 + 17.0),
+        pos2(tx, rect.top() + card_h * 0.5 + 2.0),
+        pos2(rect.right() - 12.0, rect.top() + card_h * 0.5 + 18.0),
     );
     let refs = app.artist_refs_for_album(al);
     let artist_click = artist_line(ui, th, artist_rect, &refs, 11.0);
-    if nested_play {
-        if !al.id.is_empty() {
-            app.play_album_id(&al.id);
-        }
-        return;
-    }
     if let Some(a) = artist_click {
         app.open_artist(Artist {
             id: a.id,
@@ -6083,19 +6071,19 @@ fn styled_button(
         if disabled {
             base = theme::with_alpha(base, 0x66);
         }
-        theme::fill_rrect(&painter, rect, 8.0, base);
+        theme::fill_rrect(&painter, rect, 7.0, base);
     } else if flat {
         let a = 0x12 as f32 * hover_t + if pressed { 0.08 } else { 0.0 };
         if a > 0.5 {
-            theme::fill_rrect(&painter, rect, 8.0, theme::surface_alpha(th, a.round().clamp(0.0, 255.0) as u8));
+            theme::fill_rrect(&painter, rect, 7.0, theme::surface_alpha(th, a.round().clamp(0.0, 255.0) as u8));
         }
     } else {
         if disabled {
-            theme::fill_rrect(&painter, rect, 8.0, theme::surface_alpha(th, 0x0E));
+            theme::fill_rrect(&painter, rect, 7.0, theme::surface_alpha(th, 0x10));
         } else {
-            theme::fill_rrect(&painter, rect, 8.0, theme::card_fill(th, hover_t));
+            theme::fill_rrect(&painter, rect, 7.0, theme::card_fill(th, hover_t));
             if pressed {
-                theme::fill_rrect(&painter, rect, 8.0, theme::surface_alpha(th, 0x0E));
+                theme::fill_rrect(&painter, rect, 7.0, theme::surface_alpha(th, 0x10));
             }
         }
     }
@@ -6621,8 +6609,8 @@ fn mix_art(app: &mut App, ui: &mut Ui, th: &Theme, rect: Rect, mix: &Mix, radius
         .collect();
     if arts.len() >= 2 {
         let size = rect.width().min(rect.height());
-        let gap = 2.0f32;
-        let cell = ((size - gap) / 2.0).floor().max(1.0);
+        let gap = 0.0f32;
+        let cell = (size / 2.0).floor().max(1.0);
         let palette = [c0, c1, c2];
         for i in 0..4usize {
             let col = (i % 2) as f32;

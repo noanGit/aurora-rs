@@ -406,7 +406,7 @@ pub fn accent_pill_button(ui: &mut Ui, rect: Rect, label: &str, icon: Option<&st
     let t = theme::animate_hover(ui.ctx(), resp.id, resp.hovered() || resp.is_pointer_button_down_on());
     let mut bg = theme::lerp_color(theme.accent, theme.text, 0.10 * t);
     if resp.is_pointer_button_down_on() { bg = theme::lerp_color(bg, theme.base, 0.12); }
-    theme::fill_rrect(ui.painter(), rect, rect.height() * 0.28, bg);
+    theme::fill_rrect(ui.painter(), rect, 7.0, bg);
     if let Some(ic) = icon {
         let isize = 15.0;
         let tx = rect.min.x + rect.width() / 2.0 - 28.0;
@@ -421,8 +421,8 @@ pub fn accent_pill_button(ui: &mut Ui, rect: Rect, label: &str, icon: Option<&st
 pub fn secondary_button(ui: &mut Ui, rect: Rect, label: &str, icon: Option<&str>, images: &mut ImageCache, theme: &Theme) -> Response {
     let resp = ui.allocate_rect(rect, Sense::click());
     let t = theme::animate_hover(ui.ctx(), resp.id, resp.hovered() || resp.is_pointer_button_down_on());
-    let bg = if t > 0.001 { theme::card_fill(theme, t) } else { theme::card_fill(theme, 0.0) };
-    theme::fill_rrect(ui.painter(), rect, rect.height() * 0.28, bg);
+    let bg = theme::card_fill(theme, t);
+    theme::fill_rrect(ui.painter(), rect, 7.0, bg);
     if let Some(ic) = icon {
         let isize = 15.0;
         let total_w = text_size(ui, label, font(15.0)).x + isize + 8.0;
@@ -513,15 +513,14 @@ pub fn draw_toggle_switch(ui: &mut Ui, rect: Rect, on: bool, theme: &Theme) -> R
     let rect = snap_to_pixels(ui.ctx(), rect);
     let t = theme::animate_hover(ui.ctx(), resp.id, on);
     let on_col = theme.accent;
-    let off_col = Color32::from_rgba_unmultiplied(0x3A, 0x37, 0x42, 0xE0);
+    let off_col = theme::surface_alpha(theme, 0x26);
     let track = theme::lerp_color(off_col, on_col, t);
     ui.painter().rect_filled(rect, CornerRadius::same((rect.height() / 2.0) as u8), track);
-    theme::stroke_rrect(ui.painter(), rect, rect.height() / 2.0, 1.0, Color32::from_white_alpha(0x28));
     let inset = rect.height() / 2.0;
     let x0 = rect.min.x + inset;
     let x1 = rect.max.x - inset;
     let knob = Pos2::new(x0 + (x1 - x0) * t, rect.center().y);
-    ui.painter().circle_filled(knob, inset - 3.0, Color32::from_rgb(0xF7, 0xF5, 0xFA));
+    ui.painter().circle_filled(knob, inset - 2.5, Color32::from_rgb(0xF7, 0xF5, 0xFA));
     resp
 }
 

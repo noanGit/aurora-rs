@@ -5356,16 +5356,20 @@ impl App {
         let fields = [("welcome_url", i18n::t("Server URL"), "https://music.example.com"), ("welcome_user", i18n::t("Username"), ""), ("welcome_pass", i18n::t("Password"), "")];
         let mut fy = y0 + title_h;
         for (key, label, hint) in fields {
-            widgets::paint_text(ui, Rect::from_min_size(Pos2::new(form_x, fy), Vec2::new(200.0, 20.0)), label, widgets::font(13.0), theme.text_dim, egui::Align2::LEFT_TOP, false);
-            let field_rect = Rect::from_min_size(Pos2::new(form_x, fy + 22.0), Vec2::new(form_w, 44.0));
-            theme::glass_control(&painter, field_rect, 12.0, theme);
+            let focus_id = id(&format!("welcome_field_{}", key));
+            widgets::paint_text(ui, Rect::from_min_size(Pos2::new(form_x, fy), Vec2::new(200.0, 14.0)), &label.to_uppercase(), widgets::font(10.0), theme.text_dim, egui::Align2::LEFT_TOP, false);
+            let field_rect = Rect::from_min_size(Pos2::new(form_x, fy + 18.0), Vec2::new(form_w, 40.0));
+            theme::fill_rrect(&painter, field_rect, 7.0, theme::surface_alpha(theme, 0x0F));
+            if ui.memory(|m| m.has_focus(focus_id)) {
+                theme::stroke_rrect(&painter, field_rect.shrink(0.75), 7.0, 1.5, theme.accent);
+            }
             let mut val = ui.data_mut(|d| d.get_temp::<String>(id(key)).unwrap_or_default());
-            widgets::in_rect(ui, field_rect.shrink2(Vec2::new(10.0, 7.0)), |ui| {
-                let te = egui::TextEdit::singleline(&mut val).frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 2))).hint_text(hint).password(key == "welcome_pass").text_color(theme.text).font(widgets::font(15.0));
+            widgets::in_rect(ui, field_rect.shrink2(Vec2::new(10.0, 6.0)), |ui| {
+                let te = egui::TextEdit::singleline(&mut val).id(focus_id).frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 2))).hint_text(hint).password(key == "welcome_pass").text_color(theme.text).font(widgets::font(13.0));
                 let _ = ui.add_sized(ui.available_size(), te);
             });
             ui.data_mut(|d| d.insert_temp(id(key), val));
-            fy += 82.0;
+            fy += 78.0;
         }
         let warn = Color32::from_rgb(0xFF, 0x9F, 0x0A);
         if self.connecting {

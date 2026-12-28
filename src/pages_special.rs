@@ -189,29 +189,34 @@ fn card<R>(
     title: Option<&str>,
     add: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
+    if let Some(t) = title {
+        if !t.is_empty() {
+            let t = i18n::t(t);
+            let w = ui.available_width().max(80.0);
+            let (_, tr) = ui.allocate_space(Vec2::new(w, 16.0));
+            widgets::paint_text(
+                ui,
+                Rect::from_min_size(Pos2::new(tr.left() + 4.0, tr.top()), Vec2::new((w - 4.0).max(10.0), 16.0)),
+                t,
+                widgets::bold_font(11.0),
+                theme.text_dim,
+                Align2::LEFT_CENTER,
+                true,
+            );
+            ui.add_space(4.0);
+        }
+    }
     let (slot_painter, slot) = panel_slot(ui);
     let resp = egui::Frame::new()
-        .inner_margin(egui::Margin::same(16))
+        .inner_margin(egui::Margin::symmetric(14, 10))
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(0.0, 10.0);
+            ui.spacing_mut().item_spacing = Vec2::new(0.0, 8.0);
             let full_w = ui.available_width().max(80.0);
             ui.set_min_width(full_w);
-            if let Some(t) = title {
-                if !t.is_empty() {
-                    let t = i18n::t(t);
-                    let font = widgets::font(16.0);
-                    let galley = ui.painter().layout(t.to_string(), font, theme.text, full_w);
-                    let title_h = galley.size().y + 2.0;
-                    let (_, tr) = ui.allocate_space(Vec2::new(full_w, title_h));
-                    ui.painter()
-                        .with_clip_rect(tr)
-                        .galley(tr.left_top(), galley, theme.text);
-                }
-            }
             add(ui)
         });
     let rect = resp.response.rect;
-    set_panel(&slot_painter, slot, rect, 16.0, theme);
+    set_panel(&slot_painter, slot, rect, 12.0, theme);
     resp.inner
 }
 
@@ -222,7 +227,7 @@ fn empty_state_card(ui: &mut egui::Ui, theme: &Theme, title: &str, desc: &str) {
     let w = ui.available_width().max(160.0);
     let (slot_painter, slot) = panel_slot(ui);
     let (_, rect) = ui.allocate_space(Vec2::new(w, 138.0));
-    set_panel(&slot_painter, slot, rect, 16.0, theme);
+    set_panel(&slot_painter, slot, rect, 12.0, theme);
     let pad = 24.0;
     widgets::paint_text(
         ui,
@@ -329,7 +334,7 @@ fn text_only_row(ui: &mut egui::Ui, title: &str, detail: &str, theme: &Theme) {
             ui,
             r,
             title,
-            widgets::font(14.0),
+            widgets::font(13.0),
             theme.text,
             Align2::LEFT_CENTER,
             true,
@@ -450,7 +455,7 @@ fn button_at_size(
     let hovered = enabled && resp.hovered();
     let hover_t = if enabled { theme::animate_hover(ui.ctx(), id, hovered) } else { 0.0 };
     let pressed = enabled && resp.is_pointer_button_down_on();
-    let radius = 8.0_f32;
+    let radius = 7.0_f32;
     let p = ui.painter().clone();
     match kind {
         BtnKind::Accent => {
@@ -469,7 +474,7 @@ fn button_at_size(
             } else {
                 theme::fill_rrect(&p, rect, radius, theme::card_fill(theme, hover_t));
                 if pressed {
-                    theme::fill_rrect(&p, rect, radius, theme::surface_alpha(theme, 0x0E));
+                    theme::fill_rrect(&p, rect, radius, theme::surface_alpha(theme, 0x14));
                 }
             }
         }
@@ -477,7 +482,7 @@ fn button_at_size(
             let a = if !enabled {
                 0
             } else {
-                let v = 0x14 as f32 * hover_t + if pressed { 0.12 } else { 0.0 };
+                let v = 0x14 as f32 * hover_t + if pressed { 0.06 } else { 0.0 };
                 v.round().clamp(0.0, 255.0) as u8
             };
             if a > 0 {
@@ -485,15 +490,22 @@ fn button_at_size(
             }
         }
         BtnKind::Destructive => {
-            let mut bg = destruct_bg();
-            bg = theme::lerp_color(bg, theme.text, 0.08 * hover_t);
-            if pressed {
-                bg = theme::lerp_color(bg, theme.base, 0.10);
-            }
             if !enabled {
-                bg = theme::with_alpha(bg, 0x70);
+                theme::fill_rrect(&p, rect, radius, theme::surface_alpha(theme, 0x0A));
+            } else {
+                theme::fill_rrect(&p, rect, radius, theme::card_fill(theme, hover_t));
+                let red = if theme.dark {
+                    Color32::from_rgb(0xFF, 0x45, 0x3A)
+                } else {
+                    Color32::from_rgb(0xD7, 0x00, 0x15)
+                };
+                if hover_t > 0.001 {
+                    theme::fill_rrect(&p, rect, radius, theme::with_alpha(red, (0x12 as f32 * hover_t).round() as u8));
+                }
+                if pressed {
+                    theme::fill_rrect(&p, rect, radius, theme::with_alpha(red, 0x18));
+                }
             }
-            theme::fill_rrect(&p, rect, radius, bg);
         }
     }
     let fg = match kind {
@@ -506,9 +518,9 @@ fn button_at_size(
         }
         BtnKind::Destructive => {
             if enabled {
-                Color32::from_rgb(0xF2, 0xF2, 0xF4)
+                if theme.dark { Color32::from_rgb(0xFF, 0x45, 0x3A) } else { Color32::from_rgb(0xD7, 0x00, 0x15) }
             } else {
-                theme::with_alpha(theme.text, 0x80)
+                theme.faint
             }
         }
         BtnKind::Flat => {
@@ -613,27 +625,24 @@ fn chip_at(
     let label = i18n::t(label);
     let resp = ui.interact(rect, ui.make_persistent_id(("chip", key)), Sense::click());
     let p = ui.painter().clone();
-    let radius = 8.0_f32;
+    let radius = rect.height() * 0.5;
     if active {
-        theme::fill_rrect(&p, rect, radius, theme::with_alpha(theme.accent, 0x28));
+        theme::fill_rrect(&p, rect, radius, theme.accent);
     } else {
         let ht = theme::animate_hover(ui.ctx(), resp.id, resp.hovered() || resp.is_pointer_button_down_on());
-        let a = 0x1B as f32 + (0x26 - 0x1B) as f32 * ht;
-        theme::fill_rrect(&p, rect, radius, theme::surface_alpha(theme, a.round().clamp(0.0, 255.0) as u8));
-        theme::stroke_rrect(
-            &p,
-            rect.shrink(0.5),
-            radius,
-            1.0,
-            theme::surface_alpha(theme, 0x0C),
-        );
+        theme::fill_rrect(&p, rect, radius, theme::card_fill(theme, ht));
     }
+    let (font, color) = if active {
+        (widgets::bold_font(12.0), Color32::from_rgb(0x0A, 0x0A, 0x0A))
+    } else {
+        (widgets::font(12.0), theme.text)
+    };
     widgets::paint_text(
         ui,
         rect,
         label,
-        widgets::font(13.0),
-        theme.text,
+        font,
+        color,
         Align2::CENTER_CENTER,
         true,
     );
@@ -651,17 +660,15 @@ fn chips(
     theme: &Theme,
 ) -> Option<String> {
     let w = ui.available_width().max(80.0);
-    let f = widgets::font(13.0);
-    let h = 32.0_f32;
-    let gap = 8.0_f32;
+    let h = 26.0_f32;
+    let gap = 6.0_f32;
     let row_gap = 6.0_f32;
     let mut xs: Vec<(f32, f32, f32)> = Vec::with_capacity(options.len());
     let mut x = 0.0_f32;
     let mut y = 0.0_f32;
-    let _ = &f;
     for (_, label) in options {
         let label = i18n::t(label);
-        let cw = (label.chars().count() as f32 * 7.0 + 26.0).max(50.0).min(w);
+        let cw = (label.chars().count() as f32 * 7.0 + 20.0).max(36.0).min(w);
         if x > 0.0 && x + cw > w {
             x = 0.0;
             y += h + row_gap;
@@ -787,9 +794,9 @@ fn toggle_row(ui: &mut egui::Ui, title: &str, detail: &str, on: bool, theme: &Th
 /// Non-translating toggle row for dynamic text such as server folder names.
 fn toggle_row_raw(ui: &mut egui::Ui, title: &str, detail: &str, on: bool, theme: &Theme) -> bool {
     let w = ui.available_width().max(60.0);
-    let h = if detail.is_empty() { 46.0 } else { 58.0 };
+    let h = if detail.is_empty() { 44.0 } else { 56.0 };
     let (_, r) = ui.allocate_space(Vec2::new(w, h));
-    let text_right = (r.right() - 52.0).max(r.left() + 40.0);
+    let text_right = (r.right() - 48.0).max(r.left() + 40.0);
     if detail.is_empty() {
         widgets::paint_text(
             ui,
@@ -798,7 +805,7 @@ fn toggle_row_raw(ui: &mut egui::Ui, title: &str, detail: &str, on: bool, theme:
                 Pos2::new(text_right, r.bottom()),
             ),
             title,
-            widgets::font(14.0),
+            widgets::font(13.0),
             theme.text,
             Align2::LEFT_CENTER,
             true,
@@ -807,11 +814,11 @@ fn toggle_row_raw(ui: &mut egui::Ui, title: &str, detail: &str, on: bool, theme:
         widgets::paint_text(
             ui,
             Rect::from_min_max(
-                Pos2::new(r.left(), r.top() + 6.0),
+                Pos2::new(r.left(), r.top() + 8.0),
                 Pos2::new(text_right, r.bottom() - 18.0),
             ),
             title,
-            widgets::font(14.0),
+            widgets::font(13.0),
             theme.text,
             Align2::LEFT_CENTER,
             true,
@@ -820,18 +827,18 @@ fn toggle_row_raw(ui: &mut egui::Ui, title: &str, detail: &str, on: bool, theme:
             ui,
             Rect::from_min_max(
                 Pos2::new(r.left(), r.bottom() - 23.0),
-                Pos2::new(text_right, r.bottom() - 3.0),
+                Pos2::new(text_right, r.bottom() - 5.0),
             ),
             detail,
-            widgets::font(12.0),
-            theme.muted,
+            widgets::font(11.0),
+            theme.text_dim,
             Align2::LEFT_CENTER,
             true,
         );
     }
     let sw = Rect::from_min_size(
-        Pos2::new(r.right() - 52.0, r.center().y - 12.0),
-        Vec2::new(42.0, 24.0),
+        Pos2::new(r.right() - 38.0, r.center().y - 11.0),
+        Vec2::new(38.0, 22.0),
     );
     let resp = in_clip(ui, sw, |ui| widgets::draw_toggle_switch(ui, sw, on, theme));
     if resp.hovered() {
@@ -845,24 +852,13 @@ fn select_row(ui: &mut egui::Ui, title: &str, detail: &str, selected: bool, them
     let title = i18n::t(title);
     let detail = i18n::t(detail);
     let w = ui.available_width().max(80.0);
-    let h = if detail.is_empty() { 42.0 } else { 52.0 };
+    let h = if detail.is_empty() { 40.0 } else { 50.0 };
     let (id, r) = ui.allocate_space(Vec2::new(w, h));
     let resp = ui.interact(r, id, Sense::click());
     let p = ui.painter().clone();
-    if selected {
-        theme::fill_rrect(&p, r, 10.0, theme::with_alpha(theme.accent, 0x26));
-        theme::stroke_rrect(
-            &p,
-            r.shrink(0.5),
-            10.0,
-            1.0,
-            theme::with_alpha(theme.accent, 0x4A),
-        );
-    } else {
-        let ht = theme::animate_hover(ui.ctx(), resp.id, resp.hovered());
-        if ht > 0.001 {
-            theme::fill_rrect(&p, r, 10.0, theme::hover_alpha(theme, (0x0C as f32 * ht).round() as u8));
-        }
+    let ht = theme::animate_hover(ui.ctx(), resp.id, resp.hovered());
+    if ht > 0.001 {
+        theme::fill_rrect(&p, r, 8.0, theme::hover_alpha(theme, (0x10 as f32 * ht).round() as u8));
     }
     let tx = r.left() + 12.0;
     let tr = (r.right() - 40.0).max(tx + 20.0);
@@ -871,7 +867,7 @@ fn select_row(ui: &mut egui::Ui, title: &str, detail: &str, selected: bool, them
             ui,
             Rect::from_min_max(Pos2::new(tx, r.top()), Pos2::new(tr, r.bottom())),
             title,
-            widgets::font(14.0),
+            widgets::font(13.0),
             theme.text,
             Align2::LEFT_CENTER,
             true,
@@ -884,7 +880,7 @@ fn select_row(ui: &mut egui::Ui, title: &str, detail: &str, selected: bool, them
                 Pos2::new(tr, r.bottom() - 18.0),
             ),
             title,
-            widgets::font(14.0),
+            widgets::font(13.0),
             theme.text,
             Align2::LEFT_CENTER,
             true,
@@ -892,18 +888,18 @@ fn select_row(ui: &mut egui::Ui, title: &str, detail: &str, selected: bool, them
         widgets::paint_text(
             ui,
             Rect::from_min_max(
-                Pos2::new(tx, r.bottom() - 22.0),
-                Pos2::new(tr, r.bottom() - 3.0),
+                Pos2::new(tx, r.bottom() - 20.0),
+                Pos2::new(tr, r.bottom() - 4.0),
             ),
             detail,
-            widgets::font(12.0),
-            theme.muted,
+            widgets::font(11.0),
+            theme.text_dim,
             Align2::LEFT_CENTER,
             true,
         );
     }
     if selected {
-        let cs = 16.0;
+        let cs = 14.0;
         let cr = Rect::from_center_size(
             Pos2::new(r.right() - 14.0 - cs / 2.0, r.center().y),
             Vec2::splat(cs),
@@ -941,20 +937,15 @@ fn check_row_raw(ui: &mut egui::Ui, title: &str, detail: &str, checked: bool, th
     );
     if checked {
         theme::fill_rrect(&p, box_r, 5.0, theme.accent);
-        draw_check(ui, box_r, theme.accent_fg);
+        draw_check(ui, box_r, Color32::from_rgb(0x0A, 0x0A, 0x0A));
     } else {
-        theme::fill_rrect(
-            &p,
-            box_r,
-            5.0,
-            Color32::from_rgba_unmultiplied(0x1B, 0x1A, 0x20, 0xE0),
-        );
+        theme::fill_rrect(&p, box_r, 5.0, theme::surface_alpha(theme, 0x12));
         theme::stroke_rrect(
             &p,
             box_r.shrink(0.5),
             5.0,
             1.0,
-            Color32::from_white_alpha(0x3A),
+            theme::surface_alpha(theme, 0x12),
         );
     }
     let tx = r.left() + 12.0 + 18.0 + 10.0;
@@ -1014,22 +1005,19 @@ fn text_field(
     let hint = i18n::t(hint);
     let focused = ui.memory(|m| m.has_focus(id));
     let p = ui.painter().clone();
-    theme::fill_rrect(&p, rect, 9.0, theme::surface_alpha(theme, 0x16));
+    theme::fill_rrect(&p, rect, 7.0, theme::surface_alpha(theme, 0x0F));
     if focused {
         theme::stroke_rrect(
             &p,
             rect.shrink(0.75),
-            9.0,
+            7.0,
             1.5,
-            theme::with_alpha(theme.accent, 0xB0),
+            theme.accent,
         );
-    } else {
-        theme::stroke_rrect(&p, rect.shrink(0.5), 9.0, 1.0, theme.glass_edge);
-        theme::stroke_rrect(&p, rect.shrink(0.5), 9.0, 1.0, theme.glass_hi);
     }
     let fg = theme.text;
-    let hint_col = theme.muted;
-    let font = widgets::font(14.0);
+    let hint_col = theme.text_dim;
+    let font = widgets::font(13.0);
     let row_h = ui.fonts_mut(|f| f.row_height(&font)).max(16.0);
     let inner = Rect::from_min_size(
         Pos2::new(rect.left() + 10.0, rect.center().y - row_h / 2.0),
@@ -1064,25 +1052,71 @@ fn field_row(
 ) -> egui::Response {
     let label = i18n::t(label);
     let w = ui.available_width().max(80.0);
-    let h = if label.is_empty() { 40.0 } else { 58.0 };
+    let h = if label.is_empty() { 36.0 } else { 54.0 };
     let (_, block) = ui.allocate_space(Vec2::new(w, h));
     if !label.is_empty() {
         widgets::paint_text(
             ui,
-            Rect::from_min_size(block.min, Vec2::new(w, 18.0)),
-            label,
-            widgets::font(12.0),
-            theme.muted,
+            Rect::from_min_size(block.min, Vec2::new(w, 14.0)),
+            &label.to_uppercase(),
+            widgets::font(10.0),
+            theme.text_dim,
             Align2::LEFT_CENTER,
             true,
         );
     }
     let field_rect = Rect::from_min_size(
-        Pos2::new(block.left(), block.top() + (h - 40.0)),
-        Vec2::new(w, 40.0),
+        Pos2::new(block.left(), block.top() + (h - 36.0)),
+        Vec2::new(w, 36.0),
     );
     let id = ui.make_persistent_id(("field", key));
     text_field(ui, field_rect, id, value, hint, password, theme)
+}
+
+fn step_button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    key: &str,
+    symbol: &str,
+    enabled: bool,
+    theme: &Theme,
+) -> bool {
+    let resp = ui.interact(
+        rect,
+        ui.make_persistent_id(("step", key)),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
+    let ht = if enabled {
+        theme::animate_hover(ui.ctx(), resp.id, resp.hovered() || resp.is_pointer_button_down_on())
+    } else {
+        0.0
+    };
+    let bg = if enabled {
+        theme::lerp_color(theme::surface_alpha(theme, 0x24), theme::surface_alpha(theme, 0x38), ht)
+    } else {
+        theme::surface_alpha(theme, 0x10)
+    };
+    let p = ui.painter().clone();
+    let r = rect.width().min(rect.height()) * 0.5;
+    p.circle_filled(rect.center(), r, bg);
+    p.circle_stroke(
+        rect.center(),
+        r - 0.5,
+        egui::Stroke::new(1.0, theme::surface_alpha(theme, 0x1A)),
+    );
+    widgets::paint_text(
+        ui,
+        rect,
+        symbol,
+        widgets::bold_font(15.0),
+        if enabled { theme.text } else { theme.faint },
+        Align2::CENTER_CENTER,
+        false,
+    );
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    enabled && resp.clicked()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1095,14 +1129,15 @@ fn spin_row(
     max: i32,
     step: i32,
     theme: &Theme,
-    images: &mut ImageCache,
+    _images: &mut ImageCache,
 ) -> Option<i32> {
     let title = i18n::t(title);
     let w = ui.available_width().max(120.0);
-    let h = 46.0_f32;
+    let h = 44.0_f32;
     let (_, r) = ui.allocate_space(Vec2::new(w, h));
-    let ctrl_w = 168.0_f32.min(w * 0.6).max(110.0);
-    let text_right = (r.right() - ctrl_w - 10.0).max(r.left() + 60.0);
+    let ctrl_w = 132.0_f32.min(w * 0.72).max(110.0);
+    let ctrl_left = r.right() - ctrl_w;
+    let text_right = (ctrl_left - 10.0).max(r.left() + 40.0);
     widgets::paint_text(
         ui,
         Rect::from_min_max(
@@ -1110,61 +1145,31 @@ fn spin_row(
             Pos2::new(text_right, r.bottom()),
         ),
         title,
-        widgets::font(14.0),
+        widgets::font(13.0),
         theme.text,
         Align2::LEFT_CENTER,
         true,
     );
-    let ctrl = Rect::from_min_size(
-        Pos2::new(r.right() - ctrl_w, r.center().y - 17.0),
-        Vec2::new(ctrl_w, 34.0),
-    );
-    let btn_w = 34.0_f32;
-    let left_r = Rect::from_min_size(ctrl.min, Vec2::new(btn_w, 34.0));
-    let right_r = Rect::from_min_size(
-        Pos2::new(ctrl.right() - btn_w, ctrl.top()),
-        Vec2::new(btn_w, 34.0),
-    );
     let mut out: Option<i32> = None;
+    let minus_rect = Rect::from_center_size(Pos2::new(ctrl_left + 12.0, r.center().y), Vec2::splat(24.0));
+    let plus_rect = Rect::from_center_size(Pos2::new(r.right() - 12.0, r.center().y), Vec2::splat(24.0));
+    let value_rect = Rect::from_min_max(
+        Pos2::new(minus_rect.right() + 8.0, r.top()),
+        Pos2::new(plus_rect.left() - 8.0, r.bottom()),
+    );
     let k_minus = format!("{}:minus", key);
     let k_plus = format!("{}:plus", key);
-    if icon_btn_at(
-        ui,
-        left_r,
-        &k_minus,
-        "chevron-left",
-        14.0,
-        value > min,
-        images,
-        theme,
-    ) {
+    if step_button(ui, minus_rect, &k_minus, "−", value > min, theme) {
         out = Some((value - step).max(min));
     }
-    if icon_btn_at(
-        ui,
-        right_r,
-        &k_plus,
-        "chevron-right",
-        14.0,
-        value < max,
-        images,
-        theme,
-    ) {
+    if step_button(ui, plus_rect, &k_plus, "+", value < max, theme) {
         out = Some((value + step).min(max));
     }
-    let box_r = Rect::from_min_max(
-        Pos2::new(ctrl.left() + btn_w + 3.0, ctrl.top() + 2.0),
-        Pos2::new(ctrl.right() - btn_w - 3.0, ctrl.bottom() - 2.0),
-    );
-    let p = ui.painter().clone();
-    theme::fill_rrect(&p, box_r, 8.0, theme::surface_alpha(theme, 0x16));
-    theme::stroke_rrect(&p, box_r.shrink(0.5), 8.0, 1.0, theme.glass_edge);
-    theme::stroke_rrect(&p, box_r.shrink(0.5), 8.0, 1.0, theme.glass_hi);
     widgets::paint_text(
         ui,
-        box_r,
+        value_rect,
         &format!("{}", value),
-        widgets::font(15.0),
+        widgets::font(12.0),
         theme.text,
         Align2::CENTER_CENTER,
         false,
@@ -1251,7 +1256,7 @@ fn pane_heading(ui: &mut egui::Ui, title: &str, theme: &Theme) {
     let title = i18n::t(title);
     // Go settingsPaneHeading: drawTextFlow(size 34, heading) + 4dp.
     let w = ui.available_width().max(60.0);
-    let font = widgets::heading_font(34.0);
+    let font = widgets::heading_font(52.0);
     let galley = ui.painter().layout(title.to_string(), font, theme.text, w);
     let h = galley.size().y + 4.0;
     let (_, r) = ui.allocate_space(Vec2::new(w, h));
@@ -1327,14 +1332,13 @@ fn draw_settings(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
     // Sidebar background + separator
     {
         let p = ui.painter().clone();
-        theme::fill_rect(&p, nav_rect, theme::surface_alpha(&theme, 0x08));
         theme::fill_rect(
             &p,
             Rect::from_min_max(
                 Pos2::new(nav_rect.right(), nav_rect.top()),
                 Pos2::new(nav_rect.right() + 1.0, nav_rect.bottom()),
             ),
-            theme::surface_alpha(&theme, 0x16),
+            theme::surface_alpha(&theme, 0x0F),
         );
     }
 
@@ -1355,8 +1359,8 @@ fn draw_settings(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
         widgets::paint_text(
             ui,
             Rect::from_min_size(
-                Pos2::new(nav_rect.left() + 18.0, nav_rect.top() + 8.0),
-                Vec2::new((nav_w - 30.0).max(40.0), 56.0),
+                Pos2::new(nav_rect.left() + 22.0, nav_rect.top() + 20.0),
+                Vec2::new((nav_w - 36.0).max(40.0), 44.0),
             ),
             i18n::t("Settings"),
             widgets::heading_font(38.0),
@@ -1365,7 +1369,7 @@ fn draw_settings(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
             true,
         );
     }
-    let title_h = if compact { 56.0 } else { 70.0 };
+    let title_h = if compact { 56.0 } else { 76.0 };
     let nav_top = nav_rect.top() + title_h;
     let nav_h = (nav_rect.bottom() - nav_top - 6.0).max(40.0);
     let nav_list_rect =
@@ -1398,44 +1402,49 @@ fn draw_settings(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
                     );
                     let p = ui.painter().clone();
                     if active {
-                        theme::fill_rrect(&p, r, 9.0, theme.accent);
+                        theme::fill_rrect(&p, r, 8.0, theme::surface_alpha(&theme, 0x14));
                     } else {
                         let ht = theme::animate_hover(ui.ctx(), resp.id, resp.hovered());
                         if ht > 0.001 {
-                            theme::fill_rrect(&p, r, 9.0, theme::hover_alpha(&theme, (0x14 as f32 * ht).round() as u8));
+                            theme::fill_rrect(&p, r, 8.0, theme::hover_alpha(&theme, (0x10 as f32 * ht).round() as u8));
                         }
                     }
                     if resp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
-                    if compact {
-                        let tint = if active {
-                            IconColor::Custom(theme.accent_fg)
-                        } else {
-                            IconColor::Custom(theme.accent)
-                        };
-                        widgets::paint_icon_centered(ui, &mut app.images, r, *icon, 16.0, tint);
+                    let icon_tile = Rect::from_center_size(
+                        Pos2::new(if compact { r.center().x } else { r.left() + 16.0 }, r.center().y),
+                        Vec2::splat(24.0),
+                    );
+                    let tile_fill = if active {
+                        theme.accent
                     } else {
-                        let ir = Rect::from_center_size(
-                            Pos2::new(r.left() + 20.0, r.center().y),
-                            Vec2::splat(16.0),
-                        );
-                        let tint = if active {
-                            IconColor::Custom(theme.accent_fg)
-                        } else {
-                            IconColor::Custom(theme.accent)
-                        };
-                        widgets::paint_icon_centered(ui, &mut app.images, ir, *icon, 16.0, tint);
-                        let tcol = if active { theme.accent_fg } else { theme.text };
+                        theme::with_alpha(theme.accent, 0x26)
+                    };
+                    theme::fill_rrect(&p, icon_tile, 6.0, tile_fill);
+                    let icon_color = if active {
+                        Color32::from_rgb(0x0A, 0x0A, 0x0A)
+                    } else {
+                        theme.accent
+                    };
+                    widgets::paint_icon_centered(
+                        ui,
+                        &mut app.images,
+                        icon_tile,
+                        *icon,
+                        13.0,
+                        IconColor::Custom(icon_color),
+                    );
+                    if !compact {
                         widgets::paint_text(
                             ui,
                             Rect::from_min_max(
-                                Pos2::new(r.left() + 38.0, r.top()),
+                                Pos2::new(icon_tile.right() + 10.0, r.top()),
                                 Pos2::new(r.right() - 8.0, r.bottom()),
                             ),
                             i18n::t(label),
-                            widgets::font(14.0),
-                            tcol,
+                            widgets::font(13.0),
+                            theme.text,
                             Align2::LEFT_CENTER,
                             true,
                         );
@@ -1464,8 +1473,8 @@ fn draw_settings(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
     let content_rect =
         Rect::from_min_max(Pos2::new(body.left() + nav_w + 1.0, body.top()), body.max);
     let pane_rect = Rect::from_min_max(
-        Pos2::new(content_rect.left() + 22.0, content_rect.top() + 6.0),
-        Pos2::new(content_rect.right() - 24.0, content_rect.bottom() - 28.0),
+        Pos2::new(content_rect.left() + 32.0, content_rect.top() + 10.0),
+        Pos2::new(content_rect.right() - 32.0, content_rect.bottom() - 32.0),
     );
     if pane_rect.width() < 80.0 || pane_rect.height() < 40.0 {
         return;
@@ -2392,7 +2401,7 @@ fn pane_lyrics(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
     card(ui, theme, Some("Lyrics Timing"), |ui| {
         let w = ui.available_width().max(160.0);
         let (_, row) = ui.allocate_space(Vec2::new(w, 56.0));
-        let ctrl_w = 190.0_f32;
+        let ctrl_w = 128.0_f32;
         let text_right = (row.right() - ctrl_w - 10.0).max(row.left() + 80.0);
         widgets::paint_text(
             ui,
@@ -2422,42 +2431,14 @@ fn pane_lyrics(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
             Pos2::new(row.right() - ctrl_w, row.center().y - 21.0),
             Vec2::new(ctrl_w, 42.0),
         );
-        let btn_w = 34.0_f32;
-        let btn_h = 30.0_f32;
-        let minus_r = Rect::from_min_size(
-            Pos2::new(ctrl.left(), ctrl.center().y - btn_h / 2.0),
-            Vec2::new(btn_w, btn_h),
-        );
-        let plus_r = Rect::from_min_size(
-            Pos2::new(ctrl.right() - btn_w, ctrl.center().y - btn_h / 2.0),
-            Vec2::new(btn_w, btn_h),
-        );
+        let minus_r = Rect::from_center_size(Pos2::new(ctrl.left() + 12.0, ctrl.center().y), Vec2::splat(24.0));
+        let plus_r = Rect::from_center_size(Pos2::new(ctrl.right() - 12.0, ctrl.center().y), Vec2::splat(24.0));
         let mut tenths = (app.cfg.lyrics_offset.clamp(-2.0, 2.0) * 10.0).round() as i32;
         let start_tenths = tenths;
-        if button_at(
-            ui,
-            minus_r,
-            "lyrics:off:minus",
-            "−",
-            None,
-            BtnKind::Secondary,
-            tenths > -20,
-            &mut app.images,
-            theme,
-        ) {
+        if step_button(ui, minus_r, "lyrics:off:minus", "−", tenths > -20, theme) {
             tenths = (tenths - 1).max(-20);
         }
-        if button_at(
-            ui,
-            plus_r,
-            "lyrics:off:plus",
-            "+",
-            None,
-            BtnKind::Secondary,
-            tenths < 20,
-            &mut app.images,
-            theme,
-        ) {
+        if step_button(ui, plus_r, "lyrics:off:plus", "+", tenths < 20, theme) {
             tenths = (tenths + 1).min(20);
         }
         let off_text = if tenths == 0 {
@@ -2469,11 +2450,11 @@ fn pane_lyrics(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
         widgets::paint_text(
             ui,
             Rect::from_min_max(
-                Pos2::new(ctrl.left() + btn_w + 6.0, ctrl.top()),
-                Pos2::new(ctrl.right() - btn_w - 6.0, ctrl.bottom()),
+                Pos2::new(minus_r.right() + 8.0, ctrl.top()),
+                Pos2::new(plus_r.left() - 8.0, ctrl.bottom()),
             ),
             &off_text,
-            widgets::font(14.0),
+            widgets::font(12.0),
             theme.text,
             Align2::CENTER_CENTER,
             true,
@@ -3250,14 +3231,8 @@ fn pane_settings_downloads(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> b
             let max_mb = app.cfg.cache_max_size_mb;
             let w = ui.available_width().max(160.0);
             let (_, r) = ui.allocate_space(Vec2::new(w, 46.0));
-            let plus_r = Rect::from_min_size(
-                Pos2::new(r.right() - 36.0, r.center().y - 15.0),
-                Vec2::new(36.0, 30.0),
-            );
-            let minus_r = Rect::from_min_size(
-                Pos2::new(plus_r.left() - 8.0 - 36.0, r.center().y - 15.0),
-                Vec2::new(36.0, 30.0),
-            );
+            let plus_r = Rect::from_center_size(Pos2::new(r.right() - 12.0, r.center().y), Vec2::splat(24.0));
+            let minus_r = Rect::from_center_size(Pos2::new(plus_r.left() - 10.0 - 12.0, r.center().y), Vec2::splat(24.0));
             let text_right = (minus_r.left() - 10.0).max(r.left() + 80.0);
             widgets::paint_text(
                 ui,
@@ -3271,31 +3246,11 @@ fn pane_settings_downloads(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> b
                 Align2::LEFT_CENTER,
                 true,
             );
-            if button_at(
-                ui,
-                minus_r,
-                "settings:dl:cache-minus",
-                "−",
-                None,
-                BtnKind::Secondary,
-                max_mb > 512,
-                &mut app.images,
-                theme,
-            ) {
+            if step_button(ui, minus_r, "settings:dl:cache-minus", "−", max_mb > 512, theme) {
                 app.cfg.cache_max_size_mb = (max_mb - 512).max(512);
                 dirty = true;
             }
-            if button_at(
-                ui,
-                plus_r,
-                "settings:dl:cache-plus",
-                "+",
-                None,
-                BtnKind::Secondary,
-                max_mb < 8192,
-                &mut app.images,
-                theme,
-            ) {
+            if step_button(ui, plus_r, "settings:dl:cache-plus", "+", max_mb < 8192, theme) {
                 app.cfg.cache_max_size_mb = (max_mb + 512).min(8192);
                 dirty = true;
             }
@@ -3576,10 +3531,7 @@ fn pane_made(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
         }
         let w = ui.available_width().max(160.0);
         let (_, r) = ui.allocate_space(Vec2::new(w, 46.0));
-        let add_r = Rect::from_min_size(
-            Pos2::new(r.right() - 34.0, r.center().y - 15.0),
-            Vec2::new(34.0, 30.0),
-        );
+        let add_r = Rect::from_center_size(Pos2::new(r.right() - 12.0, r.center().y), Vec2::splat(24.0));
         widgets::paint_text(
             ui,
             Rect::from_min_max(
@@ -3592,18 +3544,7 @@ fn pane_made(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
             Align2::LEFT_CENTER,
             true,
         );
-        if button_at_size(
-            ui,
-            add_r,
-            "made:excl:add",
-            "+",
-            None,
-            BtnKind::Secondary,
-            true,
-            &mut app.images,
-            theme,
-            16.0,
-        ) {
+        if step_button(ui, add_r, "made:excl:add", "+", true, theme) {
             app.ui.settings_genre_picker_open = !app.ui.settings_genre_picker_open;
         }
 

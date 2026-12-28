@@ -159,7 +159,8 @@ pub fn surface_alpha(t: &Theme, alpha: u8) -> Color32 {
 }
 
 pub fn hover_alpha(t: &Theme, alpha: u8) -> Color32 {
-    if t.dark { white_alpha(alpha) } else { Color32::from_rgba_unmultiplied(0,0,0, alpha.saturating_mul(2).saturating_add(8)) }
+    // SwiftUI uses `.primary.opacity(...)` in both appearances.
+    surface_alpha(t, alpha)
 }
 
 pub fn accent_alpha(theme: &Theme, alpha: u8) -> Color32 { with_alpha(theme.accent, alpha) }
@@ -180,8 +181,10 @@ pub fn fade_color(c: Color32, t: f32) -> Color32 {
 
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
+    let a = a.to_srgba_unmultiplied();
+    let b = b.to_srgba_unmultiplied();
     let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-    Color32::from_rgba_unmultiplied(l(a.r(),b.r()), l(a.g(),b.g()), l(a.b(),b.b()), l(a.a(),b.a()))
+    Color32::from_rgba_unmultiplied(l(a[0],b[0]), l(a[1],b[1]), l(a[2],b[2]), l(a[3],b[3]))
 }
 
 impl Theme {
@@ -436,8 +439,8 @@ pub fn glass_dropdown_panel(painter: &Painter, r: Rect, radius: f32, theme: &The
 /// Subtle neutral translucent card surface matching the quick-pick cards.
 /// No colour tint and no extra gradient: the Aurora background shows through.
 pub fn card_fill(theme: &Theme, hover: f32) -> Color32 {
-    let alpha = (0x12 as f32 + (0x1E - 0x12) as f32 * hover.clamp(0.0, 1.0)).round() as u8;
-    hover_alpha(theme, alpha)
+    let alpha = (0x12 as f32 + (0x18 - 0x12) as f32 * hover.clamp(0.0, 1.0)).round() as u8;
+    surface_alpha(theme, alpha)
 }
 
 /// Content-card glass panel (soft translucent surface). Dialogs and popup
@@ -445,11 +448,16 @@ pub fn card_fill(theme: &Theme, hover: f32) -> Color32 {
 /// arbitrary content underneath.
 pub fn glass_panel_shapes(r: Rect, radius: f32, theme: &Theme) -> Vec<egui::Shape> {
     if r.width() <= 0.0 || r.height() <= 0.0 { return Vec::new(); }
-    vec![egui::Shape::rect_filled(
-        r,
-        CornerRadius::same(radius.clamp(0.0, 255.0) as u8),
-        card_fill(theme, 0.0),
-    )]
+    let cr = CornerRadius::same(radius.clamp(0.0, 255.0) as u8);
+    vec![
+        egui::Shape::rect_filled(r, cr, surface_alpha(theme, 0x0D)),
+        egui::Shape::rect_stroke(
+            r.shrink(0.5),
+            CornerRadius::same((radius - 0.5).max(0.0).clamp(0.0, 255.0) as u8),
+            Stroke::new(1.0, surface_alpha(theme, 0x12)),
+            egui::StrokeKind::Inside,
+        ),
+    ]
 }
 
 /// Build all shapes for a modal dialog panel: a neutral translucent fill
@@ -457,28 +465,28 @@ pub fn glass_panel_shapes(r: Rect, radius: f32, theme: &Theme) -> Vec<egui::Shap
 pub fn dialog_panel_shapes(r: Rect, radius: f32, theme: &Theme) -> Vec<egui::Shape> {
     if r.width() <= 0.0 || r.height() <= 0.0 { return Vec::new(); }
     let mut shapes: Vec<egui::Shape> = Vec::new();
-    // Soft shadow.
-    let spread = 8.0_f32;
-    for i in (1..=3).rev() {
-        let off = spread * i as f32 / 3.0;
+    // macOS panel shadow: black 0.5, radius ~40, y 16.
+    let spread = 24.0_f32;
+    for i in (1..=4).rev() {
+        let off = spread * i as f32 / 4.0;
+        let y = 12.0 * i as f32 / 4.0;
         let rr = Rect::from_min_max(
-            Pos2::new(r.min.x - off, r.min.y - off + 3.0),
-            Pos2::new(r.max.x + off, r.max.y + off + 3.0),
+            Pos2::new(r.min.x - off, r.min.y - off + y),
+            Pos2::new(r.max.x + off, r.max.y + off + y),
         );
-        let a = (120u16 / (i * 2) as u16) as u8;
+        let a = (150u16 / (i * 2) as u16).min(255) as u8;
         shapes.push(egui::Shape::rect_filled(rr, CornerRadius::same((radius + off).clamp(0.0, 255.0) as u8), Color32::from_black_alpha(a)));
     }
     let fill = if theme.dark {
-        Color32::from_rgb(0x1A, 0x1A, 0x1A)
+        Color32::from_rgb(0x12, 0x12, 0x12)
     } else {
-        Color32::from_rgb(0xF7, 0xF7, 0xFA)
+        Color32::WHITE
     };
     shapes.push(egui::Shape::rect_filled(r, CornerRadius::same(radius.clamp(0.0, 255.0) as u8), fill));
-    let border = surface_alpha(theme, if theme.dark { 0x22 } else { 0x18 });
     shapes.push(egui::Shape::rect_stroke(
         r.shrink(0.5),
         CornerRadius::same((radius - 0.5).max(0.0).clamp(0.0, 255.0) as u8),
-        Stroke::new(1.0, border),
+        Stroke::new(1.0, surface_alpha(theme, 0x1A)),
         egui::StrokeKind::Inside,
     ));
     shapes
