@@ -98,6 +98,24 @@ pub fn install_fonts(ctx: &egui::Context) {
     } else if let Some(list) = fonts.families.get_mut(&bold_family()) {
         list.push("cjk".into());
     }
+    // The overlays put their own copy of these on top. Registering the family
+    // here gives it the same fallbacks as the others.
+    if let Some(bold) = fonts.families.get(&bold_family()).cloned() {
+        fonts.families.insert(crate::overlays::overlay_bold_family(), bold);
+    }
+    // Every family gets the same tail: Japanese, emoji, then blanks for
+    // characters that must not show up as a box, such as the variation
+    // selector in "❤️".
+    if let Some(blank) = crate::assets::asset_bytes("fonts/AuroraBlank.ttf") {
+        fonts.font_data.insert("blank".into(), Arc::new(FontData::from_static(blank)));
+    }
+    for list in fonts.families.values_mut() {
+        for name in ["cjk", "NotoEmoji-Regular", "blank"] {
+            if fonts.font_data.contains_key(name) && !list.iter().any(|n| n == name) {
+                list.push(name.into());
+            }
+        }
+    }
     ctx.set_fonts(fonts);
 }
 

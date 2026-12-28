@@ -89,7 +89,7 @@
             postFixup = ''
               wrapProgram $out/bin/aurora \
                 --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath (runtimeLibs pkgs)} \
-                --suffix PATH : ${lib.makeBinPath [ pkgs.xdg-utils ]} \
+                --suffix PATH : ${lib.makeBinPath [ pkgs.xdg-utils pkgs.fontconfig ]} \
                 --set AURORA_DISABLE_UPDATER 1
             '';
 

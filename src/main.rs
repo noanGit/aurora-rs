@@ -11,6 +11,7 @@ mod config;
 mod diag;
 mod discord;
 mod discover;
+mod font_fallback;
 mod i18n;
 mod i18n_data;
 mod images;
@@ -103,6 +104,7 @@ fn main() -> eframe::Result {
                 }
             }
             theme::install_fonts(&cc.egui_ctx);
+            font_fallback::install(&cc.egui_ctx);
             // Restore the user's saved egui zoom factor before the first pass.
             cc.egui_ctx.options_mut(|o| o.zoom_factor = initial_zoom);
             Ok(Box::new(state::App::new(paths, cfg)))

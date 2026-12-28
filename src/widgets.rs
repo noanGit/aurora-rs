@@ -66,6 +66,11 @@ fn text_key(text: &str, font_id: &FontId) -> TextKey {
     }
 }
 
+/// Must be called when the fonts change, since that can change text widths.
+pub fn clear_text_metrics(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<TextMetricCache>(egui::Id::new("aura_text_metric_cache")));
+}
+
 fn cached_text_size(ui: &Ui, text: &str, font_id: &FontId) -> Vec2 {
     let key = text_key(text, font_id);
     let hit = ui.ctx().data_mut(|d| {

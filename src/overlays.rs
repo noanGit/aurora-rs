@@ -29,7 +29,7 @@ use crate::widgets;
 
 const BOLD_FAMILY_NAME: &str = "aura_overlay_bold";
 
-fn overlay_bold_family() -> FontFamily {
+pub fn overlay_bold_family() -> FontFamily {
     FontFamily::Name(Arc::from(BOLD_FAMILY_NAME))
 }
 
