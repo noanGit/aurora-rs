@@ -37,6 +37,7 @@ pub struct Theme {
 /// Greek and Cyrillic), with CJK and Go as glyph fallbacks.
 pub fn heading_family() -> FontFamily { FontFamily::Name(Arc::from("heading")) }
 pub fn bold_family() -> FontFamily { FontFamily::Name(Arc::from("bold")) }
+pub fn medium_family() -> FontFamily { FontFamily::Name(Arc::from("medium")) }
 
 
 /// Identity key for the current egui font atlas. Cached galleys embed glyph
@@ -81,9 +82,13 @@ pub fn install_fonts(ctx: &egui::Context) {
     if let Some(go_bold) = crate::assets::asset_bytes("fonts/Go-Bold.ttf") {
         fonts.font_data.insert("go_bold".into(), Arc::new(FontData::from_static(go_bold)));
     }
+    if let Some(go_medium) = crate::assets::asset_bytes("fonts/Go-Medium.ttf") {
+        fonts.font_data.insert("go_medium".into(), Arc::new(FontData::from_static(go_medium)));
+    }
     let heading = FontFamily::Name(Arc::from("heading"));
     fonts.families.insert(heading.clone(), vec!["vavin_reg".into(), "go_reg".into()]);
     fonts.families.insert(bold_family(), vec!["go_bold".into(), "go_reg".into()]);
+    fonts.families.insert(medium_family(), vec!["go_medium".into(), "go_reg".into()]);
     if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
         list.clear();
         list.push("go_reg".into());
@@ -264,6 +269,10 @@ pub fn apply_style(ctx: &egui::Context, theme: &Theme) {
     // Linear coverage in both modes. egui's sharper dark-mode curve (2c-c^2)
     // hardens glyph edges, which looks jagged at 1x scale.
     visuals.text_options.alpha_from_coverage = egui::epaint::AlphaFromCoverage::Linear;
+    // Let the outline rasterizer anti-alias glyphs at fractional sizes and
+    // under zoom instead of snapping stems to the pixel grid, which made the
+    // small UI text look scratchy and pixelated.
+    visuals.text_options.font_hinting = false;
     visuals.window_corner_radius = CornerRadius::same(12);
     visuals.window_stroke = Stroke::new(1.0, theme.glass_edge);
     ctx.set_visuals(visuals);

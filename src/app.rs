@@ -4077,6 +4077,16 @@ impl App {
         self.radar_save_overrides();
     }
 
+    pub fn radar_follow_artist(&mut self, id: &str, name: &str) {
+        let key = name.trim().to_lowercase();
+        self.radar_unfollowed.retain(|a| {
+            let id_match = !id.is_empty() && a.id == id;
+            let name_match = !key.is_empty() && a.name.trim().to_lowercase() == key;
+            !(id_match || name_match)
+        });
+        self.radar_save_overrides();
+    }
+
     pub fn maybe_auto_refresh_radar(&mut self) {
         if !self.connected || !self.cfg.radar_enabled || self.radar_loading || self.radar_auto_requested {
             return;
@@ -5008,6 +5018,10 @@ impl App {
         if esc {
             if self.ui.menu.is_some() { self.ui.menu = None; }
             else if self.ui.now_playing_open { self.ui.now_playing_open = false; }
+            else if crate::settings::popup_open(ctx) {
+                // The Settings pop-up closes itself in this frame; don't also
+                // treat Escape as "go Home".
+            }
             else {
                 let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
                 let suggestions_open = !self.ui.suggestions.is_empty() && !self.ui.suggest_hidden;
@@ -5262,7 +5276,7 @@ impl App {
                     });
                 }
             }
-            if !sidebar_overlay {
+            if !sidebar_overlay && self.route != Route::Settings {
                 widgets::in_rect(ui, page_rect, |ui| chrome::draw_top_search(self, ui, page_rect));
             }
             }

@@ -11,6 +11,7 @@ use crate::theme::{self, bold_family, heading_family, Theme};
 pub fn font(size: f32) -> FontId { FontId::new(size, FontFamily::Proportional) }
 pub fn heading_font(size: f32) -> FontId { FontId::new(size, heading_family()) }
 pub fn bold_font(size: f32) -> FontId { FontId::new(size, bold_family()) }
+pub fn medium_font(size: f32) -> FontId { FontId::new(size, theme::medium_family()) }
 
 // Text measurement/truncation caches. Text labels are re-measured every frame
 // in immediate mode; caching the results keeps the hot paint paths free of

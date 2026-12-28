@@ -2196,7 +2196,7 @@ fn quick_pick_card_in(
         title,
         &al.id,
         &cid,
-        0.0,
+        7.0,
         if hovered { 1.0 } else { 0.0 },
         card_id,
         false,
@@ -4315,7 +4315,7 @@ fn draw_playlists(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
                     action_rect,
                     "New Playlist",
                     None,
-                    true,
+                    false,
                     14.0,
                     false,
                 )

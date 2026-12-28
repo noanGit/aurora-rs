@@ -16,7 +16,8 @@ official Aura project: https://github.com/adrbn/aura
 - `src/audio.rs` — playback, seeking, crossfade, EQ and pitch.
 - `src/app.rs`, `src/main.rs` — application wiring and welcome screen.
 - `src/pages_library.rs` — Home, Songs, Albums, Artists, Favorites, Playlists, Search, Details, Made For You, Wrapped, Radar.
-- `src/pages_special.rs` — Settings and Downloads.
+- `src/settings.rs`, `src/settings/panes.rs` — Settings root (sidebar, cards, rows, switches, chips, pickers, fields) and all Settings panes, laid out after Aura's Mac settings panel.
+- `src/pages_special.rs` — Downloads page and the download metadata helpers shared with Settings.
 - `src/chrome.rs` — Sidebar, player bar, queue/lyrics pane.
 - `src/overlays.rs` — Now Playing, menus, modals, tuner.
 - `src/platform.rs` — platform integration helpers (external links/folders).

@@ -529,7 +529,8 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         );
     }
 
-    // Wordmark, with the sidebar toggle beside it in the title-bar row.
+    // Wordmark, with history arrows and the sidebar toggle on the same row,
+    // their centres lined up with the wordmark itself.
     let compact_header = overlay || h < 620.0;
     let header_top = rect.top() + if compact_header { 20.0 } else { 78.0 };
     let brand_top = header_top;
@@ -545,12 +546,44 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         Align2::LEFT_TOP,
         false,
     );
-    let toggle_size = 28.0_f32;
-    let toggle_rect = Rect::from_min_size(
-        Pos2::new(rect.right() - 12.0 - toggle_size, brand_top + 4.0),
-        Vec2::splat(toggle_size),
+    let btn_size = 26.0_f32;
+    let row_center_y = brand_top + d1.y / 2.0;
+    let btn_y = row_center_y - btn_size / 2.0;
+    let collapse_x = rect.right() - 12.0 - btn_size;
+    let forward_x = collapse_x - (btn_size + 2.0);
+    let back_x = collapse_x - 2.0 * (btn_size + 2.0);
+    let hover = Some(theme::hover_alpha(&theme, 0x14));
+    let can_back = app.can_go_back();
+    let can_forward = app.can_go_forward();
+    let back_rect = Rect::from_min_size(Pos2::new(back_x, btn_y), Vec2::splat(btn_size));
+    let fwd_rect = Rect::from_min_size(Pos2::new(forward_x, btn_y), Vec2::splat(btn_size));
+    let back_resp = icon_button_custom(
+        ui,
+        &mut app.images,
+        back_rect,
+        "chevron-left",
+        15.0,
+        if can_back { theme.text_dim } else { theme.faint },
+        if can_back { hover } else { None },
+        7.0,
     );
-    let toggle_bg = Some(theme::hover_alpha(&theme, 0x14));
+    if back_resp.clicked() && can_back {
+        app.go_history(-1);
+    }
+    let fwd_resp = icon_button_custom(
+        ui,
+        &mut app.images,
+        fwd_rect,
+        "chevron-right",
+        15.0,
+        if can_forward { theme.text_dim } else { theme.faint },
+        if can_forward { hover } else { None },
+        7.0,
+    );
+    if fwd_resp.clicked() && can_forward {
+        app.go_history(1);
+    }
+    let toggle_rect = Rect::from_min_size(Pos2::new(collapse_x, btn_y), Vec2::splat(btn_size));
     let toggle_resp = icon_button_custom(
         ui,
         &mut app.images,
@@ -558,7 +591,7 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         "sidebar",
         16.0,
         theme.text_dim,
-        toggle_bg,
+        hover,
         7.0,
     );
     if toggle_resp.clicked() {
