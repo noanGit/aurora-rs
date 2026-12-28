@@ -2283,6 +2283,7 @@ fn pane_playback(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
             ("48000", "48 kHz"),
             ("96000", "96 kHz"),
             ("192000", "192 kHz"),
+            ("384000", "384 kHz"),
         ];
         if let Some(v) = choice_row(
             ui,

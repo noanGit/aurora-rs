@@ -98,7 +98,7 @@ impl Default for MixPreferences {
 }
 
 pub const MAX_PRELOAD_TRACKS: i32 = 20;
-pub const OUTPUT_SAMPLE_RATES: [u32; 4] = [44_100, 48_000, 96_000, 192_000];
+pub const OUTPUT_SAMPLE_RATES: [u32; 5] = [44_100, 48_000, 96_000, 192_000, 384_000];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
