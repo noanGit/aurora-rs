@@ -62,6 +62,7 @@ pub struct AudioEngine {
     playing: Arc<AtomicBool>,
     desired_generation: Arc<AtomicU64>,
     eq: Arc<Mutex<[f64; 5]>>,
+    preloader: Arc<Preloader>,
     next_generation: u64,
 }
 
@@ -74,6 +75,7 @@ impl AudioEngine {
         let playing = Arc::new(AtomicBool::new(false));
         let desired_generation = Arc::new(AtomicU64::new(0));
         let eq = Arc::new(Mutex::new([0.0f64; 5]));
+        let preloader = Arc::new(Preloader::default());
 
         let thread_state = ThreadState {
             player: None,
@@ -102,11 +104,16 @@ impl AudioEngine {
             pending_switch: false,
             cross_base_volume: 1.0,
             last_tick: std::time::Instant::now(),
+            preloader: preloader.clone(),
         };
 
         let _ = std::thread::Builder::new()
             .name("aura-audio".to_string())
             .spawn(move || audio_thread_main(cmd_rx, thread_state));
+        let worker = preloader.clone();
+        let _ = std::thread::Builder::new()
+            .name("aura-audio-preload".to_string())
+            .spawn(move || worker.run());
 
         Self {
             tx,
@@ -116,6 +123,7 @@ impl AudioEngine {
             playing,
             desired_generation,
             eq,
+            preloader,
             next_generation: 0,
         }
     }
@@ -164,6 +172,12 @@ impl AudioEngine {
             fade_in_ms,
             keep_old,
         });
+    }
+
+    /// Download these tracks into the stream cache, in this order, once the
+    /// current one is complete. Replaces the previous list.
+    pub fn preload(&mut self, tracks: Vec<PreloadTrack>) {
+        self.preloader.set(tracks);
     }
 
     pub fn toggle(&mut self) {
@@ -266,6 +280,7 @@ struct ThreadState {
     pending_switch: bool,
     cross_base_volume: f32,
     last_tick: std::time::Instant,
+    preloader: Arc<Preloader>,
 }
 
 impl ThreadState {
@@ -474,6 +489,7 @@ impl ThreadState {
 
                 if let Some(path) = local_path.as_ref() {
                     if path.is_file() {
+                        self.preloader.start_track(None);
                         self.load_path(path, duration_hint_ms, sink, sink_error, fade_in_ms, keep_old);
                         return;
                     }
@@ -490,14 +506,18 @@ impl ThreadState {
                 }
 
                 let dest = stream_cache_path(&url);
-                if let Ok(meta) = std::fs::metadata(&dest) {
-                    if meta.is_file() && meta.len() > 0 {
-                        self.load_path(&dest, duration_hint_ms, sink, sink_error, fade_in_ms, keep_old);
-                        return;
-                    }
+                let preload = self.preloader.start_track(Some(&dest));
+                if preload.is_none() && is_cached(&dest) {
+                    self.load_path(&dest, duration_hint_ms, sink, sink_error, fade_in_ms, keep_old);
+                    return;
                 }
-                let progress = Arc::new(StreamProgress::new());
-                let part_path = part_path_for(&dest, generation);
+                // A track that is still being preloaded plays from that download.
+                let preloading = preload.is_some();
+                let (progress, part_path) = preload.unwrap_or_else(|| {
+                    let progress = Arc::new(StreamProgress::new());
+                    self.preloader.wait_for(progress.clone());
+                    (progress, part_path_for(&dest, generation))
+                });
                 let tx = self.cmd_tx.clone();
                 let desired = self.desired_generation.clone();
                 let generation_for_worker = generation;
@@ -508,25 +528,28 @@ impl ThreadState {
                         let desired_dl = desired.clone();
                         let dest_dl = dest.clone();
                         let part_dl = part_path.clone();
-                        let dl_spawned = std::thread::Builder::new()
-                            .name("aura-audio-download".to_string())
-                            .spawn(move || {
-                                let outcome = catch_unwind(AssertUnwindSafe(|| {
-                                    stream_download_to_cache(
-                                        &url,
-                                        &headers,
-                                        &dest_dl,
-                                        &part_dl,
-                                        &progress_dl,
-                                        &desired_dl,
-                                        generation_for_worker,
-                                    );
-                                }));
-                                if outcome.is_err() {
-                                    progress_dl.set_error("Audio stream failed unexpectedly".into());
-                                }
-                            });
-                        if dl_spawned.is_err() {
+                        let download = move || {
+                            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                                stream_download_to_cache(
+                                    &url,
+                                    &headers,
+                                    &dest_dl,
+                                    &part_dl,
+                                    &progress_dl,
+                                    &desired_dl,
+                                    generation_for_worker,
+                                );
+                            }));
+                            if outcome.is_err() {
+                                progress_dl.set_error("Audio stream failed unexpectedly".into());
+                            }
+                        };
+                        let download_failed = !preloading
+                            && std::thread::Builder::new()
+                                .name("aura-audio-download".to_string())
+                                .spawn(download)
+                                .is_err();
+                        if download_failed {
                             progress.set_error("Failed to start download".into());
                         } else if let Err(err) = wait_for_stream_ready(
                             &progress,
@@ -625,6 +648,7 @@ impl ThreadState {
             }
             Cmd::Stop { generation } => {
                 self.current_generation = generation;
+                self.preloader.start_track(None);
                 self.stop_current();
                 self.pos.store(0, Ordering::Relaxed);
             }
@@ -931,6 +955,141 @@ fn part_path_for(dest: &Path, generation: u64) -> PathBuf {
     dest.with_file_name(name)
 }
 
+fn is_cached(dest: &Path) -> bool {
+    std::fs::metadata(dest).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+}
+
+/// A track that is likely to be played soon.
+#[derive(Clone, Debug)]
+pub struct PreloadTrack {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+}
+
+/// Fills the stream cache with the tracks that come next, one at a time.
+#[derive(Default)]
+struct Preloader {
+    state: Mutex<PreloadState>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct PreloadState {
+    wanted: VecDeque<PreloadTrack>,
+    active: Option<ActivePreload>,
+    /// The stream being played. It gets the whole connection until complete.
+    playing: Option<Arc<StreamProgress>>,
+    count: u32,
+}
+
+#[derive(Clone)]
+struct ActivePreload {
+    dest: PathBuf,
+    part_path: PathBuf,
+    progress: Arc<StreamProgress>,
+    /// `PRELOAD_LIVE` until the download is cancelled.
+    live: Arc<AtomicU64>,
+}
+
+const PRELOAD_LIVE: u64 = 1;
+const PRELOAD_POLL: Duration = Duration::from_millis(250);
+
+impl Preloader {
+    fn lock(&self) -> std::sync::MutexGuard<'_, PreloadState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set(&self, tracks: Vec<PreloadTrack>) {
+        let mut st = self.lock();
+        if let Some(active) = &st.active {
+            let playing = st.playing.as_ref().is_some_and(|p| Arc::ptr_eq(p, &active.progress));
+            if !playing && !tracks.iter().any(|t| stream_cache_path(&t.url) == active.dest) {
+                active.live.store(0, Ordering::SeqCst);
+            }
+        }
+        st.wanted = tracks.into();
+        drop(st);
+        self.cv.notify_all();
+    }
+
+    /// Call when playback moves to another track, with its cache path if it is
+    /// streamed. Returns the download to play from if that track is being
+    /// preloaded. Any other preload is dropped until the next `set`.
+    fn start_track(&self, dest: Option<&Path>) -> Option<(Arc<StreamProgress>, PathBuf)> {
+        let mut st = self.lock();
+        st.wanted.clear();
+        st.playing = None;
+        let active = st.active.clone()?;
+        let usable = dest == Some(active.dest.as_path())
+            && active.live.load(Ordering::SeqCst) == PRELOAD_LIVE
+            && !active.progress.has_error();
+        if !usable {
+            active.live.store(0, Ordering::SeqCst);
+            return None;
+        }
+        st.playing = Some(active.progress.clone());
+        Some((active.progress, active.part_path))
+    }
+
+    fn wait_for(&self, playing: Arc<StreamProgress>) {
+        self.lock().playing = Some(playing);
+    }
+
+    fn next(&self) -> (PreloadTrack, ActivePreload) {
+        let mut st = self.lock();
+        loop {
+            if st.playing.as_ref().is_some_and(|p| p.is_complete()) {
+                st.playing = None;
+            }
+            if st.playing.is_none() {
+                while let Some(track) = st.wanted.pop_front() {
+                    let dest = stream_cache_path(&track.url);
+                    if is_cached(&dest) {
+                        continue;
+                    }
+                    st.count = st.count.wrapping_add(1);
+                    let unique = (std::process::id() as u64) << 32 | st.count as u64;
+                    let active = ActivePreload {
+                        part_path: part_path_for(&dest, unique),
+                        dest,
+                        progress: Arc::new(StreamProgress::new()),
+                        live: Arc::new(AtomicU64::new(PRELOAD_LIVE)),
+                    };
+                    st.active = Some(active.clone());
+                    return (track, active);
+                }
+            }
+            st = if st.wanted.is_empty() {
+                self.cv.wait(st).unwrap_or_else(|e| e.into_inner())
+            } else {
+                self.cv.wait_timeout(st, PRELOAD_POLL).unwrap_or_else(|e| e.into_inner()).0
+            };
+        }
+    }
+
+    fn run(&self) {
+        loop {
+            let (track, active) = self.next();
+            // A track that fails here is streamed as usual when its turn comes.
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                stream_download_to_cache(
+                    &track.url,
+                    &track.headers,
+                    &active.dest,
+                    &active.part_path,
+                    &active.progress,
+                    &active.live,
+                    PRELOAD_LIVE,
+                );
+            }));
+            if outcome.is_err() {
+                active.progress.set_error("Audio stream failed unexpectedly".into());
+            }
+            self.lock().active = None;
+        }
+    }
+}
+
 const START_BUFFER_BYTES: u64 = 256 * 1024;
 /// Streaming HTTP is bounded per operation so a dead connection cannot stall
 /// playback for minutes. Transient failures retry with backoff and resume
@@ -1004,6 +1163,10 @@ impl StreamProgress {
 
     fn has_error(&self) -> bool {
         self.lock().error.is_some()
+    }
+
+    fn is_complete(&self) -> bool {
+        self.lock().complete
     }
 
     fn set_error(&self, err: String) {
@@ -1282,6 +1445,18 @@ fn stream_download_inner(
             return Err(StreamDownloadError::Failed(format!(
                 "Download failed with HTTP {}",
                 status
+            )));
+        }
+        // Subsonic servers report errors with HTTP 200. Don't cache one as audio.
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ["json", "xml", "html"].iter().any(|t| content_type.contains(t)) {
+            return Err(StreamDownloadError::Failed(format!(
+                "Server sent {content_type} instead of audio"
             )));
         }
         let resumed = downloaded > 0 && status.as_u16() == 206;
@@ -3013,5 +3188,135 @@ mod tests {
         let err = reader.read(&mut buf).unwrap_err();
         assert!(err.to_string().contains("boom"));
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    /// Serves 300 kB per request. Paths with "slow" stop after 280 kB until
+    /// the returned flag is set, and "error" gets a Subsonic style error.
+    fn stream_server() -> (String, Arc<Mutex<Vec<String>>>, Arc<AtomicBool>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let release = Arc::new(AtomicBool::new(false));
+        let (log, gate) = (requests.clone(), release.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let (log, gate) = (log.clone(), gate.clone());
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                        head.push(byte[0]);
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let path = head.split(' ').nth(1).unwrap_or("").to_string();
+                    log.lock().unwrap().push(path.clone());
+                    if path.contains("error") {
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+                        return;
+                    }
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: audio/flac\r\nContent-Length: 300000\r\nConnection: close\r\n\r\n");
+                    let _ = stream.write_all(&[7u8; 280_000]);
+                    while path.contains("slow") && !gate.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    let _ = stream.write_all(&[7u8; 20_000]);
+                });
+            }
+        });
+        (base, requests, release)
+    }
+
+    fn eventually(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn start_preloader() -> Arc<Preloader> {
+        let preloader = Arc::new(Preloader::default());
+        let worker = preloader.clone();
+        std::thread::spawn(move || worker.run());
+        preloader
+    }
+
+    fn track(base: &str, name: &str) -> PreloadTrack {
+        PreloadTrack { url: format!("{base}/{name}"), headers: Vec::new() }
+    }
+
+    fn cached(track: &PreloadTrack) -> bool {
+        std::fs::metadata(stream_cache_path(&track.url)).is_ok_and(|m| m.len() == 300_000)
+    }
+
+    #[test]
+    fn preloads_in_order_after_the_playing_track() {
+        let (base, requests, _) = stream_server();
+        let tracks = [track(&base, "a"), track(&base, "error"), track(&base, "b")];
+        let preloader = start_preloader();
+        let playing = Arc::new(StreamProgress::new());
+        preloader.start_track(Some(Path::new("elsewhere")));
+        preloader.wait_for(playing.clone());
+        preloader.set(tracks.to_vec());
+        std::thread::sleep(PRELOAD_POLL * 2);
+        assert!(requests.lock().unwrap().is_empty(), "competed with the playing track");
+        playing.lock().complete = true;
+        eventually("both tracks cached", || cached(&tracks[0]) && cached(&tracks[2]));
+        assert_eq!(*requests.lock().unwrap(), ["/a", "/error", "/b"]);
+        assert!(!is_cached(&stream_cache_path(&tracks[1].url)), "cached an error as audio");
+        // Tracks that are already cached are not downloaded again.
+        preloader.set(vec![tracks[0].clone(), track(&base, "c")]);
+        eventually("third track cached", || cached(&track(&base, "c")));
+        assert_eq!(requests.lock().unwrap().len(), 4);
+        for name in ["a", "b", "c"] {
+            let _ = std::fs::remove_file(stream_cache_path(&track(&base, name).url));
+        }
+    }
+
+    #[test]
+    fn plays_from_an_unfinished_preload() {
+        let (base, requests, release) = stream_server();
+        let slow = track(&base, "slow");
+        let dest = stream_cache_path(&slow.url);
+        let preloader = start_preloader();
+        preloader.set(vec![slow.clone()]);
+        eventually("preload started", || {
+            preloader.lock().active.as_ref().is_some_and(|a| a.progress.lock().ready)
+        });
+        let (progress, part_path) = preloader.start_track(Some(&dest)).expect("preload to play from");
+        // The list for the new track no longer has it. It must go on anyway.
+        preloader.set(Vec::new());
+        let mut reader = ProgressiveReader::new(progress, File::open(part_path).unwrap());
+        let gate = release.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            gate.store(true, Ordering::SeqCst);
+        });
+        let mut data = Vec::new();
+        reader.read_to_end(&mut data).unwrap();
+        assert_eq!(data.len(), 300_000);
+        eventually("track cached", || cached(&slow));
+        assert_eq!(*requests.lock().unwrap(), ["/slow"], "downloaded twice");
+        let _ = std::fs::remove_file(dest);
+    }
+
+    #[test]
+    fn drops_a_preload_that_is_no_longer_next() {
+        let (base, _, release) = stream_server();
+        let slow = track(&base, "slow");
+        let preloader = start_preloader();
+        preloader.set(vec![slow.clone()]);
+        eventually("preload started", || {
+            preloader.lock().active.as_ref().is_some_and(|a| a.progress.lock().ready)
+        });
+        let part_path = preloader.lock().active.as_ref().unwrap().part_path.clone();
+        assert!(preloader.start_track(Some(Path::new("elsewhere"))).is_none());
+        // Not usable any more, even if playback comes back to it.
+        assert!(preloader.start_track(Some(&stream_cache_path(&slow.url))).is_none());
+        release.store(true, Ordering::SeqCst);
+        eventually("preload dropped", || preloader.lock().active.is_none());
+        assert!(!part_path.exists());
+        assert!(!is_cached(&stream_cache_path(&slow.url)));
     }
 }

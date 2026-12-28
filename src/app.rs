@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::api::{fetch_lyrics_sync, load_play_history, save_play_history, SubsonicClient};
-use crate::audio::{AudioEngine, AudioEvent};
+use crate::audio::{AudioEngine, AudioEvent, PreloadTrack};
 use crate::config::{apply_secret, load_secrets, save_config, save_secrets};
 use crate::i18n;
 use crate::images::ImageCache;
@@ -1040,6 +1040,27 @@ fn urlencode_query(s: &str) -> String {
     out
 }
 
+/// How many tracks of the queue to download ahead of the current one.
+const PRELOAD_TRACKS: usize = 3;
+
+/// Where the audio of a song comes from.
+enum SongSource {
+    Local(PathBuf),
+    Stream(PreloadTrack),
+    NotDownloaded,
+    Failed(String),
+    Unreachable,
+}
+
+/// Queue indexes that play after `pos`, nearest first.
+fn upcoming_tracks(pos: i32, len: usize, repeat: &str, count: usize) -> Vec<usize> {
+    let pos = pos.max(0) as usize;
+    if repeat == "one" || pos >= len { return Vec::new(); }
+    let after = pos + 1..len;
+    let wrapped = if repeat == "all" { 0..pos } else { 0..0 };
+    after.chain(wrapped).take(count).collect()
+}
+
 impl App {
     pub fn new(paths: Paths, cfg: Config) -> Self {
         crate::i18n::init(&cfg.language);
@@ -1085,7 +1106,7 @@ impl App {
             startup_time: Instant::now(), last_save: Instant::now(), config_dirty: false,
             cover_ready_seq: 0, pending_cover_size: CoverSize::Large, is_light: false, theme_synced: false,
             update_release: None, update_check_seq: 0, update_downloading: false, update_progress: 0, update_error: String::new(), update_quit_requested: false, tick_last: Instant::now(),
-            listen_elapsed: 0.0, listen_last_tick: None, listen_song_id: String::new(), listen_recorded_index: None, listen_recorded_secs: 0, last_eq: [0.0; 5], last_audio_vol: 1.0, bg_tint_cache: HashMap::new(), mpris: None, discord: None, last_discord_enabled: false, discord_art_key: String::new(), discord_art_url: String::new(), debug_hud: None, debug_hud_rect: None, crossfade_next: false, splash,
+            listen_elapsed: 0.0, listen_last_tick: None, listen_song_id: String::new(), listen_recorded_index: None, listen_recorded_secs: 0, last_eq: [0.0; 5], last_audio_vol: 1.0, bg_tint_cache: HashMap::new(), mpris: None, discord: None, last_discord_enabled: false, discord_art_key: String::new(), discord_art_url: String::new(), debug_hud: None, debug_hud_rect: None, crossfade_next: false, preload_key: 0, splash,
         };
         app.last_audio_vol = app.cfg.volume as f32;
         app.ui.narrow = narrow;
@@ -2225,6 +2246,31 @@ impl App {
         self.cfg.last_track = self.queue_pos;
         self.config_dirty = true;
         if self.ui.lyrics_open || self.ui.now_playing_open { self.ensure_lyrics(); }
+        let keep_old = self.crossfade_next;
+        self.crossfade_next = false;
+        let fade_in_ms = if keep_old { (self.cfg.crossfade_sec.max(0) as u32) * 1000 } else { self.cfg.fade_ms.max(0) as u32 };
+        self.preload_key = 0;
+        match self.song_source(&song) {
+            SongSource::Local(path) => {
+                self.audio.play_url_with_fade(String::new(), vec![], Some(path), self.duration_ms, fade_in_ms, keep_old);
+            }
+            SongSource::Stream(track) => {
+                self.audio.play_url_with_fade(track.url, track.headers, None, self.duration_ms, fade_in_ms, keep_old);
+            }
+            SongSource::NotDownloaded => {
+                self.set_note_error(i18n::t("Offline mode: song is not downloaded"));
+                self.playing = false;
+                self.audio.stop();
+            }
+            SongSource::Failed(e) => { self.set_note_error(i18n::tf("Playback error: {}", &[&e])); self.playing = false; }
+            SongSource::Unreachable => {
+                self.set_note_error(i18n::t("Playback stopped — server unreachable"));
+                self.playing = false;
+            }
+        }
+        self.apply_audio_volume();
+    }
+    fn song_source(&self, song: &Song) -> SongSource {
         let ext = if song.suffix.is_empty() { "mp3".to_string() } else { song.suffix.clone() };
         let local = self.downloaded_path_for_song(&song.id);
         let local_opt = local.or_else(|| {
@@ -2234,31 +2280,45 @@ impl App {
             let e = p.extension().and_then(|v| v.to_str()).unwrap_or("").to_ascii_lowercase();
             SubsonicClient::codec_native_playable(&e) || (e.is_empty() && SubsonicClient::codec_native_playable(&song.suffix))
         });
-        let keep_old = self.crossfade_next;
-        self.crossfade_next = false;
-        let fade_in_ms = if keep_old { (self.cfg.crossfade_sec.max(0) as u32) * 1000 } else { self.cfg.fade_ms.max(0) as u32 };
         if !song.preview_url.trim().is_empty() {
-            self.audio.play_url_with_fade(song.preview_url.clone(), vec![], None, self.duration_ms, fade_in_ms, keep_old);
+            SongSource::Stream(PreloadTrack { url: song.preview_url.clone(), headers: vec![] })
         } else if let Some(path) = local_opt {
-            self.audio.play_url_with_fade(String::new(), vec![], Some(path), self.duration_ms, fade_in_ms, keep_old);
+            SongSource::Local(path)
         } else if self.cfg.offline_mode || (self.offline_browsing && self.client.is_none()) {
-            self.set_note_error(i18n::t("Offline mode: song is not downloaded"));
-            self.playing = false;
-            self.audio.stop();
+            SongSource::NotDownloaded
         } else if let Some(client) = &self.client {
             let stream_bitrate = stream_quality_bitrate(&self.cfg.stream_quality);
             match client.stream_url_for_suffix(&song.id, &song.suffix, &self.cfg.stream_quality, stream_bitrate) {
                 Ok(url) => {
-                    let headers: Vec<(String, String)> = client.server().headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                    self.audio.play_url_with_fade(url, headers, None, self.duration_ms, fade_in_ms, keep_old);
+                    let headers = client.server().headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                    SongSource::Stream(PreloadTrack { url, headers })
                 }
-                Err(e) => { self.set_note_error(i18n::tf("Playback error: {}", &[&e])); self.playing = false; }
+                Err(e) => SongSource::Failed(e),
             }
         } else {
-            self.set_note_error(i18n::t("Playback stopped — server unreachable"));
-            self.playing = false;
+            SongSource::Unreachable
         }
-        self.apply_audio_volume();
+    }
+    /// Keep the next tracks of the queue downloading, so that playback does
+    /// not have to wait for the network when it gets to them.
+    fn update_preload(&mut self) {
+        use std::hash::{Hash, Hasher};
+        if !self.track_loaded { return; }
+        let next = upcoming_tracks(self.queue_pos, self.queue.len(), &self.repeat, PRELOAD_TRACKS);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for &i in &next {
+            self.queue[i].id.hash(&mut hasher);
+            self.queue[i].preview_url.hash(&mut hasher);
+        }
+        (&self.cfg.stream_quality, self.cfg.offline_mode, self.client.is_some(), self.connect_generation).hash(&mut hasher);
+        let key = hasher.finish().max(1);
+        if key == self.preload_key { return; }
+        self.preload_key = key;
+        let tracks = next.iter().filter_map(|&i| match self.song_source(&self.queue[i]) {
+            SongSource::Stream(track) => Some(track),
+            _ => None,
+        }).collect();
+        self.audio.preload(tracks);
     }
     pub fn toggle_play(&mut self) {
         if self.current_song.is_none() {
@@ -4613,6 +4673,7 @@ impl App {
         // Audio events and position.
         let events = self.audio.poll();
         for ev in events { self.handle_audio_event(ev); }
+        self.update_preload();
         self.apply_audio_volume();
         if self.playing {
             self.tick_listen_session();
@@ -5469,5 +5530,16 @@ mod tests {
         assert!(!breaker.is_open());
         breaker.record_failure();
         assert!(breaker.is_open());
+    }
+
+    #[test]
+    fn upcoming_tracks_follow_the_repeat_mode() {
+        assert_eq!(upcoming_tracks(0, 10, "off", 3), [1, 2, 3]);
+        assert_eq!(upcoming_tracks(8, 10, "off", 3), [9]);
+        assert_eq!(upcoming_tracks(8, 10, "all", 3), [9, 0, 1]);
+        assert_eq!(upcoming_tracks(1, 3, "all", 5), [2, 0]);
+        assert!(upcoming_tracks(0, 1, "all", 3).is_empty());
+        assert!(upcoming_tracks(0, 10, "one", 3).is_empty());
+        assert!(upcoming_tracks(0, 0, "all", 3).is_empty());
     }
 }

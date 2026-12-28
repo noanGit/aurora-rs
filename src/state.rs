@@ -599,6 +599,8 @@ pub struct App {
     pub debug_hud: Option<crate::diag::DebugHud>,
     pub debug_hud_rect: Option<Rect>,
     pub crossfade_next: bool,
+    /// What the last preload list was made from. 0 makes a new one.
+    pub preload_key: u64,
     pub splash: crate::splash::SplashState,
 }
 
