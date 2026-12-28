@@ -8,6 +8,7 @@ use std::time::Instant;
 use eframe::egui::{
     self, Color32, ColorImage, Pos2, Rect, TextureHandle, TextureOptions, Ui, Vec2,
 };
+use eframe::egui::emath::GuiRounding as _;
 
 use crate::model::APP_BRAND;
 use crate::widgets;
@@ -91,7 +92,7 @@ fn splash_progress(elapsed: f32, delay: f32, dur: f32) -> f32 {
 
 struct SplashAssets {
     blobs: Vec<ColorImage>,
-    icon: Option<ColorImage>,
+    icon: Option<image::RgbaImage>,
 }
 
 struct GrainFrames {
@@ -110,7 +111,9 @@ pub struct SplashState {
     waiting_for_server: bool,
     saw_connecting: bool,
     blobs: Vec<TextureHandle>,
-    icon: Option<TextureHandle>,
+    icon: Option<image::RgbaImage>,
+    /// The icon at the pixel size it was last drawn at.
+    icon_texture: Option<(u32, TextureHandle)>,
     asset_rx: Option<Receiver<SplashAssets>>,
     grain: Vec<TextureHandle>,
     grain_w: usize,
@@ -134,11 +137,7 @@ impl Default for SplashState {
                     .collect();
                 let icon = crate::assets::asset_bytes("appicon/aurora_256.png")
                     .and_then(|bytes| image::load_from_memory(bytes).ok())
-                    .map(|img| {
-                        let rgba = img.to_rgba8();
-                        let (w, h) = rgba.dimensions();
-                        ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw())
-                    });
+                    .map(|img| img.to_rgba8());
                 let _ = asset_tx.send(SplashAssets { blobs, icon });
             });
         Self {
@@ -152,6 +151,7 @@ impl Default for SplashState {
             saw_connecting: false,
             blobs: Vec::new(),
             icon: None,
+            icon_texture: None,
             asset_rx: Some(asset_rx),
             grain: Vec::new(),
             grain_w: 0,
@@ -178,6 +178,7 @@ impl SplashState {
             saw_connecting: false,
             blobs: Vec::new(),
             icon: None,
+            icon_texture: None,
             asset_rx: None,
             grain: Vec::new(),
             grain_w: 0,
@@ -276,18 +277,26 @@ impl SplashState {
                     );
                     self.blobs.push(handle);
                 }
-                if let Some(image) = assets.icon {
-                    self.icon = Some(ctx.load_texture(
-                        "aura_splash_icon",
-                        image,
-                        TextureOptions::LINEAR,
-                    ));
-                }
+                self.icon = assets.icon;
                 self.asset_rx = None;
             }
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => { self.asset_rx = None; }
         }
+    }
+
+    /// The icon as a texture `px` pixels wide. Textures have no mipmaps, so
+    /// letting the GPU shrink the full-size icon would leave it jagged.
+    fn icon_texture(&mut self, ctx: &egui::Context, px: u32) -> Option<egui::TextureId> {
+        if let Some((_, texture)) = self.icon_texture.as_ref().filter(|(size, _)| *size == px) {
+            return Some(texture.id());
+        }
+        let scaled = crate::images::resample(self.icon.clone()?, px, [0, 0]);
+        let image = ColorImage::from_rgba_premultiplied([px as usize; 2], scaled.as_raw());
+        let texture = ctx.load_texture("aura_splash_icon", image, TextureOptions::LINEAR);
+        let id = texture.id();
+        self.icon_texture = Some((px, texture));
+        Some(id)
     }
 
     pub fn draw(&mut self, ui: &mut Ui, now: Instant, reduced: bool, alpha: f32) {
@@ -352,12 +361,14 @@ impl SplashState {
         });
         let aura_dims = aura_galley.size();
 
-        let logo_h = aura_dims.y * 0.72;
+        // The icon comes to rest on whole pixels, where it is sharpest.
+        let ppp = ctx.pixels_per_point();
+        let logo_h = (aura_dims.y * 0.72).round_to_pixels(ppp);
         let logo_w = logo_h; // square app icon tile
         let gap = logo_h * 0.26;
         let text_w = aura_dims.x;
         let total_w = logo_w + gap + text_w;
-        let final_logo_x = w * 0.5 - total_w * 0.5;
+        let final_logo_x = (w * 0.5 - total_w * 0.5).round_to_pixels(ppp);
         let final_text_x = final_logo_x + logo_w + gap;
         let block_h = aura_dims.y;
         let center_y = h * 0.46;
@@ -368,7 +379,7 @@ impl SplashState {
             let centered_x = w * 0.5 - logo_w * 0.5;
             logo_x = centered_x + (final_logo_x - centered_x) * shift_p;
         }
-        let logo_y = aura_y + aura_dims.y * 0.5 - logo_h * 0.5;
+        let logo_y = (aura_y + aura_dims.y * 0.5 - logo_h * 0.5).round_to_pixels(ppp);
 
         let name_ease = if reduced { 1.0 } else { ease_out_cubic01(name_p) };
         let aura_x = if reduced {
@@ -406,9 +417,11 @@ impl SplashState {
                 Pos2::new(logo_x + logo_w * 0.5, logo_y + logo_h * 0.5),
                 Vec2::new(logo_w * logo_scale, logo_h * logo_scale),
             );
-            if let Some(icon) = &self.icon {
+            // Less the rounding error, or a whole size could be rounded up.
+            let px = (rect.width() * ppp - 0.01).ceil().max(1.0) as u32;
+            if let Some(icon) = self.icon_texture(&ctx, px) {
                 painter.image(
-                    icon.id(),
+                    icon,
                     rect,
                     Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
                     Color32::from_white_alpha((clamp01(logo_alpha * alpha) * 255.0).round() as u8),

@@ -728,7 +728,7 @@ impl ImageCache {
 
 /// Scale an image to `px` square, moved right and down by `shift` half pixels.
 /// The result has premultiplied alpha.
-fn resample(mut rgba: image::RgbaImage, px: u32, shift: [u32; 2]) -> image::RgbaImage {
+pub(crate) fn resample(mut rgba: image::RgbaImage, px: u32, shift: [u32; 2]) -> image::RgbaImage {
     // Resample with premultiplied alpha so transparent pixels don't bleed
     // their colour into the edges.
     for p in rgba.pixels_mut() {
