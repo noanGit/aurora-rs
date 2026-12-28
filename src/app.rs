@@ -1712,7 +1712,9 @@ impl App {
             let newest = client.get_album_list2("newest", 12, 0);
             let recent = client.get_album_list2("recent", 8, 0);
             let frequent = client.get_album_list2("frequent", 8, 0);
-            let random = client.get_album_list2("random", 12, 0);
+            // Random must bypass the persistent API response cache, otherwise
+            // pressing Refresh returns the same cached list.
+            let random = client.get_album_list2_fresh("random", 12, 0);
             let error = newest.as_ref().err().cloned();
             let _ = tx.send(BackendMsg::HomeLoaded {
                 seq, generation, newest: newest.unwrap_or_default(), recent: recent.unwrap_or_default(), frequent: frequent.unwrap_or_default(), random: random.unwrap_or_default(), error,
