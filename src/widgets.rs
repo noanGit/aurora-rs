@@ -206,15 +206,6 @@ pub fn snap_to_pixels(ctx: &egui::Context, rect: Rect) -> Rect {
     rect.round_to_pixels(ctx.pixels_per_point())
 }
 
-/// True while a wheel/touchpad scroll is in progress. Hover effects on lists
-/// are suppressed then, so covers and rows sliding under a stationary pointer
-/// do not flash their hover state on every frame.
-pub fn is_scrolling(ctx: &egui::Context) -> bool {
-    ctx.input(|i| {
-        i.is_scrolling() || i.smooth_scroll_delta().length_sq() > 0.0
-    })
-}
-
 /// Snap a cover rect to whole pixels without letting its size change with its
 /// position. Rounding both corners separately makes a fractional-size cover
 /// alternate between two heights while scrolling, which shimmers.
@@ -239,8 +230,8 @@ pub fn paint_cover(ui: &mut Ui, images: &mut ImageCache, rect: Rect, title: &str
     // Hover shading is opt-in for interactive covers/cards/rows; decorative
     // covers pass 0.0 and stay untouched under the pointer. Keep the
     // animation id independent of the scroll position so its state survives
-    // scrolling, and pause it while a scroll gesture is active.
-    let hovered = hover > 0.001 && !is_scrolling(ui.ctx());
+    // scrolling instead of restarting on every moved pixel.
+    let hovered = hover > 0.001;
     let hover_id = egui::Id::new(("cover_hover", key, cover_id, title, rect.min.x.to_bits()));
     let anim = theme::animate_hover(ui.ctx(), hover_id, hovered);
     let rect = snap_cover_rect(ui.ctx(), rect);
@@ -270,7 +261,7 @@ pub fn paint_cover(ui: &mut Ui, images: &mut ImageCache, rect: Rect, title: &str
 
 pub fn paint_cover_url(ui: &mut Ui, images: &mut ImageCache, rect: Rect, url: &str, title: &str, key: &str, radius: f32, hover: f32) {
     let painter = ui.painter().clone();
-    let hovered = hover > 0.001 && !is_scrolling(ui.ctx());
+    let hovered = hover > 0.001;
     let hover_id = egui::Id::new(("cover_url_hover", key, title, rect.min.x.to_bits()));
     let anim = theme::animate_hover(ui.ctx(), hover_id, hovered);
     let rect = snap_cover_rect(ui.ctx(), rect);

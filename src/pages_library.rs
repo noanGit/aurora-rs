@@ -328,7 +328,7 @@ fn current_year() -> i32 {
 fn pointer_in(ui: &Ui, rect: Rect) -> bool {
     // Respect the current clip rect and layer stack, so clipped content (for
     // example rows hidden under the bottom player bar) cannot react to hover.
-    !widgets::is_scrolling(ui.ctx()) && ui.rect_contains_pointer(rect)
+    ui.rect_contains_pointer(rect)
 }
 
 fn rect_hover_t(ui: &Ui, rect: Rect, hovered: bool) -> f32 {
@@ -731,7 +731,7 @@ fn circle_play(
     let rect = Rect::from_center_size(center, Vec2::splat(size));
     let play_id = egui::Id::new(("aura_circle_play", key, size.to_bits()));
     let resp = ui.interact(rect, play_id, Sense::click());
-    let hovered = !widgets::is_scrolling(ui.ctx()) && (pointer_in(ui, rect) || resp.hovered());
+    let hovered = pointer_in(ui, rect) || resp.hovered();
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -1640,8 +1640,9 @@ fn album_card_in(
     cover: f32,
     title_gap: f32,
     artist_gap: f32,
+    card_id: egui::Id,
 ) {
-    let parent = ui.allocate_rect(rect, Sense::click());
+    let parent = ui.interact(rect, card_id, Sense::click());
     let hovered = pointer_in(ui, rect);
     let hover_t = theme::animate_hover(ui.ctx(), parent.id, hovered);
     if hovered {
@@ -1742,7 +1743,8 @@ fn album_grid_at(
             if !rect.intersects(clip) {
                 continue;
             }
-            album_card_in(app, ui, th, rect, al, cover, 7.0, 27.0);
+            let card_id = egui::Id::new(("album_grid_card", &al.id));
+            album_card_in(app, ui, th, rect, al, cover, 7.0, 27.0, card_id);
         }
     });
     total_h
@@ -1766,8 +1768,9 @@ fn artist_card_in(
     ar: &Artist,
     cover: f32,
     card_h: f32,
+    card_id: egui::Id,
 ) {
-    let parent = ui.allocate_rect(rect, Sense::click());
+    let parent = ui.interact(rect, card_id, Sense::click());
     let hovered = pointer_in(ui, rect);
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1849,7 +1852,8 @@ fn artist_grid_at(
             if !rect.intersects(clip) {
                 continue;
             }
-            artist_card_in(app, ui, th, rect, ar, cover, card_h);
+            let card_id = egui::Id::new(("artist_grid_card", &ar.id));
+            artist_card_in(app, ui, th, rect, ar, cover, card_h, card_id);
         }
     });
     total_h
@@ -1891,8 +1895,16 @@ fn play_playlist_by_id(app: &mut App, id: &str) {
     });
 }
 
-fn playlist_card_in(app: &mut App, ui: &mut Ui, th: &Theme, rect: Rect, pl: &Playlist, cover: f32) {
-    let parent = ui.allocate_rect(rect, Sense::click());
+fn playlist_card_in(
+    app: &mut App,
+    ui: &mut Ui,
+    th: &Theme,
+    rect: Rect,
+    pl: &Playlist,
+    cover: f32,
+    card_id: egui::Id,
+) {
+    let parent = ui.interact(rect, card_id, Sense::click());
     let hovered = pointer_in(ui, rect);
     let hover_t = theme::animate_hover(ui.ctx(), parent.id, hovered);
     if hovered {
@@ -1981,7 +1993,8 @@ fn playlist_grid_at(
             if !rect.intersects(clip) {
                 continue;
             }
-            playlist_card_in(app, ui, th, rect, pl, cover);
+            let card_id = egui::Id::new(("playlist_grid_card", &pl.id));
+            playlist_card_in(app, ui, th, rect, pl, cover, card_id);
         }
     });
     total_h
@@ -2097,8 +2110,15 @@ fn home_wrapped_card(app: &mut App, ui: &mut Ui, th: &Theme, rect: Rect) -> bool
     resp.clicked()
 }
 
-fn quick_pick_card_in(app: &mut App, ui: &mut Ui, th: &Theme, rect: Rect, al: &Album) {
-    let parent = ui.allocate_rect(rect, Sense::click());
+fn quick_pick_card_in(
+    app: &mut App,
+    ui: &mut Ui,
+    th: &Theme,
+    rect: Rect,
+    al: &Album,
+    card_id: egui::Id,
+) {
+    let parent = ui.interact(rect, card_id, Sense::click());
     let hovered = pointer_in(ui, rect);
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -2195,7 +2215,8 @@ fn quick_picks_at(
             let x = (i % cols) as f32 * (card_w + gap);
             let y = (i / cols) as f32 * (card_h + gap);
             let rect = Rect::from_min_size(pos2(origin.x + x, origin.y + y), vec2(card_w, card_h));
-            quick_pick_card_in(app, ui, th, rect, al);
+            let card_id = egui::Id::new(("quick_pick_card", &al.id));
+            quick_pick_card_in(app, ui, th, rect, al, card_id);
         }
     });
     total_h
@@ -2299,9 +2320,10 @@ fn song_shelf_card_in(
     songs: &[Song],
     idx: usize,
     cover: f32,
+    card_id: egui::Id,
 ) {
     let song = &songs[idx];
-    let parent = ui.allocate_rect(rect, Sense::click());
+    let parent = ui.interact(rect, card_id, Sense::click());
     let hovered = pointer_in(ui, rect);
     let hover_t = theme::animate_hover(ui.ctx(), parent.id, hovered);
     if hovered {
@@ -2605,13 +2627,16 @@ fn draw_shelf(
                 let start = ctx.graphics_mut(|g| g.entry(layer).next_idx());
                 match data {
                     ShelfData::Albums(albums) => {
-                        album_card_in(app, &mut child, th, rect, &albums[i], cover, 9.0, 29.0);
+                        let card_id = egui::Id::new(("album_shelf_card", key, i));
+                        album_card_in(app, &mut child, th, rect, &albums[i], cover, 9.0, 29.0, card_id);
                     }
                     ShelfData::Artists(artists) => {
-                        artist_card_in(app, &mut child, th, rect, &artists[i], cover, card_h);
+                        let card_id = egui::Id::new(("artist_shelf_card", key, i));
+                        artist_card_in(app, &mut child, th, rect, &artists[i], cover, card_h, card_id);
                     }
                     ShelfData::Songs(songs) => {
-                        song_shelf_card_in(app, &mut child, th, rect, songs, i, cover);
+                        let card_id = egui::Id::new(("song_shelf_card", key, i));
+                        song_shelf_card_in(app, &mut child, th, rect, songs, i, cover, card_id);
                     }
                 }
                 let end = ctx.graphics_mut(|g| g.entry(layer).next_idx());
@@ -2645,13 +2670,16 @@ fn draw_shelf(
             } else {
                 match data {
                     ShelfData::Albums(albums) => {
-                        album_card_in(app, &mut child, th, rect, &albums[i], cover, 9.0, 29.0);
+                        let card_id = egui::Id::new(("album_shelf_card", key, i));
+                        album_card_in(app, &mut child, th, rect, &albums[i], cover, 9.0, 29.0, card_id);
                     }
                     ShelfData::Artists(artists) => {
-                        artist_card_in(app, &mut child, th, rect, &artists[i], cover, card_h);
+                        let card_id = egui::Id::new(("artist_shelf_card", key, i));
+                        artist_card_in(app, &mut child, th, rect, &artists[i], cover, card_h, card_id);
                     }
                     ShelfData::Songs(songs) => {
-                        song_shelf_card_in(app, &mut child, th, rect, songs, i, cover);
+                        let card_id = egui::Id::new(("song_shelf_card", key, i));
+                        song_shelf_card_in(app, &mut child, th, rect, songs, i, cover, card_id);
                     }
                 }
             }
@@ -3092,10 +3120,11 @@ fn draw_song_row_at(
     use_track_numbers: bool,
     with_row_play: bool,
     on_play_opens_album: bool,
+    row_id: egui::Id,
 ) {
     let song = &songs[idx];
     let rect = Rect::from_min_size(origin, vec2(w, 40.0));
-    let row = ui.allocate_rect(rect, Sense::click());
+    let row = ui.interact(rect, row_id, Sense::click());
     let hovered = pointer_in(ui, rect);
     let row_hover_t = theme::animate_hover(ui.ctx(), row.id, hovered);
     let current = app
@@ -3138,7 +3167,7 @@ fn draw_song_row_at(
 
     // Heart (20x20 centered vertically at row start)
     let heart_box = Rect::from_min_size(pos2(origin.x, rect.center().y - 10.0), Vec2::splat(20.0));
-    let heart_resp = ui.allocate_rect(heart_box, Sense::click());
+    let heart_resp = ui.interact(heart_box, row_id.with("heart"), Sense::click());
     let heart_hovered = pointer_in(ui, heart_box) || heart_resp.hovered();
     let heart_t = theme::animate_hover(ui.ctx(), heart_resp.id, heart_hovered);
     if heart_hovered {
@@ -3273,7 +3302,7 @@ fn draw_song_row_at(
     let rating_rect = Rect::from_min_size(pos2(origin.x + rating_x, rect.top()), vec2(84.0, 40.0));
     let mut rating_clicked_pos: Option<Pos2> = None;
     if rating_rect.width() > 20.0 {
-        let rresp = ui.allocate_rect(rating_rect, Sense::click());
+        let rresp = ui.interact(rating_rect, row_id.with("rating"), Sense::click());
         let star_step = 16.0f32;
         for s in 1..=5 {
             let cx = rating_rect.left() + star_step * (s as f32 - 1.0) + star_step * 0.5;
@@ -3481,6 +3510,7 @@ fn song_table_block(
                 show_track_numbers,
                 with_row_play,
                 on_play_opens_album,
+                egui::Id::new(("song_row", sort_key, i)),
             );
         }
         if sticky_header {
@@ -3977,7 +4007,11 @@ fn search_artist_rows(
         for (i, ar) in artists.iter().enumerate() {
             let rect =
                 Rect::from_min_size(pos2(origin.x, origin.y + i as f32 * row_h), vec2(w, row_h));
-            let parent = ui.allocate_rect(rect, Sense::click());
+            let parent = ui.interact(
+                rect,
+                egui::Id::new(("search_artist_row", &ar.id, i)),
+                Sense::click(),
+            );
             let hovered = pointer_in(ui, rect);
             let ht = theme::animate_hover(ui.ctx(), parent.id, hovered);
             if hovered {
@@ -4069,7 +4103,11 @@ fn search_album_rows(
             if !rect.intersects(clip) {
                 continue;
             }
-            let parent = ui.allocate_rect(rect, Sense::click());
+            let parent = ui.interact(
+                rect,
+                egui::Id::new(("search_album_row", &al.id, i)),
+                Sense::click(),
+            );
             let hovered = pointer_in(ui, rect);
             let ht = theme::animate_hover(ui.ctx(), parent.id, hovered);
             if hovered {
@@ -5462,7 +5500,7 @@ fn mix_art(app: &mut App, ui: &mut Ui, th: &Theme, rect: Rect, mix: &Mix, radius
     if rect.width() <= 0.0 || rect.height() <= 0.0 {
         return;
     }
-    let hovered = hover > 0.001 && !widgets::is_scrolling(ui.ctx());
+    let hovered = hover > 0.001;
     let hover_id = egui::Id::new(("mix_art_hover", &mix.id, rect.min.x.to_bits()));
     let hover_anim = theme::animate_hover(ui.ctx(), hover_id, hovered);
     let (c0, c1, c2) = mix_palette(mix);

@@ -2216,7 +2216,11 @@ pub fn draw_queue_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                         Vec2::new(inner_w, row_h),
                     );
                     let resp = ui
-                        .allocate_rect(row_rect, Sense::click())
+                        .interact(
+                            row_rect,
+                            Id::new(("queue_row", row_idx, &song.id)),
+                            Sense::click(),
+                        )
                         .on_hover_cursor(CursorIcon::PointingHand);
                     let ht = theme::animate_hover(ui.ctx(), resp.id, resp.hovered() || resp.is_pointer_button_down_on());
                     if ht > 0.001 {
