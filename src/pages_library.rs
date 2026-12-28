@@ -2813,27 +2813,36 @@ fn home_mixes_shelf(
         let by = origin.y + vavin_line_h(44.0) * 0.5 - bs * 0.5 + 4.0;
         let next_rect = Rect::from_min_size(pos2(origin.x + w - bs, by), Vec2::splat(bs));
         let prev_rect = Rect::from_min_size(pos2(origin.x + w - bs * 2.0 - 4.0, by), Vec2::splat(bs));
-        let next = widgets::icon_button(
-            ui,
-            &mut app.images,
-            next_rect,
-            "chevron-right",
-            15.0,
-            IconColor::Custom(if state.target < max_scroll - 0.5 { th.text_dim } else { th.faint }),
-            th,
-            None,
-        );
-        let prev = widgets::icon_button(
-            ui,
-            &mut app.images,
-            prev_rect,
-            "chevron-left",
-            15.0,
-            IconColor::Custom(if state.target > 0.5 { th.text_dim } else { th.faint }),
-            th,
-            None,
-        );
-        if next.clicked() {
+        // Draw in isolated child UIs so allocating these buttons never
+        // advances the page scroll cursor (which would add a large empty
+        // tail to the Home page).
+        let next_clicked = abs_ui(ui, next_rect, |ui| {
+            widgets::icon_button(
+                ui,
+                &mut app.images,
+                next_rect,
+                "chevron-right",
+                15.0,
+                IconColor::Custom(if state.target < max_scroll - 0.5 { th.text_dim } else { th.faint }),
+                th,
+                None,
+            )
+            .clicked()
+        });
+        let prev_clicked = abs_ui(ui, prev_rect, |ui| {
+            widgets::icon_button(
+                ui,
+                &mut app.images,
+                prev_rect,
+                "chevron-left",
+                15.0,
+                IconColor::Custom(if state.target > 0.5 { th.text_dim } else { th.faint }),
+                th,
+                None,
+            )
+            .clicked()
+        });
+        if next_clicked {
             let target = (state.target + w * 0.72).min(max_scroll);
             if (target - state.target).abs() > 0.5 {
                 state.anim_from = state.offset;
@@ -2842,7 +2851,7 @@ fn home_mixes_shelf(
                 state.target = target;
             }
         }
-        if prev.clicked() {
+        if prev_clicked {
             let target = (state.target - w * 0.72).max(0.0);
             if (target - state.target).abs() > 0.5 {
                 state.anim_from = state.offset;
