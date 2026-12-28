@@ -2426,6 +2426,7 @@ fn shuffle_album(app: &mut App, album: &Album) {
 fn shuffle_artist(app: &mut App, artist: &Artist) {
     let songs = artist_songs(app, artist);
     if songs.is_empty() {
+        app.set_shuffle(true);
         app.play_artist(artist);
     } else {
         app.play_list(&songs, 0, true);
@@ -3963,7 +3964,7 @@ fn build_share_platforms(query: &str) -> Vec<SharePlatform> {
             key: "universal",
             name: "Universal Link",
             asset: "share/universal.png",
-            url: format!("https://song.link/search?q={}", q),
+            url: format!("https://song.link/?q={}", q),
         },
     ]
 }
@@ -5486,5 +5487,25 @@ pub fn draw_menus_and_modals(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect)
                 app.ui.menu = None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn universal_share_link_uses_the_working_songlink_search_url() {
+        let platforms = build_share_platforms("Rick Astley - Never Gonna Give You Up");
+        let universal = platforms
+            .iter()
+            .find(|p| p.key == "universal")
+            .expect("universal platform");
+        assert_eq!(
+            universal.url,
+            "https://song.link/?q=Rick+Astley+-+Never+Gonna+Give+You+Up"
+        );
+        assert!(!universal.url.contains("/search?"));
+        assert_eq!(percent_encode("a b&c"), "a+b%26c");
     }
 }

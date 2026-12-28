@@ -501,6 +501,9 @@ pub struct App {
     pub starred_artist_ids: HashSet<String>,
     pub ratings: HashMap<String, i32>,
     pub queue: Vec<Song>,
+    /// Original queue order kept while shuffle mode is active, so turning
+    /// shuffle off can resume the unshuffled queue around the current song.
+    pub queue_original: Option<Vec<Song>>,
     pub queue_pos: i32,
     pub shuffle: bool,
     pub repeat: String,

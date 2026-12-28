@@ -3,8 +3,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::api::{fetch_lyrics_sync, load_play_history, save_play_history, SubsonicClient};
 use crate::audio::{AudioEngine, AudioEvent, PreloadTrack};
@@ -87,6 +87,66 @@ fn parse_lastfm_ping(status: reqwest::StatusCode, text: &str, username: &str) ->
 fn make_id() -> String {
     let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     format!("{:x}", (n as u64) ^ ((std::process::id() as u64) << 32))
+}
+
+struct SplitMix64(u64);
+impl SplitMix64 {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+}
+
+fn shuffle_seed() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    time ^ (std::process::id() as u64).rotate_left(32) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+/// A randomized permutation of `0..len`. When `keep_first` is set, that index
+/// stays first and only the remaining tracks are shuffled. Avoids returning
+/// the identity order when another order is possible.
+fn random_permutation(len: usize, seed: u64, keep_first: Option<usize>) -> Vec<usize> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let mut rng = SplitMix64(seed);
+    let mut order: Vec<usize> = Vec::with_capacity(len);
+    if let Some(first) = keep_first.filter(|&i| i < len) {
+        order.push(first);
+        let mut rest: Vec<usize> = (0..len).filter(|&i| i != first).collect();
+        shuffle_indices(&mut rest, &mut rng);
+        order.extend(rest);
+    } else {
+        order.extend(0..len);
+        shuffle_indices(&mut order, &mut rng);
+    }
+    if len > 1 && order.iter().copied().eq(0..len) {
+        if keep_first.is_some() && len > 2 {
+            order.swap(1, 2);
+        } else if keep_first.is_none() {
+            order.swap(0, 1);
+        }
+    }
+    order
+}
+
+fn shuffle_indices(items: &mut [usize], rng: &mut SplitMix64) {
+    for i in (1..items.len()).rev() {
+        let j = (rng.next() % (i as u64 + 1)) as usize;
+        items.swap(i, j);
+    }
+}
+
+fn reorder_songs(songs: &[Song], order: &[usize]) -> Vec<Song> {
+    order.iter().filter_map(|&i| songs.get(i).cloned()).collect()
 }
 
 /// Helper to resolve a song's cover id without allocating a String.
@@ -1094,7 +1154,7 @@ impl App {
             playlists: vec![], playlists_loaded: false, playlists_loading: false, playlists_error: String::new(),
             search: SearchState::default(), search_seq: 0,
             fav_overrides: HashMap::new(), album_fav_overrides: HashMap::new(), artist_fav_overrides: HashMap::new(), starred_song_ids: HashSet::new(), starred_album_ids: HashSet::new(), starred_artist_ids: HashSet::new(), ratings: HashMap::new(),
-            queue: vec![], queue_pos: 0, shuffle: false, repeat: "off".into(), current_song: None, playing: false, track_loaded: false, playback_fail_streak: 0,
+            queue: vec![], queue_original: None, queue_pos: 0, shuffle: false, repeat: "off".into(), current_song: None, playing: false, track_loaded: false, playback_fail_streak: 0,
             position_ms: 0, duration_ms: 0, pitch_semitones: 0, pitch_algorithm, lyrics: LyricsState::default(), lyrics_loading_seq: 0, downloads: vec![], download_raw: HashMap::new(), download_cancel: HashMap::new(), mixes: vec![], mixes_ready: false, mixes_loading: false, mixes_nonce: 0, mixes_job_seq: 0,
             wrapped: WrappedState::default(), radar_releases: vec![], radar_loaded: false, radar_loading: false, radar_auto_requested: false, radar_error: String::new(), radar_refresh_seq: 0, radar_refresh_cancel: None, radar_in_library: HashSet::new(), radar_hidden: HashSet::new(), radar_unfollowed: Vec::new(), lyrics_server_testing: false, lyrics_server_test_seq: 0, lyrics_server_check_ok: false, lyrics_server_check_error: String::new(), lastfm_ping_seq: 0, gemini_ping_seq: 0, radar_track_lists: HashMap::new(), radar_track_loading: HashSet::new(), radar_track_errors: HashMap::new(), radar_store_seq: 0, startup_loaded: false, history_records: vec![], play_history_path: paths.data_dir.join("play-history.json"),
             images, audio, ui, tx, rx, connect_started: false, initial_connect_done: false,
@@ -1113,6 +1173,9 @@ impl App {
         app.repeat = if app.cfg.repeat.is_empty() { "off".into() } else { app.cfg.repeat.clone() };
         if !app.cfg.last_queue.is_empty() {
             app.queue = app.cfg.last_queue.clone();
+            if app.shuffle && !app.cfg.last_queue_original.is_empty() {
+                app.queue_original = Some(app.cfg.last_queue_original.clone());
+            }
             let idx = app.cfg.last_track.max(0) as usize;
             let idx = idx.min(app.queue.len() - 1);
             app.queue_pos = idx as i32;
@@ -2147,19 +2210,85 @@ impl App {
         self.persist_config();
     }
 
+    fn current_song_index_in(&self, songs: &[Song]) -> Option<usize> {
+        let current = self.current_song.as_ref()?;
+        if !current.id.is_empty() {
+            if let Some(index) = songs.iter().position(|s| s.id == current.id) {
+                return Some(index);
+            }
+        }
+        songs.iter().position(|s| {
+            s.title == current.title && s.artist == current.artist && s.album == current.album
+        })
+    }
+    fn sync_last_queue_config(&mut self) {
+        self.cfg.last_queue = self.queue.clone();
+        self.cfg.last_track = self.queue_pos;
+        self.cfg.last_queue_original = self.queue_original.clone().unwrap_or_default();
+    }
+    fn shuffle_current_queue(&mut self) {
+        if self.queue.is_empty() {
+            self.queue_original = None;
+            return;
+        }
+        if self.queue_original.is_none() {
+            self.queue_original = Some(self.queue.clone());
+        }
+        let base = self.queue_original.clone().unwrap_or_else(|| self.queue.clone());
+        let keep_first = if self.current_song.is_some() {
+            self.current_song_index_in(&base)
+                .or_else(|| self.current_song_index_in(&self.queue))
+        } else {
+            None
+        };
+        let order = random_permutation(base.len(), shuffle_seed(), keep_first);
+        self.queue = reorder_songs(&base, &order);
+        self.queue_pos = 0;
+    }
+    fn restore_queue_order(&mut self) {
+        let Some(original) = self.queue_original.take() else { return; };
+        let current = self.current_song_index_in(&original);
+        self.queue = original;
+        if let Some(index) = current {
+            self.queue_pos = index as i32;
+        } else if self.queue.is_empty() {
+            self.queue_pos = 0;
+        } else {
+            self.queue_pos = self.queue_pos.clamp(0, self.queue.len() as i32 - 1);
+        }
+    }
+    pub fn set_shuffle(&mut self, on: bool) {
+        if self.shuffle == on { return; }
+        self.shuffle = on;
+        self.cfg.shuffle = on;
+        if on {
+            self.shuffle_current_queue();
+        } else {
+            self.restore_queue_order();
+        }
+        self.sync_last_queue_config();
+        self.persist_config();
+    }
     pub fn play_list(&mut self, songs: &[Song], start: usize, shuffle: bool) {
         if songs.is_empty() { return; }
-        let mut list = songs.to_vec();
+        let original = songs.to_vec();
+        let start = start.min(original.len() - 1);
         if shuffle {
-            let first = start.min(list.len() - 1);
-            let mut rest: Vec<Song> = list.iter().enumerate().filter(|(i, _)| *i != first).map(|(_, s)| s.clone()).collect();
-            // deterministic-ish shuffle by id hash
-            rest.sort_by_key(|s| { let mut h: u32 = 2166136261; for b in s.id.bytes() { h ^= b as u32; h = h.wrapping_mul(16777619); } h });
-            let first_song = list[first].clone();
-            list.clear(); list.push(first_song); list.extend(rest);
-            self.queue = list; self.queue_pos = 0; self.shuffle = true;
+            self.shuffle = true;
+            self.cfg.shuffle = true;
+        }
+        if self.shuffle {
+            // The explicit Shuffle action starts with a fully random track;
+            // playing from a regular Play button keeps the chosen track first.
+            let keep_first = (!shuffle).then_some(start);
+            let order = random_permutation(original.len(), shuffle_seed(), keep_first);
+            self.queue = reorder_songs(&original, &order);
+            self.queue_original = Some(original);
+            self.queue_pos = 0;
         } else {
-            self.queue = list; self.queue_pos = start.min(self.queue.len() - 1) as i32;
+            self.queue = original;
+            self.queue_original = None;
+            self.queue_pos = start as i32;
         }
         self.play_current();
     }
@@ -2224,8 +2353,28 @@ impl App {
     pub fn play_next_song(&mut self, song: &Song) {
         let pos = (self.queue_pos + 1).clamp(0, self.queue.len() as i32) as usize;
         self.queue.insert(pos, song.clone());
+        if let Some(original) = self.queue_original.as_mut() {
+            let after = self
+                .current_song
+                .as_ref()
+                .and_then(|cur| {
+                    if cur.id.is_empty() { return None; }
+                    original.iter().position(|s| s.id == cur.id).map(|i| i + 1)
+                })
+                .unwrap_or(original.len());
+            original.insert(after.min(original.len()), song.clone());
+        }
+        self.sync_last_queue_config();
+        self.config_dirty = true;
     }
-    pub fn add_to_queue(&mut self, song: &Song) { self.queue.push(song.clone()); }
+    pub fn add_to_queue(&mut self, song: &Song) {
+        self.queue.push(song.clone());
+        if let Some(original) = self.queue_original.as_mut() {
+            original.push(song.clone());
+        }
+        self.sync_last_queue_config();
+        self.config_dirty = true;
+    }
     pub fn play_current(&mut self) {
         let Some(song) = self.queue.get(self.queue_pos.max(0) as usize).cloned() else { return; };
         self.finalize_listen_session(true);
@@ -2239,8 +2388,7 @@ impl App {
         self.playing = true; self.track_loaded = false; self.position_ms = 0;
         self.duration_ms = song.duration as i64 * 1000;
         self.reset_lyrics_state();
-        self.cfg.last_queue = self.queue.clone();
-        self.cfg.last_track = self.queue_pos;
+        self.sync_last_queue_config();
         self.config_dirty = true;
         if self.ui.lyrics_open || self.ui.now_playing_open { self.ensure_lyrics(); }
         let keep_old = self.crossfade_next;
@@ -2345,7 +2493,7 @@ impl App {
         if self.queue_pos > 0 { self.queue_pos -= 1; self.play_current(); }
         else { self.audio.seek_ms(0); }
     }
-    pub fn toggle_shuffle(&mut self) { self.shuffle = !self.shuffle; self.cfg.shuffle = self.shuffle; self.persist_config(); }
+    pub fn toggle_shuffle(&mut self) { self.set_shuffle(!self.shuffle); }
     pub fn cycle_repeat(&mut self) {
         self.repeat = match self.repeat.as_str() { "off" => "all", "all" => "one", _ => "off" }.to_string();
         self.cfg.repeat = self.repeat.clone(); self.persist_config();
@@ -2807,7 +2955,7 @@ impl App {
         self.connection_server_id.clear();
         self.offline_browsing = false;
         self.client = None; self.images.configure(self.paths.clone(), None);
-        self.audio.stop(); self.playing = false; self.current_song = None; self.queue.clear(); self.queue_pos = 0;
+        self.audio.stop(); self.playing = false; self.current_song = None; self.queue.clear(); self.queue_original = None; self.queue_pos = 0;
         self.reset_server_data();
         self.route = Route::Home; self.history = vec![Route::Home]; self.history_idx = 0; self.ui.route_fade = None;
     }
@@ -4604,7 +4752,7 @@ impl App {
                     let gain = percent.clamp(0.0, 1.0).powi(3) as f32;
                     self.set_volume(gain);
                 }
-                A::SetShuffle(on) => { if self.shuffle != on { self.toggle_shuffle(); } }
+                A::SetShuffle(on) => { self.set_shuffle(on); }
                 A::SetLoop(status) => {
                     let rep = match status.as_str() { "Track" => "one", "Playlist" => "all", _ => "off" };
                     if self.repeat != rep {
@@ -5336,6 +5484,33 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shuffle_permutations_are_valid_random_and_respect_keep_first() {
+        let len = 16usize;
+        let identity: Vec<usize> = (0..len).collect();
+        let mut orders = std::collections::HashSet::new();
+        for seed in 0..8u64 {
+            let order = random_permutation(len, seed, None);
+            let mut sorted = order.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, identity);
+            assert_ne!(order, identity);
+            orders.insert(order);
+        }
+        assert!(orders.len() > 1, "different seeds must shuffle differently");
+
+        for seed in 0..8u64 {
+            let keep = 5usize;
+            let order = random_permutation(len, seed, Some(keep));
+            assert_eq!(order[0], keep);
+            let mut sorted = order.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, identity);
+        }
+        assert_ne!(random_permutation(2, 1, None), vec![0, 1]);
+        assert_eq!(random_permutation(3, 1, Some(0))[0], 0);
+    }
 
     #[test]
     fn library_cache_key_is_scoped_per_server() {
