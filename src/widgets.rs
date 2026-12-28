@@ -206,6 +206,15 @@ pub fn snap_to_pixels(ctx: &egui::Context, rect: Rect) -> Rect {
     rect.round_to_pixels(ctx.pixels_per_point())
 }
 
+/// True while a wheel/touchpad scroll is in progress. Hover effects on lists
+/// are suppressed then, so covers and rows sliding under a stationary pointer
+/// do not flash their hover state on every frame.
+pub fn is_scrolling(ctx: &egui::Context) -> bool {
+    ctx.input(|i| {
+        i.is_scrolling() || i.smooth_scroll_delta().length_sq() > 0.0
+    })
+}
+
 /// Snap a cover rect to whole pixels without letting its size change with its
 /// position. Rounding both corners separately makes a fractional-size cover
 /// alternate between two heights while scrolling, which shimmers.
@@ -228,9 +237,11 @@ pub(crate) fn snap_cover_rect_at(rect: Rect, ppp: f32) -> Rect {
 pub fn paint_cover(ui: &mut Ui, images: &mut ImageCache, rect: Rect, title: &str, key: &str, cover_id: &str, radius: f32, hover: f32) {
     let painter = ui.painter().clone();
     // Hover shading is opt-in for interactive covers/cards/rows; decorative
-    // covers pass 0.0 and stay untouched under the pointer.
-    let hovered = hover > 0.001;
-    let hover_id = egui::Id::new(("cover_hover", key, cover_id, rect.min.x.to_bits(), rect.min.y.to_bits(), rect.width().to_bits(), rect.height().to_bits()));
+    // covers pass 0.0 and stay untouched under the pointer. Keep the
+    // animation id independent of the scroll position so its state survives
+    // scrolling, and pause it while a scroll gesture is active.
+    let hovered = hover > 0.001 && !is_scrolling(ui.ctx());
+    let hover_id = egui::Id::new(("cover_hover", key, cover_id, title, rect.min.x.to_bits()));
     let anim = theme::animate_hover(ui.ctx(), hover_id, hovered);
     let rect = snap_cover_rect(ui.ctx(), rect);
     if let Some(tex) = images.cover(ui.ctx(), cover_id, rect.width()) {
@@ -259,8 +270,8 @@ pub fn paint_cover(ui: &mut Ui, images: &mut ImageCache, rect: Rect, title: &str
 
 pub fn paint_cover_url(ui: &mut Ui, images: &mut ImageCache, rect: Rect, url: &str, title: &str, key: &str, radius: f32, hover: f32) {
     let painter = ui.painter().clone();
-    let hovered = hover > 0.001;
-    let hover_id = egui::Id::new(("cover_url_hover", key, rect.min.x.to_bits(), rect.min.y.to_bits(), rect.width().to_bits(), rect.height().to_bits()));
+    let hovered = hover > 0.001 && !is_scrolling(ui.ctx());
+    let hover_id = egui::Id::new(("cover_url_hover", key, title, rect.min.x.to_bits()));
     let anim = theme::animate_hover(ui.ctx(), hover_id, hovered);
     let rect = snap_cover_rect(ui.ctx(), rect);
     if let Some(tex) = images.remote(ui.ctx(), url, rect.width()) {

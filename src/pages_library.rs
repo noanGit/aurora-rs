@@ -328,7 +328,7 @@ fn current_year() -> i32 {
 fn pointer_in(ui: &Ui, rect: Rect) -> bool {
     // Respect the current clip rect and layer stack, so clipped content (for
     // example rows hidden under the bottom player bar) cannot react to hover.
-    ui.rect_contains_pointer(rect)
+    !widgets::is_scrolling(ui.ctx()) && ui.rect_contains_pointer(rect)
 }
 
 fn rect_hover_t(ui: &Ui, rect: Rect, hovered: bool) -> f32 {
@@ -723,19 +723,15 @@ fn circle_play(
     size: f32,
     icon_size: f32,
     alpha: f32,
+    key: &str,
 ) -> bool {
     let alpha = alpha.clamp(0.0, 1.0);
     if alpha <= 0.01 { return false; }
     let size = size.max(18.0);
     let rect = Rect::from_center_size(center, Vec2::splat(size));
-    let play_id = egui::Id::new((
-        "aura_circle_play",
-        center.x.to_bits(),
-        center.y.to_bits(),
-        size.to_bits(),
-    ));
+    let play_id = egui::Id::new(("aura_circle_play", key, size.to_bits()));
     let resp = ui.interact(rect, play_id, Sense::click());
-    let hovered = pointer_in(ui, rect) || resp.hovered();
+    let hovered = !widgets::is_scrolling(ui.ctx()) && (pointer_in(ui, rect) || resp.hovered());
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -770,10 +766,17 @@ fn play_icon_size(button_size: f32) -> f32 {
     }
 }
 
-fn cover_play_overlay(app: &mut App, ui: &mut Ui, th: &Theme, cover_rect: Rect, alpha: f32) -> bool {
+fn cover_play_overlay(
+    app: &mut App,
+    ui: &mut Ui,
+    th: &Theme,
+    cover_rect: Rect,
+    alpha: f32,
+    key: &str,
+) -> bool {
     let bs = cover_play_button_size(cover_rect.width());
     let icon = play_icon_size(bs);
-    circle_play(app, ui, th, cover_rect.center(), bs, icon, alpha)
+    circle_play(app, ui, th, cover_rect.center(), bs, icon, alpha, key)
 }
 
 /// Gio-style button (radius 8, secondary or accent). `label` is static UI
@@ -1664,7 +1667,7 @@ fn album_card_in(
     );
     let mut nested_play = false;
     if hover_t > 0.01 {
-        nested_play = cover_play_overlay(app, ui, th, cover_rect, hover_t);
+        nested_play = cover_play_overlay(app, ui, th, cover_rect, hover_t, &al.id);
     }
     let ty = rect.top() + cover + title_gap;
     draw_row_text(
@@ -1919,7 +1922,7 @@ fn playlist_card_in(app: &mut App, ui: &mut Ui, th: &Theme, rect: Rect, pl: &Pla
     );
     let mut nested_play = false;
     if hover_t > 0.01 && pl.song_count > 0 {
-        nested_play = cover_play_overlay(app, ui, th, cover_rect, hover_t);
+        nested_play = cover_play_overlay(app, ui, th, cover_rect, hover_t, &pl.id);
     }
     let ty = rect.top() + cover + 7.0;
     draw_row_text(
@@ -2123,7 +2126,7 @@ fn quick_pick_card_in(app: &mut App, ui: &mut Ui, th: &Theme, rect: Rect, al: &A
     );
     let mut nested_play = false;
     if ht > 0.01 {
-        nested_play = cover_play_overlay(app, ui, th, cover_rect, ht);
+        nested_play = cover_play_overlay(app, ui, th, cover_rect, ht, &al.id);
     }
     let tx = rect.left() + cover + 14.0;
     let card_h = rect.height();
@@ -2329,7 +2332,7 @@ fn song_shelf_card_in(
     );
     let mut nested_play = false;
     if hover_t > 0.01 && !song.id.is_empty() {
-        nested_play = cover_play_overlay(app, ui, th, cover_rect, hover_t);
+        nested_play = cover_play_overlay(app, ui, th, cover_rect, hover_t, &song.id);
     }
     let ty = rect.top() + cover + 9.0;
     draw_row_text(
@@ -3334,6 +3337,7 @@ fn draw_song_row_at(
             play_btn_size,
             play_icon_size(play_btn_size),
             1.0,
+            &song.id,
         );
     }
 
@@ -4032,6 +4036,7 @@ fn search_artist_rows(
                 btn_size,
                 play_icon_size(btn_size),
                 1.0,
+                &ar.id,
             );
             if play_clicked {
                 app.play_artist(ar);
@@ -4159,6 +4164,7 @@ fn search_album_rows(
                 btn_size,
                 play_icon_size(btn_size),
                 1.0,
+                &al.id,
             );
             if play_clicked {
                 app.play_album_id(&al.id);
@@ -5456,8 +5462,8 @@ fn mix_art(app: &mut App, ui: &mut Ui, th: &Theme, rect: Rect, mix: &Mix, radius
     if rect.width() <= 0.0 || rect.height() <= 0.0 {
         return;
     }
-    let hovered = hover > 0.001;
-    let hover_id = egui::Id::new(("mix_art_hover", &mix.id, rect.min.x.to_bits(), rect.min.y.to_bits(), rect.width().to_bits(), rect.height().to_bits()));
+    let hovered = hover > 0.001 && !widgets::is_scrolling(ui.ctx());
+    let hover_id = egui::Id::new(("mix_art_hover", &mix.id, rect.min.x.to_bits()));
     let hover_anim = theme::animate_hover(ui.ctx(), hover_id, hovered);
     let (c0, c1, c2) = mix_palette(mix);
     let painter = ui.painter().clone();
