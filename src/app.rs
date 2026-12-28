@@ -1791,7 +1791,10 @@ impl App {
         self.library_albums.clear(); self.library_artists.clear(); self.library_songs.clear();
         self.cancel_favorites_refresh();
         self.library_snapshot = None;
-        self.mixes_ready = false; self.mixes_loading = true; self.mixes.clear();
+        // Keep the current mix shelf visible while a home refresh reloads the
+        // library; clearing it changes the page height and makes the list jump.
+        self.mixes_ready = false; self.mixes_loading = true;
+        if !preserve_favorites { self.mixes.clear(); }
         self.mixes_job_seq = self.mixes_job_seq.wrapping_add(1);
         self.library_rev = self.library_rev.wrapping_add(1);
 
@@ -5355,8 +5358,7 @@ impl App {
         for (key, label, hint) in fields {
             widgets::paint_text(ui, Rect::from_min_size(Pos2::new(form_x, fy), Vec2::new(200.0, 20.0)), label, widgets::font(13.0), theme.text_dim, egui::Align2::LEFT_TOP, false);
             let field_rect = Rect::from_min_size(Pos2::new(form_x, fy + 22.0), Vec2::new(form_w, 44.0));
-            theme::fill_rrect(&painter, field_rect, 9.0, Color32::from_rgba_unmultiplied(0x18,0x17,0x1D,0xE0));
-            theme::stroke_rrect(&painter, field_rect.shrink(0.5), 9.0, 1.0, theme.glass_edge);
+            theme::glass_control(&painter, field_rect, 12.0, theme);
             let mut val = ui.data_mut(|d| d.get_temp::<String>(id(key)).unwrap_or_default());
             widgets::in_rect(ui, field_rect.shrink2(Vec2::new(10.0, 7.0)), |ui| {
                 let te = egui::TextEdit::singleline(&mut val).frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 2))).hint_text(hint).password(key == "welcome_pass").text_color(theme.text).font(widgets::font(15.0));

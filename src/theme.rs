@@ -415,6 +415,24 @@ pub fn shadow_rrect(painter: &Painter, r: Rect, radius: f32, spread: f32, alpha:
     }
 }
 
+/// Liquid-glass lens used for the top search capsule.
+pub fn glass_lens_panel(painter: &Painter, r: Rect, radius: f32, theme: &Theme) {
+    painter.add(crate::glass::shape(painter, r, radius, theme, crate::glass::Surface::Panel));
+}
+
+/// Liquid-glass control used for buttons, input fields and compact controls.
+pub fn glass_control(painter: &Painter, r: Rect, radius: f32, theme: &Theme) {
+    painter.add(crate::glass::shape(painter, r, radius, theme, crate::glass::Surface::Control));
+}
+
+/// Liquid-glass dropdown menu panel (search suggestions/history and popup menus).
+pub fn glass_dropdown_panel(painter: &Painter, r: Rect, radius: f32, theme: &Theme) {
+    if !r.is_positive() { return; }
+    let glass = crate::glass::shape(painter, r, radius, theme, crate::glass::Surface::Overlay);
+    shadow_rrect(painter, r, radius, 7.0, 110);
+    painter.add(glass);
+}
+
 /// Subtle neutral translucent card surface matching the quick-pick cards.
 /// No colour tint and no extra gradient: the Aurora background shows through.
 pub fn card_fill(theme: &Theme, hover: f32) -> Color32 {
@@ -434,39 +452,35 @@ pub fn glass_panel_shapes(r: Rect, radius: f32, theme: &Theme) -> Vec<egui::Shap
     )]
 }
 
-/// Build all shapes for a Go-style liquid glass dialog/popup panel (shadow,
-/// base, smooth gradient, rounded top sheen and inner/outer strokes).
+/// Build all shapes for a modal dialog panel: a neutral translucent fill
+/// shaded like the sidebar, plus a soft shadow and subtle outline.
 pub fn dialog_panel_shapes(r: Rect, radius: f32, theme: &Theme) -> Vec<egui::Shape> {
     if r.width() <= 0.0 || r.height() <= 0.0 { return Vec::new(); }
     let mut shapes: Vec<egui::Shape> = Vec::new();
-    // 3-pass soft shadow.
-    let spread = 7.0_f32;
+    // Soft shadow.
+    let spread = 8.0_f32;
     for i in (1..=3).rev() {
         let off = spread * i as f32 / 3.0;
         let rr = Rect::from_min_max(
-            Pos2::new(r.min.x - off, r.min.y - off + 2.0),
-            Pos2::new(r.max.x + off, r.max.y + off + 2.0),
+            Pos2::new(r.min.x - off, r.min.y - off + 3.0),
+            Pos2::new(r.max.x + off, r.max.y + off + 3.0),
         );
-        let a = (110u16 / (i * 2) as u16) as u8;
+        let a = (120u16 / (i * 2) as u16) as u8;
         shapes.push(egui::Shape::rect_filled(rr, CornerRadius::same((radius + off).clamp(0.0, 255.0) as u8), Color32::from_black_alpha(a)));
     }
-    shapes.push(egui::Shape::rect_filled(r, CornerRadius::same(radius.clamp(0.0, 255.0) as u8), theme.glass_base));
-    if let Some(shape) = rounded_gradient_shape(r, [radius, radius, radius, radius], theme.glass_top, theme.glass_bot) {
-        shapes.push(shape);
-    }
-    let sheen_h = (r.height() / 3.0).max(2.0).min(r.height());
-    let sheen = Rect::from_min_max(
-        Pos2::new(r.min.x + 1.0, r.min.y + 1.0),
-        Pos2::new(r.max.x - 1.0, r.min.y + sheen_h),
-    );
-    let rad = (radius - 1.0).max(0.0);
-    if let Some(shape) = rounded_gradient_shape(sheen, [rad, rad, 0.0, 0.0], Color32::from_white_alpha(0x14), Color32::from_white_alpha(0)) {
-        shapes.push(shape);
-    }
-    let cr_outer = CornerRadius::same((radius - 0.5).clamp(0.0, 255.0) as u8);
-    let cr_inner = CornerRadius::same((radius - 1.5).max(0.0).clamp(0.0, 255.0) as u8);
-    shapes.push(egui::Shape::rect_stroke(r.shrink(0.5), cr_outer, Stroke::new(1.0, theme.glass_hi), egui::StrokeKind::Inside));
-    shapes.push(egui::Shape::rect_stroke(r.shrink(1.5), cr_inner, Stroke::new(1.0, theme.glass_edge), egui::StrokeKind::Inside));
+    let fill = if theme.dark {
+        Color32::from_rgb(0x1A, 0x1A, 0x1A)
+    } else {
+        Color32::from_rgb(0xF7, 0xF7, 0xFA)
+    };
+    shapes.push(egui::Shape::rect_filled(r, CornerRadius::same(radius.clamp(0.0, 255.0) as u8), fill));
+    let border = surface_alpha(theme, if theme.dark { 0x22 } else { 0x18 });
+    shapes.push(egui::Shape::rect_stroke(
+        r.shrink(0.5),
+        CornerRadius::same((radius - 0.5).max(0.0).clamp(0.0, 255.0) as u8),
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    ));
     shapes
 }
 
@@ -645,6 +659,7 @@ fn draw_glow(ui: &mut egui::Ui, rect: Rect, cfg: &Config) {
         }
     };
     let clip = Rect::from_min_size(rect.min, Vec2::new(rect.width(), glow_h));
+    crate::glass::backdrop(ui.ctx(), clip, Some(tex.id()), None, false);
     let painter = ui.painter().with_clip_rect(clip);
     painter.image(
         tex.id(),
@@ -840,6 +855,7 @@ fn draw_tint_canvas(ui: &egui::Ui, rect: Rect, tint: Color32) {
 }
 
 pub fn draw_background_with_tint(ui: &mut egui::Ui, theme: &Theme, cfg: &Config, tint: Option<Color32>) {
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("aurora_theme"), *theme));
     let rect = ui.max_rect();
     {
         let painter = ui.painter();
@@ -848,11 +864,16 @@ pub fn draw_background_with_tint(ui: &mut egui::Ui, theme: &Theme, cfg: &Config,
     if theme.dark {
         if let Some(t) = tint {
             draw_tint_canvas(ui, rect, t);
+            let wash = Rect::from_min_size(rect.min, Vec2::new(rect.width(), rect.height().min(640.0)));
+            crate::glass::backdrop(ui.ctx(), wash, None, Some(t), false);
         } else {
             draw_glow(ui, rect, cfg);
         }
+    } else {
+        crate::glass::backdrop(ui.ctx(), rect, None, None, false);
     }
     draw_grid(ui, rect);
+    crate::glass::begin_content(ui.painter());
 }
 
 pub fn draw_background(ui: &mut egui::Ui, theme: &Theme, cfg: &Config) {

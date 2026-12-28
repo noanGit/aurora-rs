@@ -514,6 +514,8 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             theme::shadow_rrect(&painter, rect, 0.0, 12.0, 170);
             painter.rect_filled(rect, 0.0, theme.base);
             vertical_gradient(&painter, rect, theme.glass_top, theme.glass_bot);
+        } else if theme.dark {
+            painter.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(0x14, 0x14, 0x14, 0xC4));
         } else {
             painter.rect_filled(rect, 0.0, theme::surface_alpha(&theme, 0x16));
         }
@@ -884,40 +886,13 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
 /// Lightweight translucent panel for the top-search suggestions/history
 /// dropdowns so the page underneath shows through.
 fn search_dropdown_panel(painter: &egui::Painter, r: Rect, radius: f32, theme: &Theme) {
-    if r.width() <= 0.0 || r.height() <= 0.0 {
-        return;
-    }
-    let cr = egui::CornerRadius::same(radius.clamp(0.0, 255.0) as u8);
-    // Soft two-pass shadow.
-    for i in (1..=2).rev() {
-        let off = 3.0 * i as f32;
-        let shadow_rect = Rect::from_min_max(
-            Pos2::new(r.min.x - off * 0.5, r.min.y + 1.0),
-            Pos2::new(r.max.x + off * 0.5, r.max.y + off),
-        );
-        let a = if theme.dark { 22u8 / i as u8 } else { 14u8 / i as u8 };
-        painter.add(Shape::rect_filled(
-            shadow_rect,
-            egui::CornerRadius::same((radius + off * 0.5).clamp(0.0, 255.0) as u8),
-            Color32::from_black_alpha(a),
-        ));
-    }
-    let fill_alpha = if theme.dark { 0x22 } else { 0x18 };
-    painter.rect_filled(r, cr, theme::surface_alpha(theme, fill_alpha));
-    let border_alpha = if theme.dark { 0x40 } else { 0x24 };
-    painter.add(Shape::rect_stroke(
-        r.shrink(0.5),
-        egui::CornerRadius::same((radius - 0.5).max(0.0).clamp(0.0, 255.0) as u8),
-        Stroke::new(1.0, theme::surface_alpha(theme, border_alpha)),
-        egui::StrokeKind::Inside,
-    ));
+    theme::glass_dropdown_panel(painter, r, radius, theme);
 }
 
-pub fn draw_top_search(app: &mut App, ui: &mut Ui, rect: Rect) {
-    let theme = app.theme();
-    if rect.width() < 120.0 || rect.height() < 60.0 {
-        return;
-    }
+const SUGGEST_ROW_H: f32 = 40.0;
+const HISTORY_HEADER_H: f32 = 28.0;
+
+fn top_search_geometry(app: &App, rect: Rect) -> (Rect, Option<Rect>) {
     let has_back = matches!(
         app.displayed_route(),
         Route::Detail(..) | Route::Genre(_)
@@ -937,15 +912,11 @@ pub fn draw_top_search(app: &mut App, ui: &mut Ui, rect: Rect) {
     let search_h = 36.0_f32;
     let search_y = rect.top() + 16.0;
     let search_rect = Rect::from_min_size(Pos2::new(search_x, search_y), Vec2::new(search_w, search_h));
-    let search_id = Id::new("aura_top_search_edit");
-
-    const SUGGEST_ROW_H: f32 = 40.0;
-    const HISTORY_HEADER_H: f32 = 28.0;
     let history_visible_now = app.ui.search_query.trim().is_empty()
         && !app.ui.suggest_hidden
         && !app.cfg.search_history.is_empty()
         && app.ui.search_open;
-    let drop_rect_now = if !app.ui.suggestions.is_empty() && !app.ui.suggest_hidden {
+    let drop_rect = if !app.ui.suggestions.is_empty() && !app.ui.suggest_hidden {
         Some(Rect::from_min_size(
             Pos2::new(search_x, search_rect.bottom() + 6.0),
             Vec2::new(search_w, 8.0 + app.ui.suggestions.len() as f32 * SUGGEST_ROW_H),
@@ -961,6 +932,40 @@ pub fn draw_top_search(app: &mut App, ui: &mut Ui, rect: Rect) {
     } else {
         None
     };
+    (search_rect, drop_rect)
+}
+
+/// Draw the search bar and its dropdown in their own layer above the page, so
+/// the capsule/dropdown block hover and clicks on the content underneath.
+pub fn draw_top_search(app: &mut App, ui: &mut Ui, rect: Rect) {
+    if rect.width() < 120.0 || rect.height() < 60.0 {
+        return;
+    }
+    let (search_rect, drop_rect) = top_search_geometry(app, rect);
+    let hit = search_rect.union(drop_rect.unwrap_or(search_rect));
+    let ctx = ui.ctx().clone();
+    egui::Area::new(Id::new("aura_top_search_layer"))
+        .order(egui::Order::Middle)
+        .fixed_pos(hit.min)
+        .default_size(hit.size())
+        .constrain(false)
+        .movable(false)
+        .interactable(true)
+        .show(&ctx, |ui| {
+            ui.set_clip_rect(rect.expand(20.0).intersect(ctx.content_rect()));
+            let _blocker = ui.allocate_rect(hit, Sense::click());
+            draw_top_search_inner(app, ui, rect);
+        });
+}
+
+fn draw_top_search_inner(app: &mut App, ui: &mut Ui, rect: Rect) {
+    let theme = app.theme();
+    let (search_rect, drop_rect_now) = top_search_geometry(app, rect);
+    let search_x = search_rect.left();
+    let search_y = search_rect.top();
+    let search_w = search_rect.width();
+    let search_h = search_rect.height();
+    let search_id = Id::new("aura_top_search_edit");
 
     if ui.input(|i| i.pointer.primary_pressed()) {
         if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
@@ -1001,12 +1006,7 @@ pub fn draw_top_search(app: &mut App, ui: &mut Ui, rect: Rect) {
 
     {
         let painter = ui.painter().with_clip_rect(rect);
-        theme::fill_rrect(
-            &painter,
-            search_rect,
-            search_h / 2.0,
-            theme::surface_alpha(&theme, if focused { 0x24 } else { 0x14 }),
-        );
+        theme::glass_lens_panel(&painter, search_rect, search_h / 2.0, &theme);
         if focused {
             theme::stroke_rrect(
                 &painter,
@@ -1014,14 +1014,6 @@ pub fn draw_top_search(app: &mut App, ui: &mut Ui, rect: Rect) {
                 search_h / 2.0,
                 1.6,
                 theme::with_alpha(theme.accent, 0xD8),
-            );
-        } else {
-            theme::stroke_rrect(
-                &painter,
-                search_rect.shrink(0.5),
-                search_h / 2.0,
-                1.0,
-                theme::surface_alpha(&theme, 0x12),
             );
         }
     }
@@ -1090,7 +1082,7 @@ pub fn draw_top_search(app: &mut App, ui: &mut Ui, rect: Rect) {
             "Ctrl F",
             widgets::font(11.0),
             11.0,
-            theme.faint,
+            ui.visuals().weak_text_color(),
             Align::Max,
             0.0,
         );
@@ -1709,11 +1701,11 @@ fn player_bar_info(ctx: &egui::Context, app: &App) -> Arc<PlayerBarInfo> {
 }
 
 pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
-    // The player bar follows the active appearance: dark #111 in dark mode,
+    // The player bar follows the active appearance: #141414 in dark mode,
     // #E5E5E5 in light mode, with matching foreground colours.
     let theme = app.theme();
     let bar_bg = if theme.dark {
-        Color32::from_rgba_unmultiplied(0x13, 0x12, 0x15, 0xF2)
+        Color32::from_rgb(0x14, 0x14, 0x14)
     } else {
         Color32::from_rgba_unmultiplied(0xED, 0xED, 0xF0, 0xF5)
     };
@@ -1806,7 +1798,6 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                     cover_clicked = true;
                 }
             }
-            let cover_hover = if ui.rect_contains_pointer(cover_rect) { 1.0 } else { 0.0 };
             widgets::paint_cover(
                 ui,
                 &mut app.images,
@@ -1815,7 +1806,7 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                 &cover_key,
                 &cover_id,
                 7.0,
-                cover_hover,
+                0.0,
             );
             if cover_clicked {
                 app.toggle_now_playing();
@@ -2559,7 +2550,7 @@ pub fn draw_queue_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                     } else {
                         song.id.as_str()
                     };
-                    widgets::paint_cover(
+                    widgets::paint_cover_salted(
                         ui,
                         &mut app.images,
                         cover_rect,
@@ -2568,6 +2559,8 @@ pub fn draw_queue_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                         cover_id,
                         6.0,
                         if resp.hovered() { 1.0 } else { 0.0 },
+                        resp.id,
+                        true,
                     );
 
                     let tx = row_rect.left() + 4.0 + thumb + 11.0;

@@ -12,6 +12,7 @@ mod diag;
 mod discord;
 mod discover;
 mod font_fallback;
+mod glass;
 mod i18n;
 mod i18n_data;
 mod images;
@@ -103,6 +104,9 @@ fn main() -> eframe::Result {
                         platform::skip_move_repaints(win32.hwnd.get());
                     }
                 }
+            }
+            if let Some(state) = &cc.wgpu_render_state {
+                glass::install(&cc.egui_ctx, state);
             }
             theme::install_fonts(&cc.egui_ctx);
             font_fallback::install(&cc.egui_ctx);

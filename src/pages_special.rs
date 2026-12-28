@@ -464,20 +464,14 @@ fn button_at_size(
             theme::fill_rrect(&p, rect, radius, bg);
         }
         BtnKind::Secondary => {
-            let a = if !enabled {
-                0x0E
+            if !enabled {
+                theme::fill_rrect(&p, rect, radius, theme::surface_alpha(theme, 0x0E));
             } else {
-                let v = 0x1B as f32 + (0x26 - 0x1B) as f32 * hover_t + if pressed { 0.08 } else { 0.0 };
-                v.round().clamp(0.0, 255.0) as u8
-            };
-            theme::fill_rrect(&p, rect, radius, theme::surface_alpha(theme, a));
-            theme::stroke_rrect(
-                &p,
-                rect.shrink(0.5),
-                radius,
-                1.0,
-                theme::surface_alpha(theme, 0x0C),
-            );
+                theme::fill_rrect(&p, rect, radius, theme::card_fill(theme, hover_t));
+                if pressed {
+                    theme::fill_rrect(&p, rect, radius, theme::surface_alpha(theme, 0x0E));
+                }
+            }
         }
         BtnKind::Flat => {
             let a = if !enabled {
@@ -1163,13 +1157,9 @@ fn spin_row(
         Pos2::new(ctrl.right() - btn_w - 3.0, ctrl.bottom() - 2.0),
     );
     let p = ui.painter().clone();
-    theme::fill_rrect(
-        &p,
-        box_r,
-        8.0,
-        Color32::from_rgba_unmultiplied(0x1B, 0x1A, 0x20, 0xF0),
-    );
+    theme::fill_rrect(&p, box_r, 8.0, theme::surface_alpha(theme, 0x16));
     theme::stroke_rrect(&p, box_r.shrink(0.5), 8.0, 1.0, theme.glass_edge);
+    theme::stroke_rrect(&p, box_r.shrink(0.5), 8.0, 1.0, theme.glass_hi);
     widgets::paint_text(
         ui,
         box_r,
@@ -4984,7 +4974,7 @@ fn draw_downloaded_table(app: &mut App, ui: &mut egui::Ui, theme: &Theme, songs:
                 song.id.as_str()
             };
             let cover_id = song.cover_id();
-            widgets::paint_cover(
+            widgets::paint_cover_salted(
                 ui,
                 &mut app.images,
                 cover_rect,
@@ -4993,6 +4983,8 @@ fn draw_downloaded_table(app: &mut App, ui: &mut egui::Ui, theme: &Theme, songs:
                 &cover_id,
                 3.0,
                 row_ht,
+                rid,
+                true,
             );
         }
 
@@ -5603,7 +5595,7 @@ fn draw_downloads(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
                     if confirming {
                         BtnKind::Accent
                     } else {
-                        BtnKind::Flat
+                        BtnKind::Secondary
                     },
                     total_n > 0,
                     &mut app.images,

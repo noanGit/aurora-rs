@@ -871,20 +871,14 @@ fn go_button(
         theme::fill_rrect(&painter, rect, 8.0, base);
         fg = th.accent_fg;
     } else {
-        let a = if disabled {
-            0x0E
+        if disabled {
+            theme::fill_rrect(&painter, rect, 8.0, theme::surface_alpha(th, 0x0E));
         } else {
-            let a = 0x1B as f32 + (0x26 - 0x1B) as f32 * hover_t + if pressed { 0.08 } else { 0.0 };
-            a.round().clamp(0.0, 255.0) as u8
-        };
-        theme::fill_rrect(&painter, rect, 8.0, theme::surface_alpha(th, a));
-        theme::stroke_rrect(
-            &painter,
-            rect.shrink(0.5),
-            8.0,
-            1.0,
-            theme::surface_alpha(th, 0x0C),
-        );
+            theme::fill_rrect(&painter, rect, 8.0, theme::card_fill(th, hover_t));
+            if pressed {
+                theme::fill_rrect(&painter, rect, 8.0, theme::surface_alpha(th, 0x0E));
+            }
+        }
         fg = if disabled { th.faint } else { th.text };
     }
     let font = widgets::font(text_size);
@@ -1093,7 +1087,7 @@ fn draw_pager(
     let can_prev = page > 1;
     let can_next = page < total_pages;
     let mut go = None;
-    let area = Rect::from_min_size(pos2(ox, oy), vec2(184.0, 34.0));
+    let area = Rect::from_min_size(pos2(ox, oy), vec2(150.0, 34.0));
     let edit_id = egui::Id::new(("aura_pager_edit", key));
     let focused_at_start = ui.memory(|m| m.has_focus(edit_id));
     if app.ui.pager_key != key {
@@ -1109,7 +1103,7 @@ fn draw_pager(
     let images = &mut app.images;
     let mut pager_focus = app.ui.pager_focus;
     abs_ui(ui, area, |ui| {
-        let prev_rect = Rect::from_min_size(pos2(ox, oy), Vec2::splat(34.0));
+        let prev_rect = Rect::from_min_size(pos2(ox, oy + 2.0), Vec2::splat(30.0));
         let prev_col = if can_prev { th.text_dim } else { th.faint };
         let prev = widgets::icon_button(
             ui,
@@ -1121,7 +1115,7 @@ fn draw_pager(
             th,
             None,
         );
-        let box_rect = Rect::from_min_size(pos2(ox + 40.0, oy), vec2(52.0, 34.0));
+        let box_rect = Rect::from_min_size(pos2(ox + 33.0, oy + 2.0), vec2(44.0, 30.0));
         let box_focused = focused_at_start;
         let border = if box_focused {
             theme::accent_alpha(th, 0xCC)
@@ -1132,23 +1126,30 @@ fn draw_pager(
         };
         let hint_col = if th.dark { th.faint } else { th.muted };
         let fill_a = if box_focused { 0x1A } else { 0x12 };
-        theme::fill_rrect(ui.painter(), box_rect, 9.0, theme::surface_alpha(th, fill_a));
-        theme::stroke_rrect(ui.painter(), box_rect.shrink(0.5), 9.0, 1.0, border);
+        theme::fill_rrect(ui.painter(), box_rect, 8.0, theme::surface_alpha(th, fill_a));
+        theme::stroke_rrect(ui.painter(), box_rect.shrink(0.5), 8.0, 1.0, border);
         let edit_rect = Rect::from_min_size(
             pos2(box_rect.left() + 4.0, box_rect.top() + 2.0),
             vec2(box_rect.width() - 8.0, box_rect.height() - 4.0),
         );
-        let hint = if pager_edit.is_empty() {
-            egui::RichText::new(page_text.clone()).color(hint_col)
-        } else {
-            egui::RichText::new("")
-        };
+        // Paint the empty placeholder ourselves so it stays centred exactly like
+        // the editable value instead of egui's left-aligned hint text.
+        if pager_edit.is_empty() {
+            widgets::paint_text(
+                ui,
+                edit_rect,
+                &page_text,
+                widgets::font(13.0),
+                hint_col,
+                Align2::CENTER_CENTER,
+                false,
+            );
+        }
         let te = egui::TextEdit::singleline(pager_edit)
             .id(edit_id)
             .frame(egui::Frame::NONE)
             .font(widgets::font(13.0))
             .text_color(th.text)
-            .hint_text(hint.font(widgets::font(13.0)))
             .horizontal_align(Align::Center)
             .vertical_align(Align::Center)
             .desired_width(edit_rect.width())
@@ -1178,7 +1179,7 @@ fn draw_pager(
         } else {
             pager_focus = edit_focused;
         }
-        let count_rect = Rect::from_min_size(pos2(ox + 103.0, oy), vec2(46.0, 34.0));
+        let count_rect = Rect::from_min_size(pos2(ox + 80.0, oy), vec2(40.0, 34.0));
         widgets::paint_text(
             ui,
             count_rect,
@@ -1188,7 +1189,7 @@ fn draw_pager(
             Align2::CENTER_CENTER,
             false,
         );
-        let next_rect = Rect::from_min_size(pos2(ox + 150.0, oy), Vec2::splat(34.0));
+        let next_rect = Rect::from_min_size(pos2(ox + 120.0, oy + 2.0), Vec2::splat(30.0));
         let next_col = if can_next { th.text_dim } else { th.faint };
         let next = widgets::icon_button(
             ui,
@@ -1222,7 +1223,7 @@ fn draw_paged_header(
     page: usize,
     total_pages: usize,
 ) -> (f32, Option<usize>) {
-    let pager_w = 230.0;
+    let pager_w = 150.0;
     let mut title_w = w - pager_w - 24.0;
     if title_w < 180.0 {
         title_w = 120.0f32.max(w);
@@ -1251,7 +1252,7 @@ fn draw_paged_header(
         );
         y += lines as f32 * body_line_h(12.0);
     }
-    let pager_rect = Rect::from_min_size(pos2(left + w - pager_w, top + 14.0), vec2(184.0, 34.0));
+    let pager_rect = Rect::from_min_size(pos2(left + w - pager_w, top + 24.0), vec2(pager_w, 34.0));
     let go = draw_pager(app, ui, th, pager_rect, page, total_pages, title);
     (y.max(54.0), go)
 }
@@ -1423,13 +1424,16 @@ fn draw_pinned_back(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         let ht = theme::animate_hover(ui.ctx(), resp.id, hovered);
-        let alpha = (0x3A as f32 + (0x55 - 0x3A) as f32 * ht).round() as u8;
         let painter = ui.painter();
-        painter.circle_filled(
-            br.center(),
-            bs * 0.5,
-            Color32::from_rgba_unmultiplied(0x2C, 0x2C, 0x2F, alpha),
-        );
+        theme::glass_control(painter, br, bs * 0.5, th);
+        let alpha = (27.0 * ht).round() as u8;
+        if alpha > 0 {
+            painter.circle_filled(
+                br.center(),
+                bs * 0.5,
+                Color32::from_rgba_unmultiplied(0x2C, 0x2C, 0x2F, alpha),
+            );
+        }
         theme::stroke_rrect(
             painter,
             br.shrink(0.5),
@@ -1703,7 +1707,7 @@ fn album_card_in(
         al.name.as_str()
     };
     let cid = al.cover_id();
-    widgets::paint_cover(
+    widgets::paint_cover_salted(
         ui,
         &mut app.images,
         cover_rect,
@@ -1712,6 +1716,8 @@ fn album_card_in(
         &cid,
         8.0,
         if hovered { 1.0 } else { 0.0 },
+        card_id,
+        true,
     );
     let mut nested_play = false;
     if hover_t > 0.01 {
@@ -1830,7 +1836,7 @@ fn artist_card_in(
         ar.name.as_str()
     };
     let cid = ar.cover_art.as_str();
-    widgets::paint_cover(
+    widgets::paint_cover_salted(
         ui,
         &mut app.images,
         cover_rect,
@@ -1839,6 +1845,8 @@ fn artist_card_in(
         cid,
         cover * 0.5,
         if hovered { 1.0 } else { 0.0 },
+        card_id,
+        true,
     );
     let ty = rect.top() + cover + 9.0;
     draw_top_text(
@@ -1969,7 +1977,7 @@ fn playlist_card_in(
     } else {
         pl.cover_art.as_str()
     };
-    widgets::paint_cover(
+    widgets::paint_cover_salted(
         ui,
         &mut app.images,
         cover_rect,
@@ -1978,6 +1986,8 @@ fn playlist_card_in(
         cid,
         8.0,
         if hovered { 1.0 } else { 0.0 },
+        card_id,
+        true,
     );
     let mut nested_play = false;
     if hover_t > 0.01 && pl.song_count > 0 {
@@ -2181,7 +2191,7 @@ fn quick_pick_card_in(
         al.name.as_str()
     };
     let cid = al.cover_id();
-    widgets::paint_cover(
+    widgets::paint_cover_salted(
         ui,
         &mut app.images,
         cover_rect,
@@ -2190,6 +2200,8 @@ fn quick_pick_card_in(
         &cid,
         6.0,
         if hovered { 1.0 } else { 0.0 },
+        card_id,
+        false,
     );
     let mut nested_play = false;
     if ht > 0.01 {
@@ -2389,7 +2401,7 @@ fn song_shelf_card_in(
         song.id.as_str()
     };
     let cid = song.cover_id();
-    widgets::paint_cover(
+    widgets::paint_cover_salted(
         ui,
         &mut app.images,
         cover_rect,
@@ -2398,6 +2410,8 @@ fn song_shelf_card_in(
         &cid,
         9.0,
         if hovered { 1.0 } else { 0.0 },
+        card_id,
+        true,
     );
     let mut nested_play = false;
     if hover_t > 0.01 && !song.id.is_empty() {
@@ -2775,7 +2789,7 @@ fn home_mixes_shelf(
         return 0.0;
     }
     let cover = app.cover_size().shelf_dp();
-    let gap = 18.0_f32;
+    let gap = 22.0_f32;
     let step = cover + gap;
     let total = mixes.len();
     let header_h = vavin_line_h(44.0) + body_line_h(11.0) + 10.0;
@@ -2783,6 +2797,9 @@ fn home_mixes_shelf(
     let content_w = total as f32 * cover + total.saturating_sub(1) as f32 * gap;
     let max_scroll = (content_w - w).max(0.0);
     let scrollable = max_scroll > 0.5;
+    let per_page = (((w + gap) / step).floor() as usize).max(1);
+    let total_pages = ((total + per_page - 1) / per_page).max(1);
+    let page_stride = per_page as f32 * step;
     let now = ui.ctx().input(|i| i.time);
     let mut state = app
         .ui
@@ -2793,6 +2810,17 @@ fn home_mixes_shelf(
     state.offset = state.offset.clamp(0.0, max_scroll);
     state.target = state.target.clamp(0.0, max_scroll);
     state.anim_from = state.anim_from.clamp(0.0, max_scroll);
+    let page = if scrollable && max_scroll > 0.0 && total_pages > 1 {
+        if state.target <= 0.5 {
+            0
+        } else if state.target >= max_scroll - 0.5 {
+            total_pages - 1
+        } else {
+            ((state.target / page_stride.max(1.0)).round() as usize).min(total_pages - 1)
+        }
+    } else {
+        0
+    };
 
     flow_text_top(ui, origin.x, origin.y, i18n::t("Made For You"), 44.0, true, th.text);
     draw_row_text(
@@ -2813,6 +2841,20 @@ fn home_mixes_shelf(
         let by = origin.y + vavin_line_h(44.0) * 0.5 - bs * 0.5 + 4.0;
         let next_rect = Rect::from_min_size(pos2(origin.x + w - bs, by), Vec2::splat(bs));
         let prev_rect = Rect::from_min_size(pos2(origin.x + w - bs * 2.0 - 4.0, by), Vec2::splat(bs));
+        let counter_rect = Rect::from_min_size(
+            pos2(prev_rect.left() - 4.0 - 46.0, by),
+            vec2(46.0, bs),
+        );
+        draw_row_text(
+            ui,
+            counter_rect,
+            &format!("{} / {}", page + 1, total_pages),
+            12.0,
+            th.muted,
+            Align::Max,
+            false,
+            false,
+        );
         // Draw in isolated child UIs so allocating these buttons never
         // advances the page scroll cursor (which would add a large empty
         // tail to the Home page).
@@ -2842,23 +2884,31 @@ fn home_mixes_shelf(
             )
             .clicked()
         });
+        let mut new_target = state.target;
         if next_clicked {
-            let target = (state.target + w * 0.72).min(max_scroll);
-            if (target - state.target).abs() > 0.5 {
-                state.anim_from = state.offset;
-                state.anim_start = now;
-                state.anim_dur = 0.22;
-                state.target = target;
+            let next_page = if !scrollable {
+                0
+            } else if state.target >= max_scroll - 0.5 {
+                page
+            } else if state.target <= 0.5 {
+                1
+            } else {
+                page + 1
+            };
+            if next_page > page && next_page < total_pages {
+                new_target = (next_page as f32 * page_stride).min(max_scroll);
+            } else if next_page >= total_pages {
+                new_target = max_scroll;
             }
         }
-        if prev_clicked {
-            let target = (state.target - w * 0.72).max(0.0);
-            if (target - state.target).abs() > 0.5 {
-                state.anim_from = state.offset;
-                state.anim_start = now;
-                state.anim_dur = 0.22;
-                state.target = target;
-            }
+        if prev_clicked && page > 0 {
+            new_target = ((page - 1) as f32 * page_stride).min(max_scroll);
+        }
+        if (new_target - state.target).abs() > 0.5 {
+            state.anim_from = state.offset;
+            state.anim_start = now;
+            state.anim_dur = 0.22;
+            state.target = new_target;
         }
     }
     if (state.target - state.offset).abs() > 0.05 {
@@ -2913,12 +2963,9 @@ fn home_mixes_shelf(
             mix_art(app, &mut child, th, cover_rect, mix, 8.0, if hovered { 1.0 } else { 0.0 });
             let mut played = false;
             if hover_t > 0.01 && !mix.songs.is_empty() {
-                let bs = 40.0_f32;
-                let center = pos2(
-                    cover_rect.right() - 10.0 - bs * 0.5,
-                    cover_rect.bottom() - 10.0 - bs * 0.5,
-                );
-                played = circle_play(app, &mut child, th, center, bs, 15.0, hover_t, &mix.id);
+                let bs = cover_play_button_size(cover);
+                let icon = play_icon_size(bs);
+                played = circle_play(app, &mut child, th, cover_rect.center(), bs, icon, hover_t, &mix.id);
             }
             let title = mix_display_title(mix);
             draw_row_text(
@@ -2963,7 +3010,11 @@ fn draw_home(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
     let snap = home_snapshot(ui.ctx(), app);
     let wrapped_on_home = app.cfg.wrapped_show_on_home;
     let home_mixes_snap = made_snapshot(ui.ctx(), app);
-    let home_mixes: &[Mix] = if app.mixes_ready { &home_mixes_snap.mixes } else { &[] };
+    let home_mixes: &[Mix] = if app.mixes_ready || !home_mixes_snap.mixes.is_empty() {
+        &home_mixes_snap.mixes
+    } else {
+        &[]
+    };
     page_scroll_core(ui, app, rect, 92.0 * sc, "home", |app, ui, origin, w| {
         let x = origin.x;
         let mut y = origin.y;
@@ -3518,7 +3569,18 @@ fn draw_song_row_at(
                 song.id.as_str()
             };
             let cid = song.cover_id();
-            widgets::paint_cover(ui, &mut app.images, cover_rect, title, ck, &cid, 3.0, row_hover_t);
+            widgets::paint_cover_salted(
+                ui,
+                &mut app.images,
+                cover_rect,
+                title,
+                ck,
+                &cid,
+                3.0,
+                row_hover_t,
+                row_id,
+                true,
+            );
         }
     } else {
         let num_rect = Rect::from_min_size(pos2(origin.x + 24.0, rect.top()), vec2(30.0, 40.0));
@@ -4464,7 +4526,7 @@ fn search_album_rows(
                 al.name.as_str()
             };
             let cid = al.cover_id();
-            widgets::paint_cover(
+            widgets::paint_cover_salted(
                 ui,
                 &mut app.images,
                 cover_rect,
@@ -4473,6 +4535,8 @@ fn search_album_rows(
                 &cid,
                 8.0,
                 if hovered { 1.0 } else { 0.0 },
+                parent.id,
+                true,
             );
             let btn_size = 32.0f32.min((row_h - 14.0).max(22.0));
             let btn_rect = Rect::from_center_size(
@@ -5234,7 +5298,16 @@ fn detail_play_pill(
         bg = theme::lerp_color(bg, th.base, 0.07 * ht);
     }
     let fg = if disabled { theme::with_alpha(th.base, 0x88) } else { th.base };
-    theme::fill_rrect(ui.painter(), rect, rect.height() / 2.0, bg);
+    let mut glass = ui.painter().clone();
+    if disabled {
+        glass.multiply_opacity(0.5);
+    }
+    theme::glass_control(&glass, rect, rect.height() / 2.0, th);
+    if disabled {
+        theme::fill_rrect(ui.painter(), rect, rect.height() / 2.0, bg);
+    } else {
+        theme::fill_rrect(ui.painter(), rect, rect.height() / 2.0, theme::with_alpha(bg, 0xE8));
+    }
     let label = i18n::t(label);
     let font = widgets::bold_font(14.0);
     let tw = widgets::text_size(ui, label, font.clone()).x;
@@ -5283,21 +5356,19 @@ fn detail_round_button(
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let mut bg = if active {
-        theme::with_alpha(th.accent, 0x28)
-    } else {
-        theme::surface_alpha(th, 0x1E)
-    };
+    let radius = rect.height() / 2.0;
+    let mut glass = ui.painter().clone();
     if disabled {
-        bg = theme::surface_alpha(th, 0x0E);
-    } else if ht > 0.001 {
-        bg = if active {
-            theme::with_alpha(th.accent, (0x28 as f32 + 0x16 as f32 * ht).round() as u8)
-        } else {
-            theme::surface_alpha(th, (0x1E as f32 + 0x12 as f32 * ht).round() as u8)
-        };
+        glass.multiply_opacity(0.5);
     }
-    theme::fill_rrect(ui.painter(), rect, rect.height() / 2.0, bg);
+    theme::glass_control(&glass, rect, radius, th);
+    if active && !disabled {
+        let alpha = (40.0 + 22.0 * ht).round() as u8;
+        theme::fill_rrect(ui.painter(), rect, radius, theme::with_alpha(th.accent, alpha));
+    } else if ht > 0.001 {
+        let alpha = (18.0 * ht).round() as u8;
+        theme::fill_rrect(ui.painter(), rect, radius, theme::surface_alpha(th, alpha));
+    }
     let tint = if disabled {
         th.faint
     } else if active {
@@ -6019,20 +6090,14 @@ fn styled_button(
             theme::fill_rrect(&painter, rect, 8.0, theme::surface_alpha(th, a.round().clamp(0.0, 255.0) as u8));
         }
     } else {
-        let a = if disabled {
-            0x0E
+        if disabled {
+            theme::fill_rrect(&painter, rect, 8.0, theme::surface_alpha(th, 0x0E));
         } else {
-            let v = 0x1B as f32 + (0x26 - 0x1B) as f32 * hover_t + if pressed { 0.08 } else { 0.0 };
-            v.round().clamp(0.0, 255.0) as u8
-        };
-        theme::fill_rrect(&painter, rect, 8.0, theme::surface_alpha(th, a));
-        theme::stroke_rrect(
-            &painter,
-            rect.shrink(0.5),
-            8.0,
-            1.0,
-            theme::surface_alpha(th, 0x0C),
-        );
+            theme::fill_rrect(&painter, rect, 8.0, theme::card_fill(th, hover_t));
+            if pressed {
+                theme::fill_rrect(&painter, rect, 8.0, theme::surface_alpha(th, 0x0E));
+            }
+        }
     }
     let fg = if accent {
         th.accent_fg
@@ -6585,7 +6650,18 @@ fn mix_art(app: &mut App, ui: &mut Ui, th: &Theme, rect: Rect, mix: &Mix, radius
         }
     } else if arts.len() == 1 {
         let key = format!("{}:art", mix.id);
-        widgets::paint_cover(ui, &mut app.images, rect, &title, &key, arts[0], radius, hover);
+        widgets::paint_cover_salted(
+            ui,
+            &mut app.images,
+            rect,
+            &title,
+            &key,
+            arts[0],
+            radius,
+            hover,
+            egui::Id::new(("mix_art_cover", &mix.id)),
+            true,
+        );
     } else {
         let category = mix_category_label(mix);
         let label = if category.trim().is_empty() {
@@ -6612,6 +6688,9 @@ fn mix_art(app: &mut App, ui: &mut Ui, th: &Theme, rect: Rect, mix: &Mix, radius
             egui::CornerRadius::same(radius.clamp(0.0, 255.0) as u8),
             Color32::from_black_alpha((0x52 as f32 * amount) as u8),
         );
+        let mut glass = painter.clone();
+        glass.multiply_opacity(amount);
+        theme::glass_control(&glass, rect, radius, th);
     }
     theme::stroke_rrect(
         &painter,
@@ -7830,7 +7909,7 @@ fn wrapped_top_artists_panel(
             pos2(ix + cover_x, row_top + cover_y),
             Vec2::splat(cover_size),
         );
-        widgets::paint_cover(
+        widgets::paint_cover_salted(
             ui,
             &mut app.images,
             cover_rect,
@@ -7839,6 +7918,8 @@ fn wrapped_top_artists_panel(
             cover_id,
             18.0,
             if hovered { 1.0 } else { 0.0 },
+            resp.id,
+            true,
         );
         let time_w = 56.0;
         let plays_w = 88.0;
@@ -7964,7 +8045,7 @@ fn wrapped_top_albums_panel(
             pos2(ix + cover_x, row_top + cover_y),
             Vec2::splat(cover_size),
         );
-        widgets::paint_cover(
+        widgets::paint_cover_salted(
             ui,
             &mut app.images,
             cover_rect,
@@ -7973,6 +8054,8 @@ fn wrapped_top_albums_panel(
             cover_id,
             5.0,
             if hovered { 1.0 } else { 0.0 },
+            resp.id,
+            true,
         );
         let time_w = 56.0;
         let plays_w = 88.0;
@@ -8633,7 +8716,7 @@ fn radar_release_list_panel(
             &title,
             &release.id,
             6.0,
-            hover,
+            0.0,
         );
         let trailing_w = 34.0;
         let text_x = ix + cover_x + cover_size + 12.0;

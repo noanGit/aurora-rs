@@ -672,12 +672,16 @@ pub fn draw_now_playing(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         }
         let hovered = close_resp.hovered() || close_resp.is_pointer_button_down_on();
         let close_t = theme::animate_hover(&ctx, close_resp.id, hovered);
-        let bg_a = (0x14 as f32 + (0x24 - 0x14) as f32 * close_t).round() as u8;
-        painter.rect_filled(
-            close_rect,
-            CornerRadius::same((csize / 2.0) as u8),
-            Color32::from_rgba_unmultiplied(255, 255, 255, (bg_a as f32 * opacity).round() as u8),
-        );
+        let mut close_bg = painter.clone();
+        close_bg.multiply_opacity(opacity);
+        theme::glass_control(&close_bg, close_rect, csize / 2.0, &theme);
+        if close_t > 0.001 {
+            close_bg.rect_filled(
+                close_rect,
+                CornerRadius::same((csize / 2.0) as u8),
+                Color32::from_white_alpha((16.0 * close_t).round() as u8),
+            );
+        }
         let icon_col = theme::fade_color(theme.text_dim, opacity);
         widgets::paint_icon_centered(
             ui,
@@ -2136,7 +2140,7 @@ fn popup_menu(
                 backdrop_clicked = true;
             }
             let _panel_resp = ui.allocate_rect(panel_rect, Sense::click());
-            theme::dialog_panel(ui.painter(), panel_rect, 14.0, theme);
+            theme::glass_dropdown_panel(ui.painter(), panel_rect, 14.0, theme);
 
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner_rect));
             child.set_clip_rect(inner_rect);
@@ -2944,7 +2948,7 @@ fn server_menu_overlay(
                 dismiss = true;
             }
             let _panel_resp = ui.allocate_rect(panel, Sense::click());
-            theme::dialog_panel(ui.painter(), panel, 14.0, theme);
+            theme::glass_dropdown_panel(ui.painter(), panel, 14.0, theme);
             let row_w = pw - 12.0;
             let px = panel.min.x + 6.0;
 
@@ -3327,7 +3331,7 @@ fn text_input(
     let hint = i18n::t(hint);
     let focused = ui.ctx().memory(|m| m.has_focus(widget_id));
     let p = ui.painter().clone();
-    theme::fill_rrect(&p, rect, 9.0, theme::surface_alpha(theme, 0x16));
+    theme::glass_control(&p, rect, 9.0, theme);
     if focused {
         theme::stroke_rrect(
             &p,
@@ -3336,9 +3340,6 @@ fn text_input(
             1.5,
             theme::with_alpha(theme.accent, 0xB0),
         );
-    } else {
-        theme::stroke_rrect(&p, rect.shrink(0.5), 9.0, 1.0, theme.glass_edge);
-        theme::stroke_rrect(&p, rect.shrink(0.5), 9.0, 1.0, theme.glass_hi);
     }
     let pad_x = 10.0_f32;
     let inner = Rect::from_min_max(
@@ -4180,7 +4181,7 @@ fn share_modal(
     screen: Rect,
     target: &MenuTarget,
 ) {
-    let (title, artist, query, include_universal, target_key, lookup) = match target {
+    let (title, artist, query, include_universal, target_key, lookup, cover_key, cover_id) = match target {
         MenuTarget::ShareTrack(song) => {
             let raw_title = song.title.trim().to_string();
             let artist = song_share_artist(song);
@@ -4196,6 +4197,8 @@ fn share_modal(
                 true,
                 format!("song:{}", song.id),
                 Some((crate::song_links::ShareKind::Song, raw_title, artist)),
+                song.id.clone(),
+                song.cover_id(),
             )
         }
         MenuTarget::ShareAlbum(album) => {
@@ -4218,6 +4221,8 @@ fn share_modal(
                 false,
                 format!("album:{}", album.id),
                 lookup,
+                album.id.clone(),
+                album.cover_id(),
             )
         }
         MenuTarget::ShareArtist(artist) => {
@@ -4239,6 +4244,8 @@ fn share_modal(
                 false,
                 format!("artist:{}", artist.id),
                 lookup,
+                artist.id.clone(),
+                artist.cover_art.clone(),
             )
         }
         _ => (
@@ -4248,6 +4255,8 @@ fn share_modal(
             false,
             "unknown".to_string(),
             None,
+            String::new(),
+            String::new(),
         ),
     };
     let query = if query.is_empty() {
@@ -4261,7 +4270,22 @@ fn share_modal(
     let cached_key = lookup.as_ref().map(|(kind, lookup_title, lookup_artist)| {
         crate::song_links::cache_key(*kind, lookup_title, lookup_artist)
     });
-    let ph = if include_universal { 540.0 } else { 450.0 };
+    let share_subtitle = if artist.trim().is_empty() {
+        if target_key.starts_with("artist:") {
+            i18n::t("Artist").to_string()
+        } else {
+            i18n::t("Unknown artist").to_string()
+        }
+    } else {
+        artist.clone()
+    };
+
+    let row_h = 56.0_f32;
+    let gap = 8.0_f32;
+    let row_count = if include_universal { 6.0_f32 } else { 5.0_f32 };
+    let rows_h = 4.0 + row_count * row_h + (row_count - 1.0) * gap
+        + if include_universal { 23.0 } else { 14.0 };
+    let ph = 216.0 + rows_h;
 
     modal_shell(
         app,
@@ -4269,10 +4293,11 @@ fn share_modal(
         theme,
         screen,
         "aura_modal_share",
-        460.0,
+        500.0,
         ph,
         move |app, ui, panel, theme| {
-            let pad = 18.0_f32;
+            let pad = 22.0_f32;
+            let bottom_pad = 16.0_f32;
             let mut dismiss = false;
             // Reset the copied-platform indicator when the share target changes.
             let key_id = Id::new("aura_share_target_key");
@@ -4284,30 +4309,79 @@ fn share_modal(
             let copied_id = Id::new("aura_share_copied");
             let mut copied_now = temp_get::<String>(ui, copied_id).unwrap_or_default();
 
-            // Centered title (Go drawTextRow with align Middle).
+            paint_top_text(
+                ui,
+                Pos2::new(panel.min.x + pad, panel.min.y + pad),
+                "Share",
+                widgets::heading_font(26.0),
+                theme.text,
+            );
+
+            let header_y = panel.min.y + pad + 40.0;
+            let cover_size = if panel.width() < 360.0 { 48.0 } else { 64.0 };
+            let cover_rect = Rect::from_min_size(
+                Pos2::new(panel.min.x + pad, header_y),
+                Vec2::splat(cover_size),
+            );
+            let p = ui.painter().clone();
+            paint_cover_alpha(
+                app,
+                &p,
+                ctx,
+                cover_rect,
+                &title,
+                &cover_key,
+                &cover_id,
+                8.0,
+                1.0,
+            );
+            let text_x = panel.min.x + pad + cover_size + 14.0;
+            let text_right = (panel.max.x - pad).max(text_x + 40.0);
             widgets::paint_text(
                 ui,
-                Rect::from_min_size(
-                    Pos2::new(panel.min.x + pad, panel.min.y),
-                    Vec2::new(panel.width() - 2.0 * pad, 40.0),
+                Rect::from_min_max(
+                    Pos2::new(text_x, header_y + 4.0),
+                    Pos2::new(text_right, header_y + 28.0),
                 ),
-                i18n::t("Share"),
-                overlay_bold(ctx, 18.0),
+                &title,
+                overlay_bold(ctx, 17.0),
                 theme.text,
-                Align2::CENTER_CENTER,
+                Align2::LEFT_CENTER,
+                true,
+            );
+            widgets::paint_text(
+                ui,
+                Rect::from_min_max(
+                    Pos2::new(text_x, header_y + 29.0),
+                    Pos2::new(text_right, header_y + 50.0),
+                ),
+                &share_subtitle,
+                widgets::font(13.0),
+                theme.text_dim,
+                Align2::LEFT_CENTER,
                 true,
             );
 
+            let divider_y = header_y + cover_size + 14.0;
+            ui.painter().rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(panel.min.x + pad, divider_y),
+                    Pos2::new(panel.max.x - pad, divider_y + 1.0),
+                ),
+                0.0,
+                theme::surface_alpha(theme, 0x14),
+            );
+
+            let body_top = divider_y + 10.0;
             let btn_h = 36.0_f32;
-            let footer_y = panel.max.y - pad - btn_h;
-            let body_top = panel.min.y + 40.0;
-            let body_bottom = footer_y - 8.0;
+            let footer_y = panel.max.y - bottom_pad - btn_h;
+            let body_bottom = footer_y - 10.0;
+            let body_rect = Rect::from_min_max(
+                Pos2::new(panel.min.x + pad, body_top),
+                Pos2::new(panel.max.x - pad, body_bottom),
+            );
 
             if body_bottom > body_top + 20.0 {
-                let body_rect = Rect::from_min_max(
-                    Pos2::new(panel.min.x, body_top),
-                    Pos2::new(panel.max.x, body_bottom),
-                );
                 let platforms = if let Some(key) = cached_key.as_ref() {
                     app.share_links_cache.get(key).map(|links| {
                         let mut rows = build_track_platforms(links);
@@ -4330,16 +4404,9 @@ fn share_modal(
                             .id_salt(scroll_id)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                ui.set_max_width((ui.available_width() - 20.0).max(160.0));
-                                let cw = ui.available_width().max(160.0);
-                                let mut pad_x = 16.0_f32;
-                                let mut row_w = cw - 2.0 * pad_x;
-                                if row_w < 120.0 {
-                                    row_w = cw;
-                                    pad_x = 0.0;
-                                }
-                                let row_h = 56.0_f32;
-                                let gap = 8.0_f32;
+                                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                                ui.set_max_width((ui.available_width() - 20.0).max(120.0));
+                                let cw = ui.available_width().max(120.0);
                                 let divider_h = 17.0_f32;
                                 ui.add_space(4.0);
                                 for (pi, plat) in platforms.iter().enumerate() {
@@ -4351,9 +4418,9 @@ fn share_modal(
                                         );
                                         ui.painter().rect_filled(
                                             Rect::from_min_max(
-                                                Pos2::new(slot.min.x + pad_x + 4.0, slot.min.y),
+                                                Pos2::new(slot.min.x + 4.0, slot.min.y),
                                                 Pos2::new(
-                                                    slot.min.x + cw - pad_x - 4.0,
+                                                    slot.min.x + cw - 4.0,
                                                     slot.min.y + 1.0,
                                                 ),
                                             ),
@@ -4366,8 +4433,8 @@ fn share_modal(
                                     let (slot, _) = ui
                                         .allocate_exact_size(Vec2::new(cw, row_h), Sense::hover());
                                     let row_rect = Rect::from_min_size(
-                                        Pos2::new(slot.min.x + pad_x, slot.min.y),
-                                        Vec2::new(row_w, row_h),
+                                        slot.min,
+                                        Vec2::new(cw, row_h),
                                     );
                                     draw_share_row(
                                         ui,
@@ -4395,7 +4462,7 @@ fn share_modal(
                 }
             }
 
-            let done_w = 88.0_f32.min((panel.width() - 2.0 * pad).max(40.0));
+            let done_w = 96.0_f32.min((panel.width() - 2.0 * pad).max(40.0));
             let done_rect = Rect::from_min_size(
                 Pos2::new(panel.max.x - pad - done_w, footer_y),
                 Vec2::new(done_w, btn_h),

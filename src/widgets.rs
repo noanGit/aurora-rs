@@ -225,14 +225,66 @@ pub(crate) fn snap_cover_rect_at(rect: Rect, ppp: f32) -> Rect {
     Rect::from_min_size(Pos2::new(min_px.x / ppp, min_px.y / ppp), size_px / ppp)
 }
 
+fn apply_hover_glass(painter: &egui::Painter, rect: Rect, radius: f32, amount: f32) {
+    if amount <= 0.001 {
+        return;
+    }
+    let ctx = painter.ctx();
+    let Some(th) = ctx.data(|d| d.get_temp::<Theme>(egui::Id::new("aurora_theme"))) else {
+        return;
+    };
+    let mut glass = painter.clone();
+    glass.multiply_opacity(amount.clamp(0.0, 1.0));
+    theme::glass_control(&glass, rect, radius, &th);
+}
+
 pub fn paint_cover(ui: &mut Ui, images: &mut ImageCache, rect: Rect, title: &str, key: &str, cover_id: &str, radius: f32, hover: f32) {
+    paint_cover_inner(ui, images, rect, title, key, cover_id, radius, hover, None, true);
+}
+
+/// Cover with an explicit stable hover animation id (one per card occurrence)
+/// so identical albums/songs shown in several sections do not fight over the
+/// same animation state. `glass_on_hover` toggles the liquid-glass overlay
+/// while keeping the darkening effect.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_cover_salted(
+    ui: &mut Ui,
+    images: &mut ImageCache,
+    rect: Rect,
+    title: &str,
+    key: &str,
+    cover_id: &str,
+    radius: f32,
+    hover: f32,
+    salt: egui::Id,
+    glass_on_hover: bool,
+) {
+    paint_cover_inner(ui, images, rect, title, key, cover_id, radius, hover, Some(salt), glass_on_hover);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_cover_inner(
+    ui: &mut Ui,
+    images: &mut ImageCache,
+    rect: Rect,
+    title: &str,
+    key: &str,
+    cover_id: &str,
+    radius: f32,
+    hover: f32,
+    hover_salt: Option<egui::Id>,
+    glass_on_hover: bool,
+) {
     let painter = ui.painter().clone();
     // Hover shading is opt-in for interactive covers/cards/rows; decorative
     // covers pass 0.0 and stay untouched under the pointer. Keep the
     // animation id independent of the scroll position so its state survives
     // scrolling instead of restarting on every moved pixel.
     let hovered = hover > 0.001;
-    let hover_id = egui::Id::new(("cover_hover", key, cover_id, title, rect.min.x.to_bits()));
+    let hover_id = match hover_salt {
+        Some(salt) => egui::Id::new(("cover_hover", salt)),
+        None => egui::Id::new(("cover_hover", key, cover_id, title, rect.min.x.to_bits())),
+    };
     let anim = theme::animate_hover(ui.ctx(), hover_id, hovered);
     let rect = snap_cover_rect(ui.ctx(), rect);
     if let Some(tex) = images.cover(ui.ctx(), cover_id, rect.width()) {
@@ -255,6 +307,9 @@ pub fn paint_cover(ui: &mut Ui, images: &mut ImageCache, rect: Rect, title: &str
     if anim > 0.001 {
         let amount = anim.clamp(0.0, 1.0);
         painter.rect_filled(rect, CornerRadius::same(radius.clamp(0.0, 255.0) as u8), Color32::from_black_alpha((0x52 as f32 * amount) as u8));
+        if glass_on_hover {
+            apply_hover_glass(&painter, rect, radius, amount);
+        }
     }
     theme::stroke_rrect(&painter, rect.shrink(0.5), radius, 1.0, Color32::from_white_alpha(0x18));
 }
@@ -281,6 +336,7 @@ pub fn paint_cover_url(ui: &mut Ui, images: &mut ImageCache, rect: Rect, url: &s
     if anim > 0.001 {
         let amount = anim.clamp(0.0, 1.0);
         painter.rect_filled(rect, CornerRadius::same(radius.clamp(0.0, 255.0) as u8), Color32::from_black_alpha((0x52 as f32 * amount) as u8));
+        apply_hover_glass(&painter, rect, radius, amount);
     }
     theme::stroke_rrect(&painter, rect.shrink(0.5), radius, 1.0, Color32::from_white_alpha(0x18));
 }
@@ -365,10 +421,8 @@ pub fn accent_pill_button(ui: &mut Ui, rect: Rect, label: &str, icon: Option<&st
 pub fn secondary_button(ui: &mut Ui, rect: Rect, label: &str, icon: Option<&str>, images: &mut ImageCache, theme: &Theme) -> Response {
     let resp = ui.allocate_rect(rect, Sense::click());
     let t = theme::animate_hover(ui.ctx(), resp.id, resp.hovered() || resp.is_pointer_button_down_on());
-    let alpha = (0x1B as f32 + (0x26 - 0x1B) as f32 * t).round() as u8;
-    let bg = theme::with_alpha(theme.text, alpha);
+    let bg = if t > 0.001 { theme::card_fill(theme, t) } else { theme::card_fill(theme, 0.0) };
     theme::fill_rrect(ui.painter(), rect, rect.height() * 0.28, bg);
-    theme::stroke_rrect(ui.painter(), rect.shrink(0.5), rect.height() * 0.28, 1.0, theme::surface_alpha(theme, 0x0C));
     if let Some(ic) = icon {
         let isize = 15.0;
         let total_w = text_size(ui, label, font(15.0)).x + isize + 8.0;
