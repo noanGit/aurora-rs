@@ -82,7 +82,7 @@ Aurora plays the music on your own server. Point it at **Navidrome**, or any ser
 * **Search & library** — fast sidebar search with suggestions, results grouped by artists, albums and songs, and row play buttons; Home shelves for favorites, recently added, recently played, frequently played and random albums; Songs, Albums, Artists, Favorites, Playlists, Downloads and Settings pages.
 * **Playlists, ratings & favorites** — star songs, albums and artists, rate songs from 1 to 5, create, rename and delete playlists, and add songs to playlists from any track menu.
 * **Sharing & song info** — share songs, albums and artists to Spotify, Apple Music, YouTube Music, Deezer, Yandex Music or a universal link; copy song links; inspect codec, bitrate, path, IDs and current playback format in Track Info.
-* **Linux integration** — custom macOS-style title bar with traffic-light window controls, drag, double-click maximize and resize edges; native **MPRIS2** (`org.mpris.MediaPlayer2.aurora`, works with `playerctl --player=aurora`); X11 and Wayland; Vulkan rendering; AppImage self-updates.
+* **Linux integration** — custom macOS-style title bar with traffic-light window controls, drag, double-click maximize and resize edges; native **MPRIS2** (`org.mpris.MediaPlayer2.aurora`, works with `playerctl --player=aurora`); X11 and Wayland; Vulkan rendering; AppImage self-updates; Nix flake for NixOS.
 * **Windows integration** — single standalone `.exe` with no installer, Vulkan rendering only (never Direct3D/DX12), WASAPI audio via CPAL, native title bar theme sync, Discord Rich Presence over named pipes, and self-updates with SHA-256 verification.
 * **Discord Rich Presence** — shows the current track, artist, playback state and album art (resolved through OpenSubsonic `getAlbumInfo2`, with Last.fm fallback). Disabled in Incognito Mode.
 * **Extra settings** — Last.fm, Google Gemini and File Browser sign-in / key checks; cache size controls; Home title style, section order and stats toggle; Small / Medium / Large covers; window geometry and fullscreen persistence.
@@ -107,6 +107,77 @@ The AppImage is self-contained. When launched as an AppImage it can update itsel
 Download `aurora-windows-x86_64.exe` from [Releases](https://github.com/noanGit/aurora-rs/releases/latest), put it in any folder and run it. No installer, runtime or extra dependencies are required.
 
 Release builds are currently unsigned, so Windows SmartScreen may show a warning. You can compare your download with the SHA-256 checksum listed on the release. Windows 11 Smart App Control may require a signed binary.
+
+### 3. NixOS / Nix (flake)
+
+Aurora includes a Nix flake for `x86_64-linux` and `aarch64-linux`. The package builds from source, wraps the runtime libraries it needs (Vulkan loader, Wayland/X11, fontconfig) and disables the built-in updater because Nix manages updates.
+
+Try it without installing:
+
+```sh
+nix run github:noanGit/aurora-rs
+```
+
+Or install it into your user profile:
+
+```sh
+nix profile install github:noanGit/aurora-rs
+```
+
+Update a profile installation later with `nix profile upgrade --all`.
+
+#### NixOS with flakes
+
+Add Aurora as a flake input and include its package in your system configuration:
+
+```nix
+# flake.nix
+{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    aurora.url = "github:noanGit/aurora-rs";
+  };
+
+  outputs = { nixpkgs, aurora, ... }:
+    let
+      system = "x86_64-linux"; # or "aarch64-linux"
+    in {
+      nixosConfigurations.my-host = nixpkgs.lib.nixosSystem {
+        inherit system;
+        modules = [
+          ./configuration.nix
+          {
+            environment.systemPackages = [
+              aurora.packages.${system}.default
+            ];
+          }
+        ];
+      };
+    };
+}
+```
+
+Aurora uses Vulkan only, so make sure graphics and audio are enabled in `configuration.nix` (adjust the GPU driver for your hardware):
+
+```nix
+hardware.graphics.enable = true; # Mesa / Vulkan drivers; older NixOS: hardware.opengl.enable
+services.pipewire.enable = true; # or PulseAudio / ALSA
+```
+
+Then rebuild:
+
+```sh
+sudo nixos-rebuild switch --flake .#my-host
+```
+
+To update Aurora later:
+
+```sh
+nix flake update aurora
+sudo nixos-rebuild switch --flake .#my-host
+```
+
+The package installs the desktop entry and icons automatically. With Home Manager, add `inputs.aurora.packages.${pkgs.system}.default` to `home.packages` instead. For development, `nix develop github:noanGit/aurora-rs` provides Rust, clippy, rustfmt and rust-analyzer.
 
 ### First launch
 
