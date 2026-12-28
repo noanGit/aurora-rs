@@ -2116,6 +2116,11 @@ impl App {
             }
             Route::Radar => { self.maybe_auto_refresh_radar(); }
             Route::Wrapped => { self.recompute_wrapped(); }
+            Route::RecentlyPlayed | Route::FrequentlyPlayed | Route::Random => {
+                if !self.home.loaded || self.home.recent.is_empty() {
+                    self.load_home();
+                }
+            }
             Route::Detail(kind, id) => { self.load_detail(kind.clone(), id.clone()); }
             _ => {}
         }
@@ -5205,7 +5210,7 @@ impl App {
             };
             let mut main_x = 0.0; let mut main_w = w;
             if sidebar_inline { main_x = theme::SIDEBAR_W; main_w -= theme::SIDEBAR_W; }
-            let pane_w = 388.0;
+            let pane_w = 320.0;
             let mut pane_visible = (self.ui.queue_open || self.ui.lyrics_open) && w >= 760.0;
             if pane_visible {
                 if main_w - pane_w < 280.0 { pane_visible = false; } else { main_w -= pane_w; }
@@ -5251,6 +5256,9 @@ impl App {
                         i.smooth_scroll_delta = Vec2::ZERO;
                     });
                 }
+            }
+            if !sidebar_overlay {
+                widgets::in_rect(ui, page_rect, |ui| chrome::draw_top_search(self, ui, page_rect));
             }
             }
             // Fullscreen Now Playing overlay covers the whole shell, including

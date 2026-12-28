@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use crate::model::Config;
 
-pub const SIDEBAR_W: f32 = 258.0;
-pub const PLAYER_H: f32 = 108.0;
+pub const SIDEBAR_W: f32 = 212.0;
+pub const PLAYER_H: f32 = 92.0;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
@@ -668,22 +668,27 @@ struct GridMeshKey {
     dark: bool,
 }
 
-fn push_quad(mesh: &mut Mesh, r: Rect, color: Color32) {
+fn push_quad_colors(mesh: &mut Mesh, r: Rect, top: Color32, bottom: Color32) {
     let base = mesh.vertices.len() as u32;
     let uv = egui::epaint::WHITE_UV;
-    mesh.vertices.push(egui::epaint::Vertex { pos: r.min, uv, color });
-    mesh.vertices.push(egui::epaint::Vertex { pos: Pos2::new(r.max.x, r.min.y), uv, color });
-    mesh.vertices.push(egui::epaint::Vertex { pos: r.max, uv, color });
-    mesh.vertices.push(egui::epaint::Vertex { pos: Pos2::new(r.min.x, r.max.y), uv, color });
+    mesh.vertices.push(egui::epaint::Vertex { pos: r.min, uv, color: top });
+    mesh.vertices.push(egui::epaint::Vertex { pos: Pos2::new(r.max.x, r.min.y), uv, color: top });
+    mesh.vertices.push(egui::epaint::Vertex { pos: r.max, uv, color: bottom });
+    mesh.vertices.push(egui::epaint::Vertex { pos: Pos2::new(r.min.x, r.max.y), uv, color: bottom });
     mesh.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
 }
 
 fn grid_mesh(rect: Rect, dark: bool) -> Mesh {
     const CELL: f32 = 16.0;
-    let (fine, firm) = if dark {
-        (Color32::from_rgba_unmultiplied(255, 255, 255, 1), Color32::from_rgba_unmultiplied(255, 255, 255, 2))
-    } else {
-        (Color32::from_rgba_unmultiplied(0, 0, 0, 8), Color32::from_rgba_unmultiplied(0, 0, 0, 18))
+    let hue = if dark { 255u8 } else { 0u8 };
+    let (fine_a, firm_a) = if dark { (6u8, 13u8) } else { (14u8, 24u8) };
+    let fade = |y: f32| -> f32 {
+        let t = ((y - rect.min.y) / rect.height().max(1.0)).clamp(0.0, 1.0);
+        (1.0 - t * 1.4).clamp(0.0, 1.0)
+    };
+    let line_col = |alpha: u8, y: f32| -> Color32 {
+        let a = (alpha as f32 * fade(y)).round().clamp(0.0, 255.0) as u8;
+        Color32::from_rgba_unmultiplied(hue, hue, hue, a)
     };
     let nx = ((rect.max.x - rect.min.x) / CELL).floor() as usize + 1;
     let ny = ((rect.max.y - rect.min.y) / CELL).floor() as usize + 1;
@@ -693,16 +698,29 @@ fn grid_mesh(rect: Rect, dark: bool) -> Mesh {
     let mut n = 0usize;
     let mut x = rect.min.x;
     while x <= rect.max.x {
-        let col = if n % 5 == 0 { firm } else { fine };
-        push_quad(&mut mesh, Rect::from_min_max(Pos2::new(x, rect.min.y), Pos2::new(x + 1.0, rect.max.y)), col);
+        let a = if n % 5 == 0 { firm_a } else { fine_a };
+        let top = Color32::from_rgba_unmultiplied(hue, hue, hue, a);
+        let bottom = Color32::from_rgba_unmultiplied(hue, hue, hue, 0);
+        push_quad_colors(
+            &mut mesh,
+            Rect::from_min_max(Pos2::new(x, rect.min.y), Pos2::new(x + 1.0, rect.max.y)),
+            top,
+            bottom,
+        );
         x += CELL;
         n += 1;
     }
     let mut n = 0usize;
     let mut y = rect.min.y;
     while y <= rect.max.y {
-        let col = if n % 5 == 0 { firm } else { fine };
-        push_quad(&mut mesh, Rect::from_min_max(Pos2::new(rect.min.x, y), Pos2::new(rect.max.x, y + 1.0)), col);
+        let a = if n % 5 == 0 { firm_a } else { fine_a };
+        let col = line_col(a, y);
+        push_quad_colors(
+            &mut mesh,
+            Rect::from_min_max(Pos2::new(rect.min.x, y), Pos2::new(rect.max.x, y + 1.0)),
+            col,
+            col,
+        );
         y += CELL;
         n += 1;
     }

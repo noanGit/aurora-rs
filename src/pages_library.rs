@@ -284,7 +284,7 @@ pub fn draw_library_page(app: &mut App, ui: &mut Ui, rect: Rect) -> bool {
     let th = app.theme();
     let vh = ui.ctx().content_rect().height().max(rect.height());
     let sc = (vh / 900.0).clamp(0.66, 1.0);
-    let is_detail = matches!(route, Route::Detail(..));
+    let is_detail = matches!(route, Route::Detail(..) | Route::Genre(_));
     sub_ui(ui, rect, |ui| match route {
         Route::Home => draw_home(app, ui, rect, &th, sc),
         Route::Songs => draw_songs(app, ui, rect, &th, sc),
@@ -297,6 +297,21 @@ pub fn draw_library_page(app: &mut App, ui: &mut Ui, rect: Rect) -> bool {
         Route::Made => draw_made(app, ui, rect, &th, sc),
         Route::Wrapped => draw_wrapped(app, ui, rect, &th, sc),
         Route::Radar => draw_radar(app, ui, rect, &th, sc),
+        Route::RecentlyPlayed => draw_album_collection_page(
+            app, ui, rect, &th, sc, "Recently Played", "recently-played",
+            app.home.recent.clone(), app.home.loading && !app.home.loaded,
+        ),
+        Route::FrequentlyPlayed => draw_album_collection_page(
+            app, ui, rect, &th, sc, "Frequently Played", "frequently-played",
+            app.home.frequent.clone(), app.home.loading && !app.home.loaded,
+        ),
+        Route::Random => draw_album_collection_page(
+            app, ui, rect, &th, sc, "Random", "random",
+            app.home.random.clone(), app.home.loading && !app.home.loaded,
+        ),
+        Route::AlbumArtists => draw_album_artists_page(app, ui, rect, &th, sc),
+        Route::Genres => draw_genres_page(app, ui, rect, &th, sc),
+        Route::Genre(name) => draw_genre_page(app, ui, rect, &th, sc, &name),
         Route::Settings | Route::Downloads => {}
     });
     if is_detail {
@@ -710,6 +725,24 @@ pub(crate) fn track_columns_trailing(w: f32, trailing: f32) -> (f32, f32, f32, f
     (album_x.max(60.0), artist_x, rating_x, time_x)
 }
 
+fn track_columns(w: f32, trailing: f32, show_album: bool) -> (f32, f32, f32, f32) {
+    if show_album {
+        return track_columns_trailing(w, trailing);
+    }
+    let time_w = 52.0;
+    let rating_w = 92.0;
+    let time_x = (w - trailing - time_w).max(1.0);
+    let rating_x = (time_x - rating_w).max(1.0);
+    let available = (rating_x - 60.0).max(120.0);
+    let mut artist_w = (available * 0.36).clamp(100.0, 240.0);
+    let min_title = (available * 0.48).clamp(70.0, 240.0);
+    if artist_w > (available - min_title).max(40.0) {
+        artist_w = (available - min_title).max(40.0);
+    }
+    let artist_x = (rating_x - artist_w).max(60.0);
+    (artist_x, artist_x, rating_x, time_x)
+}
+
 fn track_play_button_size(row_h: f32) -> f32 {
     (27.0f32).min((row_h - 10.0).max(18.0)).max(18.0)
 }
@@ -969,8 +1002,8 @@ fn header_with_action(
     let subtitle = i18n::t(subtitle);
     let start = ui.cursor().min;
     let w = ui.available_width();
-    let title_h = vavin_line_h(80.0);
-    flow_text_top(ui, start.x, start.y, title, 80.0, true, th.text);
+    let title_h = vavin_line_h(68.0);
+    flow_text_top(ui, start.x, start.y, title, 68.0, true, th.text);
     let mut header_h = title_h + 6.0;
     let mut sub_y = start.y + title_h + 6.0;
     if !subtitle.is_empty() {
@@ -1012,8 +1045,8 @@ fn header_with_action(
 
 /// Static section heading (translated UI copy).
 fn draw_section_title(ui: &mut Ui, th: &Theme, x: f32, y: f32, text: &str) -> f32 {
-    flow_text_top(ui, x, y, i18n::t(text), 52.0, true, th.text);
-    vavin_line_h(52.0)
+    flow_text_top(ui, x, y, i18n::t(text), 44.0, true, th.text);
+    vavin_line_h(44.0)
 }
 
 /// Static page label heading (translated UI copy).
@@ -1021,7 +1054,7 @@ fn section_title(ui: &mut Ui, th: &Theme, text: &str, first: bool) {
     if !first {
         ui.add_space(18.0);
     }
-    ui.label(theme::heading(i18n::t(text), 52.0, th.text));
+    ui.label(theme::heading(i18n::t(text), 44.0, th.text));
     ui.add_space(6.0);
 }
 
@@ -1181,12 +1214,12 @@ fn draw_paged_header(
         title_w = 120.0f32.max(w);
     }
     let title = i18n::t(title);
-    let title_h = vavin_line_h(80.0);
+    let title_h = vavin_line_h(68.0);
     draw_top_heading(
         ui,
         Rect::from_min_size(pos2(left, top), vec2(title_w.max(10.0), title_h)),
         title,
-        80.0,
+        68.0,
         th.text,
         Align::Min,
     );
@@ -1197,16 +1230,16 @@ fn draw_paged_header(
             left,
             top + y,
             subtitle,
-            15.0,
+            12.0,
             false,
             th.text_dim,
             title_w.max(10.0),
         );
-        y += lines as f32 * body_line_h(15.0);
+        y += lines as f32 * body_line_h(12.0);
     }
-    let pager_rect = Rect::from_min_size(pos2(left + w - pager_w, top + 20.0), vec2(184.0, 34.0));
+    let pager_rect = Rect::from_min_size(pos2(left + w - pager_w, top + 14.0), vec2(184.0, 34.0));
     let go = draw_pager(app, ui, th, pager_rect, page, total_pages, title);
-    (y.max(58.0), go)
+    (y.max(54.0), go)
 }
 
 /// Draws a page header. `title` is static UI copy and is translated;
@@ -1222,29 +1255,29 @@ fn draw_page_header(
     th: &Theme,
 ) -> f32 {
     let title = i18n::t(title);
-    let title_h = vavin_line_h(80.0);
+    let title_h = vavin_line_h(68.0);
     draw_top_heading(
         ui,
         Rect::from_min_size(pos2(x, y), vec2(w.max(10.0), title_h)),
         title,
-        80.0,
+        68.0,
         th.text,
         Align::Min,
     );
-    let mut h = title_h + 6.0;
+    let mut h = title_h + 4.0;
     if !subtitle.is_empty() {
         let maxw = w.min(900.0).max(80.0);
         let lines = flow_text_wrap(
             ui,
             x,
-            y + title_h + 6.0,
+            y + title_h + 4.0,
             subtitle,
-            15.0,
+            12.0,
             false,
             th.text_dim,
             maxw,
         );
-        h += lines as f32 * body_line_h(15.0);
+        h += lines as f32 * body_line_h(12.0);
     }
     h
 }
@@ -1257,9 +1290,9 @@ fn page_scroll(
     key: &str,
     add: impl FnOnce(&mut App, &mut Ui, f32),
 ) {
-    let left = rect.left() + 34.0;
-    let right = (rect.right() - 34.0).max(left + 80.0);
-    let w = (right - left - 24.0).max(80.0);
+    let left = rect.left() + 28.0;
+    let right = (rect.right() - 28.0).max(left + 80.0);
+    let w = (right - left).max(80.0);
     // Extend the ScrollArea's outer rect to the viewport edge so egui's
     // floating scroll bar sits flush right; content width stays `w`.
     let outer_rect = Rect::from_min_max(
@@ -1296,9 +1329,9 @@ fn page_scroll_core(
     key: &str,
     add: impl FnOnce(&mut App, &mut Ui, Pos2, f32) -> f32,
 ) {
-    let left = rect.left() + 34.0;
-    let right = (rect.right() - 34.0).max(left + 80.0);
-    let w = (right - left - 24.0).max(80.0);
+    let left = rect.left() + 28.0;
+    let right = (rect.right() - 28.0).max(left + 80.0);
+    let w = (right - left).max(80.0);
     // Extend the ScrollArea's outer rect to the viewport edge so egui's
     // floating scroll bar sits flush right; content width stays `w`.
     let scroll_rect = Rect::from_min_max(
@@ -1335,9 +1368,9 @@ fn paged_scroll(
     key: &str,
     add: impl FnOnce(&mut App, &mut Ui, Pos2, f32) -> f32,
 ) {
-    let left = rect.left() + 34.0;
-    let right = (rect.right() - 34.0).max(left + 80.0);
-    let w = (right - left - 24.0).max(80.0);
+    let left = rect.left() + 28.0;
+    let right = (rect.right() - 28.0).max(left + 80.0);
+    let w = (right - left).max(80.0);
     let content_bottom = (rect.bottom() - 40.0).max(content_top + 1.0);
     // Extend the ScrollArea's outer rect to the viewport edge so egui's
     // floating scroll bar sits flush right; content width stays `w`.
@@ -1673,9 +1706,9 @@ fn album_card_in(
     let ty = rect.top() + cover + title_gap;
     draw_row_text(
         ui,
-        Rect::from_min_size(pos2(rect.left(), ty), vec2(cover, 19.0)),
+        Rect::from_min_size(pos2(rect.left(), ty), vec2(cover, 18.0)),
         title,
-        15.0,
+        13.0,
         th.text,
         Align::Min,
         false,
@@ -1690,7 +1723,7 @@ fn album_card_in(
         ),
     );
     let refs = app.artist_refs_for_album(al);
-    let artist_click = artist_line(ui, th, artist_rect, &refs, 14.0);
+    let artist_click = artist_line(ui, th, artist_rect, &refs, 12.0);
     if nested_play {
         if !al.id.is_empty() {
             app.play_album_id(&al.id);
@@ -1726,7 +1759,7 @@ fn album_grid_at(
     let gap = 22.0;
     let cs = app.cover_size();
     let (cols, cover) = grid_metrics(w, cs.grid_min(), cs.grid_max(), gap);
-    let card_h = cover + 54.0;
+    let card_h = cover + 44.0;
     let rows = (albums.len() + cols - 1) / cols;
     let total_h = rows as f32 * card_h + rows.saturating_sub(1) as f32 * gap;
     let area = Rect::from_min_size(origin, vec2(w, total_h.max(1.0)));
@@ -1744,7 +1777,7 @@ fn album_grid_at(
                 continue;
             }
             let card_id = egui::Id::new(("album_grid_card", &al.id));
-            album_card_in(app, ui, th, rect, al, cover, 7.0, 27.0, card_id);
+            album_card_in(app, ui, th, rect, al, cover, 7.0, 25.0, card_id);
         }
     });
     total_h
@@ -1796,23 +1829,23 @@ fn artist_card_in(
     let ty = rect.top() + cover + 9.0;
     draw_top_text(
         ui,
-        Rect::from_min_size(pos2(rect.left(), ty), vec2(cover, 19.0)),
+        Rect::from_min_size(pos2(rect.left(), ty), vec2(cover, 17.0)),
         title,
-        15.0,
+        13.0,
         th.text,
         Align::Center,
         false,
         true,
     );
-    let count_y = ty + 20.0;
+    let count_y = ty + 18.0;
     draw_top_text(
         ui,
         Rect::from_min_size(
             pos2(rect.left(), count_y),
-            vec2(cover, (rect.top() + card_h - count_y).max(20.0)),
+            vec2(cover, (rect.top() + card_h - count_y).max(18.0)),
         ),
         &albums_label(ar.album_count.max(0) as usize),
-        14.0,
+        12.0,
         th.text_dim,
         Align::Center,
         false,
@@ -1839,7 +1872,7 @@ fn artist_grid_at(
     let gap = 22.0;
     let cs = app.cover_size();
     let (cols, cover) = grid_metrics(w, cs.grid_min(), cs.grid_max(), gap);
-    let card_h = cover + 58.0;
+    let card_h = cover + 46.0;
     let rows = (artists.len() + cols - 1) / cols;
     let total_h = rows as f32 * card_h + rows.saturating_sub(1) as f32 * gap;
     let area = Rect::from_min_size(origin, vec2(w, total_h.max(1.0)));
@@ -1939,9 +1972,9 @@ fn playlist_card_in(
     let ty = rect.top() + cover + 7.0;
     draw_row_text(
         ui,
-        Rect::from_min_size(pos2(rect.left(), ty), vec2(cover, 19.0)),
+        Rect::from_min_size(pos2(rect.left(), ty), vec2(cover, 18.0)),
         name,
-        15.0,
+        13.0,
         th.text,
         Align::Min,
         false,
@@ -1949,9 +1982,9 @@ fn playlist_card_in(
     );
     draw_row_text(
         ui,
-        Rect::from_min_size(pos2(rect.left(), ty + 20.0), vec2(cover, 27.0)),
+        Rect::from_min_size(pos2(rect.left(), ty + 18.0), vec2(cover, 20.0)),
         &songs_label(pl.song_count.max(0) as usize),
-        14.0,
+        12.0,
         th.text_dim,
         Align::Min,
         false,
@@ -1980,7 +2013,7 @@ fn playlist_grid_at(
     let gap = 22.0;
     let cs = app.cover_size();
     let (cols, cover) = grid_metrics(w, cs.grid_min(), cs.grid_max(), gap);
-    let card_h = cover + 54.0;
+    let card_h = cover + 44.0;
     let rows = (playlists.len() + cols - 1) / cols;
     let total_h = rows as f32 * card_h + rows.saturating_sub(1) as f32 * gap;
     let area = Rect::from_min_size(origin, vec2(w, total_h.max(1.0)));
@@ -2125,8 +2158,8 @@ fn quick_pick_card_in(
     }
     let painter = ui.painter().clone();
     let ht = theme::animate_hover(ui.ctx(), parent.id, hovered);
-    theme::fill_rrect(&painter, rect, 9.0, theme::card_fill(th, ht));
-    let cover = 70.0f32.min(rect.height());
+    theme::fill_rrect(&painter, rect, 7.0, theme::card_fill(th, ht));
+    let cover = rect.height().min(58.0);
     let cover_rect = Rect::from_min_size(rect.min, Vec2::splat(cover));
     let title = if al.name.is_empty() {
         i18n::t("Unknown album")
@@ -2141,14 +2174,14 @@ fn quick_pick_card_in(
         title,
         &al.id,
         &cid,
-        9.0,
+        6.0,
         if hovered { 1.0 } else { 0.0 },
     );
     let mut nested_play = false;
     if ht > 0.01 {
         nested_play = cover_play_overlay(app, ui, th, cover_rect, ht, &al.id);
     }
-    let tx = rect.left() + cover + 14.0;
+    let tx = rect.left() + cover + 12.0;
     let card_h = rect.height();
     draw_row_text(
         ui,
@@ -2157,18 +2190,18 @@ fn quick_pick_card_in(
             pos2(rect.right() - 10.0, rect.top() + card_h * 0.5 + 1.0),
         ),
         title,
-        14.0,
+        12.0,
         th.text,
         Align::Min,
         true,
         true,
     );
     let artist_rect = Rect::from_min_max(
-        pos2(tx, rect.top() + card_h * 0.5 + 2.0),
-        pos2(rect.right() - 10.0, rect.top() + card_h * 0.5 + 19.0),
+        pos2(tx, rect.top() + card_h * 0.5 + 1.0),
+        pos2(rect.right() - 10.0, rect.top() + card_h * 0.5 + 17.0),
     );
     let refs = app.artist_refs_for_album(al);
-    let artist_click = artist_line(ui, th, artist_rect, &refs, 13.0);
+    let artist_click = artist_line(ui, th, artist_rect, &refs, 11.0);
     if nested_play {
         if !al.id.is_empty() {
             app.play_album_id(&al.id);
@@ -2202,11 +2235,11 @@ fn quick_picks_at(
         return 0.0;
     }
     let cols = if w < 520.0 { 2usize } else { 3usize };
-    let gap = 14.0;
+    let gap = 12.0;
     let card_w = ((w - gap * (cols as f32 - 1.0)) / cols as f32)
         .floor()
         .max(1.0);
-    let card_h = 70.0;
+    let card_h = 58.0;
     let rows = (albums.len() + cols - 1) / cols;
     let total_h = rows as f32 * card_h + rows.saturating_sub(1) as f32 * gap;
     let area = Rect::from_min_size(origin, vec2(w, total_h.max(1.0)));
@@ -2237,7 +2270,7 @@ fn shelf_header(
     page: usize,
     total_pages: usize,
 ) -> ShelfAction {
-    flow_text_top(ui, rect.left(), rect.top(), i18n::t(title), 52.0, true, th.text);
+    flow_text_top(ui, rect.left(), rect.top(), i18n::t(title), 44.0, true, th.text);
     let bs = 30.0;
     let top = rect.top() + 12.0;
     let mut right = rect.right();
@@ -2356,27 +2389,27 @@ fn song_shelf_card_in(
     if hover_t > 0.01 && !song.id.is_empty() {
         nested_play = cover_play_overlay(app, ui, th, cover_rect, hover_t, &song.id);
     }
-    let ty = rect.top() + cover + 9.0;
+    let ty = rect.top() + cover + 8.0;
     draw_row_text(
         ui,
-        Rect::from_min_size(pos2(rect.left(), ty), vec2(cover, 19.0)),
+        Rect::from_min_size(pos2(rect.left(), ty), vec2(cover, 17.0)),
         title,
-        15.0,
+        13.0,
         th.text,
         Align::Min,
         false,
         true,
     );
-    let artist_y = ty + 20.0;
+    let artist_y = ty + 18.0;
     let artist_rect = Rect::from_min_max(
         pos2(rect.left(), artist_y),
         pos2(
             rect.left() + cover,
-            artist_y + (rect.height() - cover - 29.0).max(20.0),
+            artist_y + (rect.height() - cover - 26.0).max(18.0),
         ),
     );
     let refs = app.song_artist_refs(song);
-    let artist_click = artist_line(ui, th, artist_rect, &refs, 14.0);
+    let artist_click = artist_line(ui, th, artist_rect, &refs, 12.0);
     if nested_play {
         if !song.id.is_empty() {
             app.play_list(songs, idx, false);
@@ -2505,7 +2538,7 @@ fn draw_shelf(
     let gap = 22.0;
     let step = cover + gap;
     let total = data.len();
-    let list_h = cover + 78.0;
+    let list_h = cover + 56.0;
     let card_h = list_h - 8.0;
     let per_page = (((w + gap) / step).floor() as usize).max(1);
     let total_pages = ((total + per_page - 1) / per_page).max(1);
@@ -2628,7 +2661,7 @@ fn draw_shelf(
                 match data {
                     ShelfData::Albums(albums) => {
                         let card_id = egui::Id::new(("album_shelf_card", key, i));
-                        album_card_in(app, &mut child, th, rect, &albums[i], cover, 9.0, 29.0, card_id);
+                        album_card_in(app, &mut child, th, rect, &albums[i], cover, 8.0, 26.0, card_id);
                     }
                     ShelfData::Artists(artists) => {
                         let card_id = egui::Id::new(("artist_shelf_card", key, i));
@@ -2671,7 +2704,7 @@ fn draw_shelf(
                 match data {
                     ShelfData::Albums(albums) => {
                         let card_id = egui::Id::new(("album_shelf_card", key, i));
-                        album_card_in(app, &mut child, th, rect, &albums[i], cover, 9.0, 29.0, card_id);
+                        album_card_in(app, &mut child, th, rect, &albums[i], cover, 8.0, 26.0, card_id);
                     }
                     ShelfData::Artists(artists) => {
                         let card_id = egui::Id::new(("artist_shelf_card", key, i));
@@ -2688,9 +2721,198 @@ fn draw_shelf(
     70.0 + list_h + 26.0
 }
 
+fn home_mixes_shelf(
+    app: &mut App,
+    ui: &mut Ui,
+    th: &Theme,
+    origin: Pos2,
+    w: f32,
+    mixes: &[Mix],
+) -> f32 {
+    if mixes.is_empty() {
+        return 0.0;
+    }
+    let cover = app.cover_size().shelf_dp();
+    let gap = 18.0_f32;
+    let step = cover + gap;
+    let total = mixes.len();
+    let header_h = vavin_line_h(44.0) + body_line_h(11.0) + 10.0;
+    let card_h = cover + 48.0;
+    let content_w = total as f32 * cover + total.saturating_sub(1) as f32 * gap;
+    let max_scroll = (content_w - w).max(0.0);
+    let scrollable = max_scroll > 0.5;
+    let now = ui.ctx().input(|i| i.time);
+    let mut state = app
+        .ui
+        .home_shelf_scroll
+        .get("home:mixes")
+        .copied()
+        .unwrap_or_default();
+    state.offset = state.offset.clamp(0.0, max_scroll);
+    state.target = state.target.clamp(0.0, max_scroll);
+    state.anim_from = state.anim_from.clamp(0.0, max_scroll);
+
+    flow_text_top(ui, origin.x, origin.y, i18n::t("Made For You"), 44.0, true, th.text);
+    draw_row_text(
+        ui,
+        Rect::from_min_size(
+            pos2(origin.x, origin.y + vavin_line_h(44.0) + 1.0),
+            vec2(w - 84.0, body_line_h(11.0)),
+        ),
+        i18n::t("Built from what you've been listening to"),
+        11.0,
+        th.text_dim,
+        Align::Min,
+        false,
+        true,
+    );
+    if scrollable {
+        let bs = 28.0;
+        let by = origin.y + vavin_line_h(44.0) * 0.5 - bs * 0.5 + 4.0;
+        let next_rect = Rect::from_min_size(pos2(origin.x + w - bs, by), Vec2::splat(bs));
+        let prev_rect = Rect::from_min_size(pos2(origin.x + w - bs * 2.0 - 4.0, by), Vec2::splat(bs));
+        let next = widgets::icon_button(
+            ui,
+            &mut app.images,
+            next_rect,
+            "chevron-right",
+            15.0,
+            IconColor::Custom(if state.target < max_scroll - 0.5 { th.text_dim } else { th.faint }),
+            th,
+            None,
+        );
+        let prev = widgets::icon_button(
+            ui,
+            &mut app.images,
+            prev_rect,
+            "chevron-left",
+            15.0,
+            IconColor::Custom(if state.target > 0.5 { th.text_dim } else { th.faint }),
+            th,
+            None,
+        );
+        if next.clicked() {
+            let target = (state.target + w * 0.72).min(max_scroll);
+            if (target - state.target).abs() > 0.5 {
+                state.anim_from = state.offset;
+                state.anim_start = now;
+                state.anim_dur = 0.22;
+                state.target = target;
+            }
+        }
+        if prev.clicked() {
+            let target = (state.target - w * 0.72).max(0.0);
+            if (target - state.target).abs() > 0.5 {
+                state.anim_from = state.offset;
+                state.anim_start = now;
+                state.anim_dur = 0.22;
+                state.target = target;
+            }
+        }
+    }
+    if (state.target - state.offset).abs() > 0.05 {
+        let p = ((now - state.anim_start) / state.anim_dur.max(0.01) as f64).clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - p).powi(3);
+        state.offset = state.anim_from + (state.target - state.anim_from) * eased as f32;
+        if p >= 1.0 {
+            state.offset = state.target;
+        } else {
+            ui.ctx().request_repaint();
+        }
+    } else {
+        state.offset = state.target;
+    }
+    app.ui.home_shelf_scroll.insert("home:mixes".into(), state);
+
+    let row_rect = Rect::from_min_size(pos2(origin.x, origin.y + header_h), vec2(w, card_h));
+    let clip = Rect::from_min_max(
+        pos2(row_rect.left(), ui.clip_rect().top()),
+        pos2(row_rect.right(), ui.clip_rect().bottom()),
+    )
+    .intersect(ui.clip_rect());
+    if clip.width() > 0.5 && clip.height() > 0.5 {
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(row_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        child.set_clip_rect(clip);
+        child.spacing_mut().item_spacing = Vec2::ZERO;
+        let first = ((state.offset / step).floor() as isize - 1).max(0) as usize;
+        let last = (((state.offset + w) / step).ceil() as usize + 1).min(total);
+        for i in first..last {
+            let x = row_rect.left() + i as f32 * step - state.offset;
+            if x + cover < row_rect.left() - 1.0 || x > row_rect.right() + 1.0 {
+                continue;
+            }
+            let mix = &mixes[i];
+            let rect = Rect::from_min_size(pos2(x, row_rect.top()), vec2(cover, card_h));
+            let parent = child.interact(
+                rect,
+                egui::Id::new(("home_mix_card", &mix.id)),
+                Sense::click(),
+            );
+            let hovered = pointer_in(&child, rect);
+            let hover_t = theme::animate_hover(child.ctx(), parent.id, hovered);
+            if hovered {
+                child.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let cover_rect = Rect::from_min_size(rect.min, Vec2::splat(cover));
+            theme::shadow_rrect(child.painter(), cover_rect, 8.0, 5.0, if hovered { 110 } else { 70 });
+            mix_art(app, &mut child, th, cover_rect, mix, 8.0, if hovered { 1.0 } else { 0.0 });
+            let mut played = false;
+            if hover_t > 0.01 && !mix.songs.is_empty() {
+                let bs = 40.0_f32;
+                let center = pos2(
+                    cover_rect.right() - 10.0 - bs * 0.5,
+                    cover_rect.bottom() - 10.0 - bs * 0.5,
+                );
+                played = circle_play(app, &mut child, th, center, bs, 15.0, hover_t, &mix.id);
+            }
+            let title = mix_display_title(mix);
+            draw_row_text(
+                &child,
+                Rect::from_min_size(pos2(rect.left(), rect.top() + cover + 9.0), vec2(cover, 17.0)),
+                &title,
+                12.0,
+                th.text,
+                Align::Min,
+                false,
+                true,
+            );
+            let subtitle = mix_display_subtitle(mix);
+            if !subtitle.is_empty() {
+                draw_row_text(
+                    &child,
+                    Rect::from_min_size(
+                        pos2(rect.left(), rect.top() + cover + 26.0),
+                        vec2(cover, 16.0),
+                    ),
+                    &subtitle,
+                    11.0,
+                    th.text_dim,
+                    Align::Min,
+                    false,
+                    true,
+                );
+            }
+            if played {
+                app.play_list(&mix.songs, 0, false);
+            } else if parent.clicked() && !mix.id.is_empty() {
+                app.ui.selected_mix_id = mix.id.clone();
+                app.ui.scroll_to_top = true;
+                app.select_route(Route::Made);
+            }
+        }
+    }
+    header_h + card_h + 26.0
+}
+
 fn draw_home(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
     let snap = home_snapshot(ui.ctx(), app);
     let wrapped_on_home = app.cfg.wrapped_show_on_home;
+    let home_mixes_snap = made_snapshot(ui.ctx(), app);
+    let home_mixes: &[Mix] = if app.mixes_ready { &home_mixes_snap.mixes } else { &[] };
     page_scroll_core(ui, app, rect, 92.0 * sc, "home", |app, ui, origin, w| {
         let x = origin.x;
         let mut y = origin.y;
@@ -2699,22 +2921,22 @@ fn draw_home(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
         let title_h = if greeting.is_empty() {
             0.0
         } else {
-            vavin_line_h(90.0)
+            vavin_line_h(76.0)
         };
         let stats_h = if stats.is_empty() {
             0.0
         } else {
-            body_line_h(15.0)
+            body_line_h(12.0)
         };
-        let gap = if greeting.is_empty() { 0.0 } else { 2.0 };
+        let gap = if greeting.is_empty() { 0.0 } else { 4.0 };
         if !greeting.is_empty() {
-            flow_text_top(ui, x, y, &greeting, 90.0, true, th.text);
+            flow_text_top(ui, x, y, &greeting, 76.0, true, th.text);
         }
         let stats_y = y + title_h + gap;
         if !stats.is_empty() {
-            flow_text_top(ui, x, stats_y, &stats, 15.0, false, th.text_dim);
+            flow_text_top(ui, x, stats_y, &stats, 12.0, false, th.text_dim);
         }
-        y = stats_y + stats_h + 12.0 + 22.0;
+        y = stats_y + stats_h + 10.0 + 22.0;
 
         let empty_home = snap.newest.is_empty()
             && snap.recent.is_empty()
@@ -2760,7 +2982,10 @@ fn draw_home(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
         let has_quick = !recent.is_empty();
         if has_quick {
             y += quick_picks_at(app, ui, th, pos2(x, y), w, recent);
-            y += 34.0;
+            y += 30.0;
+        }
+        if !home_mixes.is_empty() {
+            y += home_mixes_shelf(app, ui, th, pos2(x, y), w, home_mixes);
         }
 
         const DEFAULT_ORDER: [&str; 6] = [
@@ -2995,10 +3220,11 @@ pub(crate) fn draw_track_head_at(
     w: f32,
     show_number: bool,
     trailing: f32,
+    show_album: bool,
     sort_key: &str,
 ) {
     let h = 38.0;
-    let (album_x, artist_x, rating_x, time_x) = track_columns_trailing(w, trailing);
+    let (album_x, artist_x, rating_x, time_x) = track_columns(w, trailing, show_album);
     let painter = ui.painter();
     painter.rect_filled(
         Rect::from_min_size(origin, vec2(w, 1.0)),
@@ -3035,19 +3261,21 @@ pub(crate) fn draw_track_head_at(
         SongSortColumn::Title,
         Align::Min,
     );
-    draw_sortable_header(
-        app,
-        ui,
-        th,
-        Rect::from_min_size(
-            pos2(origin.x + album_x, origin.y),
-            vec2((artist_x - album_x).max(10.0), h),
-        ),
-        "Album",
-        sort_key,
-        SongSortColumn::Album,
-        Align::Min,
-    );
+    if show_album {
+        draw_sortable_header(
+            app,
+            ui,
+            th,
+            Rect::from_min_size(
+                pos2(origin.x + album_x, origin.y),
+                vec2((artist_x - album_x).max(10.0), h),
+            ),
+            "Album",
+            sort_key,
+            SongSortColumn::Album,
+            Align::Min,
+        );
+    }
     draw_sortable_header(
         app,
         ui,
@@ -3121,6 +3349,7 @@ fn draw_song_row_at(
     with_row_play: bool,
     on_play_opens_album: bool,
     record_history: bool,
+    show_album: bool,
     row_id: egui::Id,
 ) {
     let song = &songs[idx];
@@ -3164,7 +3393,7 @@ fn draw_song_row_at(
     } else {
         0.0
     };
-    let (album_x, artist_x, rating_x, time_x) = track_columns_trailing(w, trailing);
+    let (album_x, artist_x, rating_x, time_x) = track_columns(w, trailing, show_album);
 
     // Heart (20x20 centered vertically at row start)
     let heart_box = Rect::from_min_size(pos2(origin.x, rect.center().y - 10.0), Vec2::splat(20.0));
@@ -3272,7 +3501,7 @@ fn draw_song_row_at(
     );
 
     // Album link
-    let album_clicked = if !song.album.trim().is_empty() {
+    let album_clicked = if show_album && !song.album.trim().is_empty() {
         let album_rect = Rect::from_min_max(
             pos2(origin.x + album_x, rect.top()),
             pos2(
@@ -3445,6 +3674,7 @@ fn song_table_block(
     with_row_play: bool,
     on_play_opens_album: bool,
     record_history: bool,
+    show_album: bool,
     sort_key: &str,
 ) -> f32 {
     let mut sorted_storage: Option<Vec<Song>> = None;
@@ -3493,6 +3723,7 @@ fn song_table_block(
                 w,
                 show_track_numbers,
                 trailing,
+                show_album,
                 sort_key,
             );
         }
@@ -3525,6 +3756,7 @@ fn song_table_block(
                 with_row_play,
                 on_play_opens_album,
                 record_history,
+                show_album,
                 egui::Id::new(("song_row", sort_key, i)),
             );
         }
@@ -3541,6 +3773,7 @@ fn song_table_block(
                 w,
                 show_track_numbers,
                 trailing,
+                show_album,
                 sort_key,
             );
         }
@@ -3568,21 +3801,22 @@ fn song_table_inline(
         false,
         false,
         false,
+        true,
         "inline",
     );
     ui.add_space(h);
 }
 
 fn draw_songs(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
-    let left = rect.left() + 34.0;
-    let right = (rect.right() - 34.0).max(left + 80.0);
+    let left = rect.left() + 28.0;
+    let right = (rect.right() - 28.0).max(left + 80.0);
     let full_w = right - left;
     let top = rect.top() + 92.0 * sc;
     let loading = !app.songs_loaded && app.prefetch_started;
     if loading {
         let _ = draw_page_header(ui, left, top, full_w, "Songs", i18n::t("Loading songs..."), th);
         let key = "songs:loading";
-        let content_top = top + vavin_line_h(80.0) + 6.0 + body_line_h(15.0) + 4.0;
+        let content_top = top + vavin_line_h(68.0) + 4.0 + body_line_h(12.0) + 4.0;
         paged_scroll(ui, app, rect, content_top, key, |_app, _ui, _origin, _w| {
             0.0
         });
@@ -3632,13 +3866,13 @@ fn draw_songs(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
             };
             return draw_empty_msg(ui, origin.x, origin.y, w, msg, th);
         }
-        song_table_block(app, ui, th, origin, w, &slice, false, false, false, false, "songs")
+        song_table_block(app, ui, th, origin, w, &slice, false, false, false, false, true, "songs")
     });
 }
 
 fn draw_albums(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
-    let left = rect.left() + 34.0;
-    let right = (rect.right() - 34.0).max(left + 80.0);
+    let left = rect.left() + 28.0;
+    let right = (rect.right() - 28.0).max(left + 80.0);
     let full_w = right - left;
     let top = rect.top() + 92.0 * sc;
     let loading = !app.albums_loaded && app.prefetch_started;
@@ -3702,8 +3936,8 @@ fn draw_albums(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
 }
 
 fn draw_artists(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
-    let left = rect.left() + 34.0;
-    let right = (rect.right() - 34.0).max(left + 80.0);
+    let left = rect.left() + 28.0;
+    let right = (rect.right() - 28.0).max(left + 80.0);
     let full_w = right - left;
     let top = rect.top() + 92.0 * sc;
     let loading = !app.artists_loaded && app.prefetch_started;
@@ -3812,8 +4046,8 @@ fn draw_favorite_artist_rows(
 }
 
 fn draw_favorites(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
-    let left = rect.left() + 34.0;
-    let right = (rect.right() - 34.0).max(left + 80.0);
+    let left = rect.left() + 28.0;
+    let right = (rect.right() - 28.0).max(left + 80.0);
     let full_w = right - left;
     let top = rect.top() + 92.0 * sc;
     let loading = !app.favorites_loaded && app.prefetch_started;
@@ -3927,6 +4161,7 @@ fn draw_favorites(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
                 false,
                 false,
                 false,
+                true,
                 "favorites",
             );
         }
@@ -4254,6 +4489,264 @@ fn search_album_rows(
     total_h
 }
 
+fn draw_album_collection_page(
+    app: &mut App,
+    ui: &mut Ui,
+    rect: Rect,
+    th: &Theme,
+    sc: f32,
+    title: &str,
+    key: &str,
+    albums: Vec<Album>,
+    loading: bool,
+) {
+    let scroll_key = format!("collection:{}", key);
+    page_scroll_core(ui, app, rect, 92.0 * sc, &scroll_key, |app, ui, origin, w| {
+        let x = origin.x;
+        let mut y = origin.y;
+        let subtitle = if albums.is_empty() { String::new() } else { albums_label(albums.len()) };
+        y += draw_page_header(ui, x, y, w, title, &subtitle, th);
+        y += 12.0;
+        if loading {
+            return (y - origin.y) + draw_empty_msg(ui, x, y, w, "Loading albums...", th);
+        }
+        if albums.is_empty() {
+            return (y - origin.y) + draw_empty_msg(ui, x, y, w, "No albums found yet.", th);
+        }
+        y += album_grid_at(app, ui, th, pos2(x, y), w, &albums);
+        y - origin.y
+    });
+}
+
+fn draw_album_artists_page(
+    app: &mut App,
+    ui: &mut Ui,
+    rect: Rect,
+    th: &Theme,
+    sc: f32,
+) {
+    let mut derived: Vec<Artist> = Vec::new();
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for album in &app.library_albums {
+        let mut seen_for_album: Vec<String> = Vec::new();
+        for r in app.artist_refs_for_album(album) {
+            let name = r.name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let key = name.to_lowercase();
+            if seen_for_album.iter().any(|k| k == &key) {
+                continue;
+            }
+            seen_for_album.push(key.clone());
+            match derived.iter_mut().find(|a| a.name.trim().to_lowercase() == key) {
+                Some(a) => {
+                    if a.id.is_empty() && !r.id.is_empty() {
+                        a.id = r.id.clone();
+                    }
+                }
+                None => {
+                    let mut artist = Artist { id: r.id.clone(), name: name.to_string(), ..Default::default() };
+                    if artist.id.is_empty() {
+                        if let Some(found) = app.library_artists.iter().find(|a| a.name.trim().eq_ignore_ascii_case(name)) {
+                            artist.id = found.id.clone();
+                            artist.cover_art = found.cover_art.clone();
+                        }
+                    } else if let Some(found) = app.library_artists.iter().find(|a| a.id == artist.id) {
+                        artist.cover_art = found.cover_art.clone();
+                        artist.starred = found.starred.clone();
+                        artist.play_count = found.play_count;
+                    }
+                    derived.push(artist);
+                }
+            }
+            *counts.entry(key).or_insert(0) += 1;
+        }
+    }
+    for a in &mut derived {
+        a.album_count = *counts.get(&a.name.trim().to_lowercase()).unwrap_or(&0) as i32;
+    }
+    derived.sort_by(|a, b| cmp_text_folded(&a.name, &b.name));
+    page_scroll_core(ui, app, rect, 92.0 * sc, "album-artists", |app, ui, origin, w| {
+        let x = origin.x;
+        let mut y = origin.y;
+        let subtitle = if derived.is_empty() { String::new() } else { artists_label(derived.len()) };
+        y += draw_page_header(ui, x, y, w, "Album Artists", &subtitle, th);
+        y += 12.0;
+        if derived.is_empty() {
+            return (y - origin.y) + draw_empty_msg(ui, x, y, w, "No artists found.", th);
+        }
+        y += artist_grid_at(app, ui, th, pos2(x, y), w, &derived);
+        y - origin.y
+    });
+}
+
+fn artists_label(n: usize) -> String {
+    if n == 1 {
+        format!("1 {}", i18n::t("Artist"))
+    } else {
+        format!("{} {}", n, i18n::t("Artists"))
+    }
+}
+
+fn genre_counts(app: &App) -> Vec<(String, i32)> {
+    let mut counts: std::collections::HashMap<String, (String, i32)> = std::collections::HashMap::new();
+    if !app.library_songs.is_empty() {
+        for s in &app.library_songs {
+            let name = s.genre.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let key = name.to_lowercase();
+            let e = counts.entry(key).or_insert_with(|| (name.to_string(), 0));
+            e.1 += 1;
+        }
+    } else {
+        for g in &app.ui.available_genres {
+            let name = g.value.trim();
+            if name.is_empty() || g.song_count <= 0 {
+                continue;
+            }
+            let key = name.to_lowercase();
+            let e = counts.entry(key).or_insert_with(|| (name.to_string(), 0));
+            e.1 = e.1.max(g.song_count);
+        }
+    }
+    let mut out: Vec<(String, i32)> = counts.into_values().collect();
+    out.sort_by(|a, b| cmp_text_folded(&a.0, &b.0));
+    out
+}
+
+fn draw_genres_page(
+    app: &mut App,
+    ui: &mut Ui,
+    rect: Rect,
+    th: &Theme,
+    sc: f32,
+) {
+    let genres = genre_counts(app);
+    let mut clicked_genre: Option<String> = None;
+    page_scroll_core(ui, app, rect, 92.0 * sc, "genres", |app, ui, origin, w| {
+        let x = origin.x;
+        let mut y = origin.y;
+        y += draw_page_header(ui, x, y, w, "Genres", "", th);
+        y += 12.0;
+        if genres.is_empty() {
+            return (y - origin.y)
+                + draw_empty_msg(
+                    ui,
+                    x,
+                    y,
+                    w,
+                    "No genres yet. Scan your library and they will show up here.",
+                    th,
+                );
+        }
+        let gap = 12.0_f32;
+        let min_w = 220.0_f32;
+        let cols = (((w + gap) / (min_w + gap)).floor() as usize).max(1);
+        let tile_w = ((w - gap * (cols as f32 - 1.0)) / cols as f32).max(80.0);
+        let tile_h = 48.0_f32;
+        let rows = (genres.len() + cols - 1) / cols;
+        let total_h = rows as f32 * tile_h + rows.saturating_sub(1) as f32 * gap;
+        let area = Rect::from_min_size(pos2(x, y), vec2(w, total_h.max(1.0)));
+        abs_ui(ui, area, |ui| {
+            for (i, (name, count)) in genres.iter().enumerate() {
+                let tx = (i % cols) as f32 * (tile_w + gap);
+                let ty = (i / cols) as f32 * (tile_h + gap);
+                let rect = Rect::from_min_size(pos2(x + tx, y + ty), vec2(tile_w, tile_h));
+                let resp = ui
+                    .interact(rect, egui::Id::new(("genre_tile", name)), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                let ht = theme::animate_hover(ui.ctx(), resp.id, resp.hovered());
+                theme::fill_rrect(ui.painter(), rect, 7.0, theme::card_fill(th, ht));
+                draw_row_text(
+                    ui,
+                    Rect::from_min_max(pos2(rect.left() + 14.0, rect.top() + 5.0), pos2(rect.right() - 12.0, rect.top() + 26.0)),
+                    name,
+                    13.0,
+                    th.text,
+                    Align::Min,
+                    true,
+                    true,
+                );
+                draw_row_text(
+                    ui,
+                    Rect::from_min_max(pos2(rect.left() + 14.0, rect.top() + 24.0), pos2(rect.right() - 12.0, rect.bottom() - 4.0)),
+                    &songs_label(*count as usize),
+                    11.0,
+                    th.text_dim,
+                    Align::Min,
+                    false,
+                    true,
+                );
+                if resp.clicked() {
+                    clicked_genre = Some(name.clone());
+                }
+            }
+        });
+        y += total_h;
+        y - origin.y
+    });
+    if let Some(name) = clicked_genre {
+        app.select_route(Route::Genre(name));
+    }
+}
+
+fn draw_genre_page(
+    app: &mut App,
+    ui: &mut Ui,
+    rect: Rect,
+    th: &Theme,
+    sc: f32,
+    genre: &str,
+) {
+    let key = format!("genre:{}", genre);
+    let songs: Vec<Song> = app
+        .library_songs
+        .iter()
+        .filter(|s| s.genre.trim().eq_ignore_ascii_case(genre.trim()))
+        .cloned()
+        .collect();
+    let title = genre.to_string();
+    page_scroll_core(ui, app, rect, 92.0 * sc, &key, |app, ui, origin, w| {
+        let x = origin.x;
+        let mut y = origin.y;
+        let title_h = vavin_line_h(68.0);
+        draw_top_heading(
+            ui,
+            Rect::from_min_size(pos2(x, y), vec2(w, title_h)),
+            &title,
+            68.0,
+            th.text,
+            Align::Min,
+        );
+        y += title_h + 4.0;
+        let subtitle = songs_label(songs.len());
+        y += flow_text_wrap(ui, x, y, &subtitle, 12.0, false, th.text_dim, w) as f32
+            * body_line_h(12.0);
+        y += 12.0;
+        if songs.is_empty() {
+            return (y - origin.y) + draw_empty_msg(ui, x, y, w, "No songs found.", th);
+        }
+        y += song_table_block(
+            app,
+            ui,
+            th,
+            pos2(x, y),
+            w,
+            &songs,
+            false,
+            false,
+            false,
+            false,
+            true,
+            &key,
+        );
+        y - origin.y
+    });
+}
+
 fn draw_search(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
     let state = app.search.clone();
     let q = state.query.clone();
@@ -4451,6 +4944,7 @@ fn draw_search(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
                 true,
                 true,
                 true,
+                true,
                 "search",
             );
         }
@@ -4474,12 +4968,12 @@ fn detail_cover_size(w: f32, size_dp: f32) -> f32 {
 }
 
 fn detail_title_size(w: f32) -> f32 {
-    let mut size = 98.0f32;
-    let r = 620.0f32;
+    let mut size = 84.0f32;
+    let r = 680.0f32;
     if w < r {
-        size = 98.0 * w / r;
-        if size < 52.0 {
-            size = 52.0;
+        size = 84.0 * w / r;
+        if size < 50.0 {
+            size = 50.0;
         }
     }
     size
@@ -4514,6 +5008,250 @@ fn draw_detail_cover(
     widgets::paint_cover(ui, &mut app.images, r, title, key, cover_id, 12.0, 0.0);
 }
 
+fn wrap_line_count(ui: &Ui, text: &str, font: egui::FontId, max_w: f32) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    ui.painter()
+        .layout(text.to_string(), font, Color32::WHITE, max_w.max(10.0))
+        .rows
+        .len()
+        .max(1)
+}
+
+struct DetailHero {
+    actions_y: f32,
+    actions_x: f32,
+    actions_w: f32,
+    header_h: f32,
+    clicked_artist: Option<ArtistRef>,
+}
+
+/// Shared v2 detail header: cover at the left, display title, combined
+/// artist/metadata line and big actions bottom-aligned beside it (stacked on
+/// narrow panes).
+#[allow(clippy::too_many_arguments)]
+fn draw_detail_hero(
+    app: &mut App,
+    ui: &mut Ui,
+    th: &Theme,
+    origin: Pos2,
+    w: f32,
+    title: &str,
+    cover_key: &str,
+    cover_id: &str,
+    refs: &[ArtistRef],
+    rest_meta: &str,
+) -> DetailHero {
+    let wide = w >= 620.0;
+    let cover_side = if wide {
+        (w * 0.26).clamp(220.0, 360.0).min(w)
+    } else {
+        (w * 0.55).clamp(150.0, 280.0).min(w)
+    };
+    let title_size = if wide {
+        detail_title_size((w - cover_side - 22.0).max(200.0))
+    } else {
+        detail_title_size(w)
+    };
+    let meta_size = 13.0_f32;
+    let action_h = 40.0_f32;
+    let gap_title_meta = 8.0_f32;
+    let gap_meta_actions = 12.0_f32;
+    let mut clicked_artist = None;
+
+    if wide {
+        let text_x = origin.x + cover_side + 22.0;
+        let text_w = (w - cover_side - 22.0).max(180.0);
+        let title_lines = wrap_line_count(
+            ui,
+            title,
+            widgets::heading_font(title_size),
+            text_w,
+        );
+        let title_h = title_lines as f32 * vavin_line_h(title_size);
+        let meta_est = body_line_h(meta_size) + 2.0;
+        let block_h = title_h + gap_title_meta + meta_est + gap_meta_actions + action_h;
+        let block_top = origin.y + (cover_side - block_h).max(0.0);
+        draw_detail_cover(app, ui, pos2(origin.x, origin.y), cover_side, title, cover_key, cover_id);
+        flow_text_wrap(ui, text_x, block_top, title, title_size, true, th.text, text_w);
+        let meta_y = block_top + title_h + gap_title_meta;
+        let meta_rect = Rect::from_min_size(pos2(text_x, meta_y), vec2(text_w, 160.0));
+        let (mh, clicked) = abs_ui(ui, meta_rect, |ui| {
+            meta_line(ui, th, pos2(text_x, meta_y), text_w, refs, rest_meta, meta_size)
+        });
+        clicked_artist = clicked;
+        let actions_y = meta_y + mh + gap_meta_actions;
+        let header_h = (actions_y + action_h - origin.y).max(cover_side) + 18.0;
+        DetailHero {
+            actions_y,
+            actions_x: text_x,
+            actions_w: text_w,
+            header_h,
+            clicked_artist,
+        }
+    } else {
+        draw_detail_cover(app, ui, pos2(origin.x, origin.y), cover_side, title, cover_key, cover_id);
+        let title_y = origin.y + cover_side + 18.0;
+        let title_lines = wrap_line_count(
+            ui,
+            title,
+            widgets::heading_font(title_size),
+            w,
+        );
+        let title_h = title_lines as f32 * vavin_line_h(title_size);
+        flow_text_wrap(ui, origin.x, title_y, title, title_size, true, th.text, w);
+        let meta_y = title_y + title_h + gap_title_meta;
+        let meta_rect = Rect::from_min_size(pos2(origin.x, meta_y), vec2(w, 160.0));
+        let (mh, clicked) = abs_ui(ui, meta_rect, |ui| {
+            meta_line(ui, th, pos2(origin.x, meta_y), w, refs, rest_meta, meta_size)
+        });
+        clicked_artist = clicked;
+        let actions_y = meta_y + mh + gap_meta_actions;
+        DetailHero {
+            actions_y,
+            actions_x: origin.x,
+            actions_w: w,
+            header_h: actions_y + action_h + 18.0 - origin.y,
+            clicked_artist,
+        }
+    }
+}
+
+fn detail_play_pill(
+    app: &mut App,
+    ui: &mut Ui,
+    th: &Theme,
+    rect: Rect,
+    label: &str,
+    disabled: bool,
+) -> bool {
+    let resp = ui.interact(
+        rect,
+        ui.make_persistent_id(("detail_play_pill", rect.left() as i32, rect.top() as i32, label)),
+        if disabled { Sense::hover() } else { Sense::click() },
+    );
+    let hovered = !disabled && (resp.hovered() || pointer_in(ui, rect));
+    let ht = if disabled { 0.0 } else { theme::animate_hover(ui.ctx(), resp.id, hovered) };
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let mut bg = th.text;
+    if disabled {
+        bg = theme::with_alpha(th.text, 0x55);
+    } else if resp.is_pointer_button_down_on() {
+        bg = theme::lerp_color(bg, th.base, 0.14);
+    } else if ht > 0.001 {
+        bg = theme::lerp_color(bg, th.base, 0.07 * ht);
+    }
+    let fg = if disabled { theme::with_alpha(th.base, 0x88) } else { th.base };
+    theme::fill_rrect(ui.painter(), rect, rect.height() / 2.0, bg);
+    let label = i18n::t(label);
+    let font = widgets::bold_font(14.0);
+    let tw = widgets::text_size(ui, label, font.clone()).x;
+    let icon_w = 14.0;
+    let gap = 7.0;
+    let total = icon_w + gap + tw;
+    let sx = rect.center().x - total / 2.0;
+    widgets::paint_icon_centered(
+        ui,
+        &mut app.images,
+        Rect::from_center_size(pos2(sx + icon_w / 2.0, rect.center().y), Vec2::splat(icon_w)),
+        "play",
+        14.0,
+        IconColor::Custom(fg),
+    );
+    draw_row_text(
+        ui,
+        Rect::from_min_size(pos2(sx + icon_w + gap, rect.top()), vec2(tw + 1.0, rect.height())),
+        label,
+        14.0,
+        fg,
+        Align::Min,
+        true,
+        false,
+    );
+    resp.clicked() && !disabled
+}
+
+fn detail_round_button(
+    app: &mut App,
+    ui: &mut Ui,
+    th: &Theme,
+    rect: Rect,
+    icon: &str,
+    active: bool,
+    tip: &str,
+    disabled: bool,
+) -> bool {
+    let resp = ui.interact(
+        rect,
+        ui.make_persistent_id(("detail_round_btn", rect.left() as i32, rect.top() as i32, icon)),
+        if disabled { Sense::hover() } else { Sense::click() },
+    );
+    let hovered = !disabled && (resp.hovered() || pointer_in(ui, rect));
+    let ht = if disabled { 0.0 } else { theme::animate_hover(ui.ctx(), resp.id, hovered) };
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let mut bg = if active {
+        theme::with_alpha(th.accent, 0x28)
+    } else {
+        theme::surface_alpha(th, 0x1E)
+    };
+    if disabled {
+        bg = theme::surface_alpha(th, 0x0E);
+    } else if ht > 0.001 {
+        bg = if active {
+            theme::with_alpha(th.accent, (0x28 as f32 + 0x16 as f32 * ht).round() as u8)
+        } else {
+            theme::surface_alpha(th, (0x1E as f32 + 0x12 as f32 * ht).round() as u8)
+        };
+    }
+    theme::fill_rrect(ui.painter(), rect, rect.height() / 2.0, bg);
+    let tint = if disabled {
+        th.faint
+    } else if active {
+        th.accent
+    } else {
+        th.text
+    };
+    widgets::paint_icon_centered(
+        ui,
+        &mut app.images,
+        rect,
+        icon,
+        17.0,
+        IconColor::Custom(tint),
+    );
+    if resp.hovered() && !tip.is_empty() {
+        resp.clone().on_hover_text(i18n::t(tip));
+    }
+    resp.clicked() && !disabled
+}
+
+fn detail_actions_flow(
+    origin_x: f32,
+    origin_y: f32,
+    max_w: f32,
+    specs: &[f32],
+) -> (Vec<Pos2>, f32) {
+    let gap = 10.0_f32;
+    let h = 40.0_f32;
+    let mut out = Vec::with_capacity(specs.len());
+    let mut x = 0.0_f32;
+    let mut y = 0.0_f32;
+    for w in specs {
+        if x > 0.0 && x + *w > max_w {
+            x = 0.0;
+            y += h + 8.0;
+        }
+        out.push(pos2(origin_x + x, origin_y + y));
+        x += *w + gap;
+    }
+    (out, y + h)
+}
+
 fn album_detail_view(
     app: &mut App,
     ui: &mut Ui,
@@ -4529,17 +5267,11 @@ fn album_detail_view(
         album.name.as_str()
     };
     let x = origin.x;
-    let mut y = origin.y;
-    let size = detail_cover_size(w, 332.0);
     let cover_id = if album.cover_art.is_empty() {
         album.id.clone()
     } else {
         album.cover_art.clone()
     };
-    draw_detail_cover(app, ui, pos2(x, y), size, title, &album.id, &cover_id);
-    y += size + 26.0;
-    y += draw_detail_title(ui, th, pos2(x, y), w, title);
-    y += 6.0;
     let refs = app.artist_refs_for_album(album);
     let count = if aw.songs.is_empty() {
         album.song_count.max(0) as usize
@@ -4552,12 +5284,19 @@ fn album_detail_view(
     }
     meta_parts.push(songs_label(count));
     let rest = meta_parts.join(" · ");
-    let meta_rect = Rect::from_min_size(pos2(x, y), vec2(w, 400.0));
-    let (mh, clicked_artist) = abs_ui(ui, meta_rect, |ui| {
-        meta_line(ui, th, pos2(x, y), w, &refs, &rest, 16.0)
-    });
-    y += mh + 10.0;
-    if let Some(a) = clicked_artist {
+    let hero = draw_detail_hero(
+        app,
+        ui,
+        th,
+        origin,
+        w,
+        title,
+        &album.id,
+        &cover_id,
+        &refs,
+        &rest,
+    );
+    if let Some(a) = hero.clicked_artist {
         app.open_artist(Artist {
             id: a.id,
             name: a.name,
@@ -4565,43 +5304,61 @@ fn album_detail_view(
         });
     }
     let starred = app.is_album_starred(album);
-    let fav_label = if starred {
-        "Remove from favorites"
-    } else {
-        "Add to favorites"
-    };
-    let fav_w = (widgets::text_size(ui, i18n::t(fav_label), widgets::font(15.0)).x
-        + 15.0
-        + 8.0
-        + 46.0)
-        .ceil();
-    let btns = [
-        ("Play", Some("play"), 104.0, false),
-        ("Shuffle", Some("shuffle"), 148.0, false),
-        ("Download Album", Some("download"), 216.0, false),
-        (fav_label, Some("heart"), fav_w, starred),
-    ];
-    let (bh, clicked) = action_buttons_flow(app, ui, th, pos2(x, y), w, 38.0, &btns);
-    y += bh + 16.0;
+    let specs = [40.0_f32, 118.0_f32, 40.0_f32, 40.0_f32];
+    let (positions, actions_h) =
+        detail_actions_flow(hero.actions_x, hero.actions_y, hero.actions_w, &specs);
+    let header_h = hero.header_h.max(hero.actions_y + actions_h - origin.y + 18.0);
+    let mut clicked: Option<usize> = None;
+    let actions_area = Rect::from_min_size(pos2(x, origin.y), vec2(w, header_h));
+    abs_ui(ui, actions_area, |ui| {
+        let shuffle_rect = Rect::from_min_size(positions[0], Vec2::splat(40.0));
+        if detail_round_button(app, ui, th, shuffle_rect, "shuffle", false, "Shuffle", false) {
+            clicked = Some(0);
+        }
+        let play_rect = Rect::from_min_size(positions[1], vec2(118.0, 40.0));
+        if detail_play_pill(app, ui, th, play_rect, "Play", false) {
+            clicked = Some(1);
+        }
+        let heart_rect = Rect::from_min_size(positions[2], Vec2::splat(40.0));
+        if detail_round_button(
+            app,
+            ui,
+            th,
+            heart_rect,
+            if starred { "heart-filled" } else { "heart" },
+            starred,
+            if starred { "Remove from favorites" } else { "Add to favorites" },
+            false,
+        ) {
+            clicked = Some(2);
+        }
+        let dl_rect = Rect::from_min_size(positions[3], Vec2::splat(40.0));
+        if detail_round_button(app, ui, th, dl_rect, "download", false, "Download Album", false) {
+            clicked = Some(3);
+        }
+    });
     match clicked {
         Some(0) => {
-            if !aw.songs.is_empty() {
-                app.play_list(&aw.songs, 0, false);
-            }
-        }
-        Some(1) => {
             if !aw.songs.is_empty() {
                 app.play_list(&aw.songs, 0, true);
             }
         }
-        Some(2) => {
-            app.download_album(album);
+        Some(1) => {
+            if !aw.songs.is_empty() {
+                app.play_list(&aw.songs, 0, false);
+            }
         }
-        Some(3) => {
-            app.toggle_album_favorite(album);
-        }
+        Some(2) => app.toggle_album_favorite(album),
+        Some(3) => app.download_album(album),
         _ => {}
     }
+    let mut y = origin.y + header_h - 18.0 + 8.0;
+    ui.painter().rect_filled(
+        Rect::from_min_max(pos2(x, y), pos2(x + w, y + 1.0)),
+        0.0,
+        theme::surface_alpha(th, 0x14),
+    );
+    y += 8.0;
     if aw.songs.is_empty() {
         y += draw_empty_msg(ui, x, y, w, "This album has no songs.", th);
     } else {
@@ -4614,6 +5371,7 @@ fn album_detail_view(
             w,
             &aw.songs,
             true,
+            false,
             false,
             false,
             false,
@@ -4661,55 +5419,76 @@ fn artist_detail_view(
         artist.name.as_str()
     };
     let x = origin.x;
-    let mut y = origin.y;
-    let size = detail_cover_size(w, 300.0);
     let cover_id = if artist.cover_art.is_empty() {
         artist.id.clone()
     } else {
         artist.cover_art.clone()
     };
-    draw_detail_cover(app, ui, pos2(x, y), size, title, &artist.id, &cover_id);
-    y += size + 24.0;
-    y += draw_detail_title(ui, th, pos2(x, y), w, title);
-    y += 6.0;
-    flow_text_top(
-        ui,
-        x,
-        y,
-        &albums_label(aw.albums.len()),
-        16.0,
-        false,
-        th.text_dim,
-    );
-    y += body_line_h(16.0);
-    y += 10.0;
-    let btns = [("Play", Some("play"), 104.0, false)];
-    let (bh, clicked) = action_buttons_flow(app, ui, th, pos2(x, y), w, 38.0, &btns);
-    y += bh + 22.0;
-    if clicked == Some(0) {
-        app.play_artist(artist);
-    }
-    if aw.albums.is_empty() {
-        y += draw_empty_msg(ui, x, y, w, "No albums found yet.", th);
-    } else {
-        let mut albums = aw.albums.clone();
-        sort_albums_by_release_date(&mut albums);
-        y += draw_section_title(ui, th, x, y, "Albums");
-        y += 10.0;
-        y += album_grid_at(app, ui, th, pos2(x, y), w, &albums);
-    }
     let tracks = app.artist_songs(artist);
-    y += 26.0;
-    y += draw_section_title(ui, th, x, y, "Songs");
+    let rest = albums_label(aw.albums.len());
+    let hero = draw_detail_hero(
+        app,
+        ui,
+        th,
+        origin,
+        w,
+        title,
+        &artist.id,
+        &cover_id,
+        &[],
+        &rest,
+    );
+    let starred = app.is_artist_starred(artist);
+    let specs = [40.0_f32, 118.0_f32, 40.0_f32];
+    let (positions, actions_h) =
+        detail_actions_flow(hero.actions_x, hero.actions_y, hero.actions_w, &specs);
+    let header_h = hero.header_h.max(hero.actions_y + actions_h - origin.y + 18.0);
+    let mut clicked: Option<usize> = None;
+    let actions_area = Rect::from_min_size(pos2(x, origin.y), vec2(w, header_h));
+    let can_play = !tracks.is_empty();
+    abs_ui(ui, actions_area, |ui| {
+        let shuffle_rect = Rect::from_min_size(positions[0], Vec2::splat(40.0));
+        if detail_round_button(app, ui, th, shuffle_rect, "shuffle", false, "Shuffle", !can_play) {
+            clicked = Some(0);
+        }
+        let play_rect = Rect::from_min_size(positions[1], vec2(118.0, 40.0));
+        if detail_play_pill(app, ui, th, play_rect, "Play", false) {
+            clicked = Some(1);
+        }
+        let heart_rect = Rect::from_min_size(positions[2], Vec2::splat(40.0));
+        if detail_round_button(
+            app,
+            ui,
+            th,
+            heart_rect,
+            if starred { "heart-filled" } else { "heart" },
+            starred,
+            if starred { "Remove from favorites" } else { "Add to favorites" },
+            false,
+        ) {
+            clicked = Some(2);
+        }
+    });
+    match clicked {
+        Some(0) => {
+            if !tracks.is_empty() {
+                app.play_list(&tracks, 0, true);
+            }
+        }
+        Some(1) => app.play_artist(artist),
+        Some(2) => app.toggle_artist_favorite(artist),
+        _ => {}
+    }
+    let mut y = origin.y + header_h - 18.0 + 8.0;
+    ui.painter().rect_filled(
+        Rect::from_min_max(pos2(x, y), pos2(x + w, y + 1.0)),
+        0.0,
+        theme::surface_alpha(th, 0x14),
+    );
     y += 10.0;
-    if tracks.is_empty() {
-        let msg = if app.prefetch_started && !app.songs_loaded {
-            "Loading songs..."
-        } else {
-            "No songs found."
-        };
-        y += draw_empty_msg(ui, x, y, w, msg, th);
-    } else {
+    if !tracks.is_empty() {
+        y += draw_section_title(ui, th, x, y, "Top Songs");
+        y += 8.0;
         let table_key = format!("detail:artist:{}", artist.id);
         y += song_table_block(
             app,
@@ -4722,8 +5501,22 @@ fn artist_detail_view(
             false,
             false,
             false,
+            true,
             &table_key,
         );
+        y += 18.0;
+    } else if app.prefetch_started && !app.songs_loaded {
+        y += draw_empty_msg(ui, x, y, w, "Loading songs...", th);
+        y += 18.0;
+    }
+    if aw.albums.is_empty() {
+        y += draw_empty_msg(ui, x, y, w, "No albums found yet.", th);
+    } else {
+        let mut albums = aw.albums.clone();
+        sort_albums_by_release_date(&mut albums);
+        y += draw_section_title(ui, th, x, y, "Albums");
+        y += 10.0;
+        y += album_grid_at(app, ui, th, pos2(x, y), w, &albums);
     }
     y - origin.y
 }
@@ -4743,17 +5536,11 @@ fn playlist_detail_view(
         pl.name.as_str()
     };
     let x = origin.x;
-    let mut y = origin.y;
-    let size = detail_cover_size(w, 300.0);
     let cover_id = if pl.cover_art.is_empty() {
         pl.id.clone()
     } else {
         pl.cover_art.clone()
     };
-    draw_detail_cover(app, ui, pos2(x, y), size, title, &pl.id, &cover_id);
-    y += size + 24.0;
-    y += draw_detail_title(ui, th, pos2(x, y), w, title);
-    y += 6.0;
     let count = pw.entries.len();
     let dur: i64 = if pl.duration > 0 {
         pl.duration as i64
@@ -4764,45 +5551,53 @@ fn playlist_detail_view(
     if dur > 0 {
         meta.push_str(&format!(" · {}", format_duration(dur)));
     }
-    let maxw = w.min(900.0).max(80.0);
-    let lines = flow_text_wrap(ui, x, y, &meta, 16.0, false, th.text_dim, maxw);
-    y += lines as f32 * body_line_h(16.0);
-    y += 10.0;
+    let comment = pl.comment.trim();
+    let rest = if comment.is_empty() {
+        meta
+    } else {
+        format!("{} · {}", comment, meta)
+    };
+    let hero = draw_detail_hero(
+        app,
+        ui,
+        th,
+        origin,
+        w,
+        title,
+        &pl.id,
+        &cover_id,
+        &[],
+        &rest,
+    );
     let empty_pl = pw.entries.is_empty();
-    let btns: Vec<(&str, Option<&str>, f32, bool)> = vec![
-        ("Play", Some("play"), 104.0, false),
-        ("Shuffle", Some("shuffle"), 148.0, false),
-        ("Download", Some("download"), 136.0, false),
-        ("Rename", Some("note"), 136.0, false),
-        ("Delete", Some("close"), 126.0, false),
-    ];
-    // Draw with disabled state for first three when empty.
-    let mut placements: Vec<(usize, Pos2)> = Vec::new();
-    let mut bx = 0.0f32;
-    let mut by = 0.0f32;
-    for (i, it) in btns.iter().enumerate() {
-        let bw = it.2;
-        if bx > 0.0 && bx + bw > w {
-            bx = 0.0;
-            by += 38.0 + 8.0;
-        }
-        placements.push((i, pos2(x + bx, y + by)));
-        bx += bw + 10.0;
-    }
-    let bh = by + 38.0;
+    let specs = [40.0_f32, 118.0_f32, 40.0_f32, 40.0_f32, 40.0_f32];
+    let (positions, actions_h) =
+        detail_actions_flow(hero.actions_x, hero.actions_y, hero.actions_w, &specs);
+    let header_h = hero.header_h.max(hero.actions_y + actions_h - origin.y + 18.0);
     let mut clicked: Option<usize> = None;
-    let bounding = Rect::from_min_size(pos2(x, y), vec2(w.max(80.0), bh.max(1.0)));
-    abs_ui(ui, bounding, |ui| {
-        for (i, pos) in placements {
-            let it = &btns[i];
-            let rect = Rect::from_min_size(pos, vec2(it.2, 38.0));
-            let disabled = empty_pl && i < 3;
-            if go_button(app, ui, th, rect, it.0, it.1, false, 15.0, disabled) {
-                clicked = Some(i);
-            }
+    let actions_area = Rect::from_min_size(pos2(x, origin.y), vec2(w, header_h));
+    abs_ui(ui, actions_area, |ui| {
+        let shuffle_rect = Rect::from_min_size(positions[0], Vec2::splat(40.0));
+        if detail_round_button(app, ui, th, shuffle_rect, "shuffle", false, "Shuffle", empty_pl) {
+            clicked = Some(1);
+        }
+        let play_rect = Rect::from_min_size(positions[1], vec2(118.0, 40.0));
+        if detail_play_pill(app, ui, th, play_rect, "Play", empty_pl) {
+            clicked = Some(0);
+        }
+        let dl_rect = Rect::from_min_size(positions[2], Vec2::splat(40.0));
+        if detail_round_button(app, ui, th, dl_rect, "download", false, "Download", empty_pl) {
+            clicked = Some(2);
+        }
+        let rename_rect = Rect::from_min_size(positions[3], Vec2::splat(40.0));
+        if detail_round_button(app, ui, th, rename_rect, "note", false, "Rename", false) {
+            clicked = Some(3);
+        }
+        let del_rect = Rect::from_min_size(positions[4], Vec2::splat(40.0));
+        if detail_round_button(app, ui, th, del_rect, "close", false, "Delete", false) {
+            clicked = Some(4);
         }
     });
-    y += bh + 16.0;
     match clicked {
         Some(0) => {
             if !pw.entries.is_empty() {
@@ -4824,17 +5619,24 @@ fn playlist_detail_view(
             app.ui.menu_pos = ui
                 .ctx()
                 .pointer_interact_pos()
-                .unwrap_or_else(|| pos2(x + 240.0, y - 16.0));
+                .unwrap_or_else(|| pos2(x + 240.0, origin.y + 180.0));
         }
         Some(4) => {
             app.open_playlist_delete(&pl.id, &pl.name);
             app.ui.menu_pos = ui
                 .ctx()
                 .pointer_interact_pos()
-                .unwrap_or_else(|| pos2(x + 240.0, y - 16.0));
+                .unwrap_or_else(|| pos2(x + 240.0, origin.y + 180.0));
         }
         _ => {}
     }
+    let mut y = origin.y + header_h - 18.0 + 8.0;
+    ui.painter().rect_filled(
+        Rect::from_min_max(pos2(x, y), pos2(x + w, y + 1.0)),
+        0.0,
+        theme::surface_alpha(th, 0x14),
+    );
+    y += 8.0;
     if pw.entries.is_empty() {
         y += draw_empty_msg(ui, x, y, w, "No songs in this playlist.", th);
     } else {
@@ -4867,6 +5669,7 @@ fn playlist_detail_view(
             false,
             false,
             false,
+            true,
             &table_key,
         );
         if use_remove {
@@ -4948,7 +5751,7 @@ fn draw_detail(
 ) {
     let state = app.detail.clone();
     let key = format!("detail:{}:{}", kind.as_str(), id);
-    page_scroll_core(ui, app, rect, 78.0 * sc, &key, |app, ui, origin, w| {
+    page_scroll_core(ui, app, rect, 92.0 * sc, &key, |app, ui, origin, w| {
         let header_title = match &kind {
             DetailKind::Album => "Album",
             DetailKind::Artist => "Artist",
@@ -6235,6 +7038,7 @@ fn mix_detail_view(app: &mut App, ui: &mut Ui, th: &Theme, origin: Pos2, w: f32,
             false,
             false,
             false,
+            true,
             &table_key,
         );
         y += h;

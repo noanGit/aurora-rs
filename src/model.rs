@@ -679,6 +679,7 @@ pub struct DetailState { pub kind: Option<DetailKind>, pub id: String, pub album
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Route {
     Home, Made, Radar, Wrapped, Songs, Playlists, Albums, Artists, Favorites, Downloads, Settings, Search, Detail(DetailKind, String),
+    RecentlyPlayed, FrequentlyPlayed, Random, AlbumArtists, Genres, Genre(String),
 }
 impl Default for Route {
     fn default() -> Self { Route::Home }
@@ -687,15 +688,17 @@ impl Route {
     pub fn key(&self) -> String {
         match self {
             Route::Home => "home".into(), Route::Made => "made".into(), Route::Radar => "radar".into(), Route::Wrapped => "wrapped".into(), Route::Songs => "songs".into(), Route::Playlists => "playlists".into(), Route::Albums => "albums".into(), Route::Artists => "artists".into(), Route::Favorites => "favorites".into(), Route::Downloads => "downloads".into(), Route::Settings => "settings".into(), Route::Search => "search".into(), Route::Detail(k, id) => format!("detail:{}:{}", k.as_str(), id),
+            Route::RecentlyPlayed => "recently-played".into(), Route::FrequentlyPlayed => "frequently-played".into(), Route::Random => "random".into(), Route::AlbumArtists => "album-artists".into(), Route::Genres => "genres".into(), Route::Genre(name) => format!("genre:{}", name),
         }
     }
     pub fn section(&self) -> &'static str {
         match self {
             Route::Home => "home", Route::Made => "made", Route::Radar => "radar", Route::Wrapped => "wrapped", Route::Songs => "songs", Route::Playlists => "playlists", Route::Albums => "albums", Route::Artists => "artists", Route::Favorites => "favorites", Route::Downloads => "downloads", Route::Settings => "settings", Route::Search => "search", Route::Detail(DetailKind::Album, _) => "albums", Route::Detail(DetailKind::Artist, _) => "artists", Route::Detail(DetailKind::Playlist, _) => "playlists",
+            Route::RecentlyPlayed => "recentlyPlayed", Route::FrequentlyPlayed => "frequentlyPlayed", Route::Random => "random", Route::AlbumArtists => "albumArtists", Route::Genres => "genres", Route::Genre(_) => "genres",
         }
     }
     pub fn title(&self) -> &'static str {
-        match self { Route::Home => "Home", Route::Made => "Made For You", Route::Radar => "Radar", Route::Wrapped => "Wrapped", Route::Songs => "Songs", Route::Playlists => "Playlists", Route::Albums => "Albums", Route::Artists => "Artists", Route::Favorites => "Favorites", Route::Downloads => "Downloads", Route::Settings => "Settings", Route::Search => "Search", Route::Detail(DetailKind::Album, _) => "Album", Route::Detail(DetailKind::Artist, _) => "Artist", Route::Detail(DetailKind::Playlist, _) => "Playlist" }
+        match self { Route::Home => "Home", Route::Made => "Made For You", Route::Radar => "Radar", Route::Wrapped => "Wrapped", Route::Songs => "Songs", Route::Playlists => "Playlists", Route::Albums => "Albums", Route::Artists => "Artists", Route::Favorites => "Favorites", Route::Downloads => "Downloads", Route::Settings => "Settings", Route::Search => "Search", Route::Detail(DetailKind::Album, _) => "Album", Route::Detail(DetailKind::Artist, _) => "Artist", Route::Detail(DetailKind::Playlist, _) => "Playlist", Route::RecentlyPlayed => "Recently Played", Route::FrequentlyPlayed => "Frequently Played", Route::Random => "Random", Route::AlbumArtists => "Album Artists", Route::Genres | Route::Genre(_) => "Genres" }
     }
 }
 

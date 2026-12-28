@@ -4845,6 +4845,7 @@ fn draw_downloaded_table(app: &mut App, ui: &mut egui::Ui, theme: &Theme, songs:
             w,
             false,
             0.0,
+            true,
             "downloads",
         );
     }
@@ -5112,6 +5113,7 @@ fn draw_downloaded_table(app: &mut App, ui: &mut egui::Ui, theme: &Theme, songs:
             w,
             false,
             0.0,
+            true,
             "downloads",
         );
     }

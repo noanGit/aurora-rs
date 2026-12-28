@@ -443,17 +443,22 @@ fn apply_suggestion(app: &mut App, suggestion: &SearchSuggestion) {
 // Sidebar
 // ---------------------------------------------------------------------------
 
-const NAV_ITEMS: [(&str, &str, Option<Route>, bool); 11] = [
+const NAV_ITEMS: [(&str, &str, Option<Route>, bool); 16] = [
     ("Home", "home", Some(Route::Home), false),
     ("Made For You", "sparkle", Some(Route::Made), false),
     ("Radar", "radar", Some(Route::Radar), false),
     ("Wrapped", "grid", Some(Route::Wrapped), false),
     ("Library", "", None, true),
     ("Songs", "note", Some(Route::Songs), false),
+    ("Favorites", "heart", Some(Route::Favorites), false),
+    ("Recently Played", "clock", Some(Route::RecentlyPlayed), false),
+    ("Frequently Played", "star", Some(Route::FrequentlyPlayed), false),
+    ("Random", "shuffle", Some(Route::Random), false),
     ("Playlists", "playlist", Some(Route::Playlists), false),
     ("Albums", "disc", Some(Route::Albums), false),
     ("Artists", "person", Some(Route::Artists), false),
-    ("Favorites", "heart", Some(Route::Favorites), false),
+    ("Album Artists", "person", Some(Route::AlbumArtists), false),
+    ("Genres", "guitar", Some(Route::Genres), false),
     ("Downloads", "download", Some(Route::Downloads), false),
 ];
 
@@ -461,9 +466,9 @@ fn nav_total_height() -> f32 {
     let mut h = 2.0_f32;
     for (_, _, route, section) in NAV_ITEMS.iter() {
         if *section || route.is_none() {
-            h += 30.0 + 7.0;
+            h += 30.0 + 2.0;
         } else {
-            h += 38.0 + 2.0;
+            h += 36.0 + 2.0;
         }
     }
     h + 8.0
@@ -481,41 +486,38 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     let w = rect.width();
     let h = rect.height();
 
-    // Background / panel edge.
+    // The sidebar is a quiet dark glass column, letting a little of the page
+    // glow through it rather than drawing a separate opaque panel.
     {
         let painter = ui.painter().with_clip_rect(ui.clip_rect().union(rect));
         if overlay {
             theme::shadow_rrect(&painter, rect, 0.0, 12.0, 170);
             painter.rect_filled(rect, 0.0, theme.base);
             vertical_gradient(&painter, rect, theme.glass_top, theme.glass_bot);
-            painter.rect_filled(
-                Rect::from_min_max(
-                    Pos2::new(rect.right() - 1.0, rect.top()),
-                    Pos2::new(rect.right(), rect.bottom()),
-                ),
-                0.0,
-                theme::surface_alpha(&theme, 0x18),
-            );
+        } else if theme.dark {
+            let top = Color32::from_rgba_unmultiplied(0x1A, 0x19, 0x1F, 0xE8);
+            let bottom = Color32::from_rgba_unmultiplied(0x13, 0x12, 0x16, 0xF2);
+            vertical_gradient(&painter, rect, top, bottom);
         } else {
-            painter.rect_filled(rect, 0.0, theme::surface_alpha(&theme, 0x16));
-            painter.rect_filled(
-                Rect::from_min_max(
-                    Pos2::new(rect.right() - 1.0, rect.top()),
-                    Pos2::new(rect.right(), rect.bottom()),
-                ),
-                0.0,
-                theme::surface_alpha(&theme, 0x14),
-            );
+            let top = Color32::from_rgba_unmultiplied(0xF8, 0xF8, 0xFA, 0xF4);
+            let bottom = Color32::from_rgba_unmultiplied(0xEF, 0xEF, 0xF2, 0xF4);
+            vertical_gradient(&painter, rect, top, bottom);
         }
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(rect.right() - 1.0, rect.top()),
+                Pos2::new(rect.right(), rect.bottom()),
+            ),
+            0.0,
+            theme::surface_alpha(&theme, if overlay { 0x20 } else { 0x14 }),
+        );
     }
 
-    // Stylised Aurora wordmark at the top. In compact/narrow windows pull it
-    // up so it does not sit behind a large empty top margin; regular windows
-    // keep the reference spacing.
+    // Wordmark, with the sidebar toggle beside it in the title-bar row.
     let compact_header = overlay || h < 620.0;
-    let header_top = rect.top() + if compact_header { 24.0 } else { 94.0 };
-    let brand_top = header_top - 3.0;
-    let brand_x = rect.left() + 14.0;
+    let header_top = rect.top() + if compact_header { 20.0 } else { 78.0 };
+    let brand_top = header_top;
+    let brand_x = rect.left() + 16.0;
     let main_font = widgets::heading_font(40.0);
     let d1 = widgets::text_size(ui, crate::model::APP_BRAND, main_font.clone());
     paint_text(
@@ -527,360 +529,42 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         Align2::LEFT_TOP,
         false,
     );
-
-    // Region geometry used for outside-click handling.
-    let btn_size = 26.0_f32;
-    let collapse_x = rect.right() - 12.0 - btn_size;
-    let forward_x = collapse_x - (btn_size + 2.0);
-    let back_x = collapse_x - 2.0 * (btn_size + 2.0);
-    let icon_y = header_top + 10.0;
-
-    let search_x = rect.left() + 14.0;
-    // Keep the search capsule close under the single-line Aurora wordmark.
-    let search_y = brand_top + d1.y;
-    let search_w = (w - 28.0).max(40.0);
-    let search_h = 38.0_f32;
-    let search_rect = Rect::from_min_size(Pos2::new(search_x, search_y), Vec2::new(search_w, search_h));
-    let search_id = Id::new("aura_sidebar_search_edit");
-
-    const SUGGEST_ROW_H: f32 = 34.0;
-    const HISTORY_HEADER_H: f32 = 26.0;
-    let history_visible_now = app.ui.search_query.trim().is_empty()
-        && !app.ui.suggest_hidden
-        && !app.cfg.search_history.is_empty()
-        && app.ui.search_open;
-    let drop_rect_now = if !app.ui.suggestions.is_empty() && !app.ui.suggest_hidden {
-        Some(Rect::from_min_size(
-            Pos2::new(search_x, search_y + search_h + 4.0),
-            Vec2::new(
-                search_w,
-                10.0 + app.ui.suggestions.len() as f32 * SUGGEST_ROW_H,
-            ),
-        ))
-    } else if history_visible_now {
-        Some(Rect::from_min_size(
-            Pos2::new(search_x, search_y + search_h + 4.0),
-            Vec2::new(
-                search_w,
-                HISTORY_HEADER_H
-                    + 10.0
-                    + app.cfg.search_history.len() as f32 * SUGGEST_ROW_H,
-            ),
-        ))
-    } else {
-        None
-    };
-
-    // Clicking outside the search capsule and its dropdown leaves search.
-    // Clicks inside the dropdown must keep focus so its rows and clear
-    // buttons receive their release event instead of the menu vanishing on
-    // the press frame.
-    if ui.input(|i| i.pointer.primary_pressed()) {
-        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-            let inside_drop = drop_rect_now.is_some_and(|dr| dr.contains(pos));
-            if !search_rect.contains(pos) && !inside_drop {
-                if ui.memory(|m| m.has_focus(search_id)) {
-                    ui.memory_mut(|m| m.surrender_focus(search_id));
-                }
-                app.ui.search_open = false;
-                app.ui.suggest_hidden = true;
-                app.ui.suggestions.clear();
-            }
-        }
-    }
-
-    // History arrows + sidebar collapse, fixed positions on the right.
-    {
-        let can_back = app.history_idx > 0;
-        let can_forward = app.history_idx + 1 < app.history.len();
-        let hover = Some(theme::hover_alpha(&theme, 0x14));
-        let back_tint = if can_back { theme.text_dim } else { theme.faint };
-        let fwd_tint = if can_forward { theme.text_dim } else { theme.faint };
-        let back_rect = Rect::from_min_size(Pos2::new(back_x, icon_y), Vec2::splat(btn_size));
-        let fwd_rect = Rect::from_min_size(Pos2::new(forward_x, icon_y), Vec2::splat(btn_size));
-        let col_rect = Rect::from_min_size(Pos2::new(collapse_x, icon_y), Vec2::splat(btn_size));
-        let back_resp = icon_button_custom(
-            ui,
-            &mut app.images,
-            back_rect,
-            "chevron-left",
-            15.0,
-            back_tint,
-            if can_back { hover } else { None },
-            7.0,
-        );
-        if back_resp.clicked() && can_back {
-            app.go_history(-1);
-        }
-        let fwd_resp = icon_button_custom(
-            ui,
-            &mut app.images,
-            fwd_rect,
-            "chevron-right",
-            15.0,
-            fwd_tint,
-            if can_forward { hover } else { None },
-            7.0,
-        );
-        if fwd_resp.clicked() && can_forward {
-            app.go_history(1);
-        }
-        let col_resp = icon_button_custom(
-            ui,
-            &mut app.images,
-            col_rect,
-            "sidebar",
-            15.0,
-            theme.text_dim,
-            hover,
-            7.0,
-        );
-        if col_resp.clicked() {
-            app.ui.sidebar_open = false;
-        }
-    }
-
-    // Search capsule.
-    if app.ui.search_edit_requested {
-        ui.memory_mut(|m| m.request_focus(search_id));
-        app.ui.search_edit_requested = false;
-        app.ui.search_open = true;
-        app.ui.suggest_hidden = false;
-    }
-    if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
-        ui.memory_mut(|m| m.request_focus(search_id));
-        app.ui.search_open = true;
-        app.ui.suggest_hidden = false;
-    }
-    let focused = ui.memory(|m| m.has_focus(search_id));
-    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-        if !app.ui.suggestions.is_empty() {
-            app.ui.suggest_hidden = true;
-            app.ui.suggestions.clear();
-        }
-        if focused || app.ui.search_open {
-            app.ui.search_open = false;
-            ui.memory_mut(|m| m.surrender_focus(search_id));
-        }
-    }
-    {
-        let painter = ui.painter().with_clip_rect(rect);
-        theme::fill_rrect(
-            &painter,
-            search_rect,
-            search_h / 2.0,
-            theme::surface_alpha(&theme, if focused { 0x24 } else { 0x14 }),
-        );
-        if focused {
-            theme::stroke_rrect(
-                &painter,
-                search_rect.shrink(0.5),
-                search_h / 2.0,
-                2.0,
-                theme::with_alpha(theme.accent, 0xD8),
-            );
-        } else {
-            theme::stroke_rrect(
-                &painter,
-                search_rect.shrink(0.5),
-                search_h / 2.0,
-                1.0,
-                theme::surface_alpha(&theme, 0x12),
-            );
-        }
-    }
-    let icon_tint = if focused { theme.accent } else { theme.text_dim };
-    widgets::paint_icon_centered(
+    let toggle_size = 28.0_f32;
+    let toggle_rect = Rect::from_min_size(
+        Pos2::new(rect.right() - 12.0 - toggle_size, brand_top + 4.0),
+        Vec2::splat(toggle_size),
+    );
+    let toggle_bg = Some(theme::hover_alpha(&theme, 0x14));
+    let toggle_resp = icon_button_custom(
         ui,
         &mut app.images,
-        Rect::from_min_size(
-            Pos2::new(search_rect.left() + 13.0, search_rect.top()),
-            Vec2::new(15.0, search_h),
-        ),
-        "search",
-        15.0,
-        IconColor::Custom(icon_tint),
+        toggle_rect,
+        "sidebar",
+        16.0,
+        theme.text_dim,
+        toggle_bg,
+        7.0,
     );
-
-    let text_x = search_rect.left() + 36.0;
-    let text_w = (search_w - 36.0 - 42.0).max(20.0);
-    let text_rect = Rect::from_min_size(
-        Pos2::new(text_x, search_rect.top() + 4.0),
-        Vec2::new(text_w, search_h - 8.0),
-    );
-    // The editor centers the whole line. Move it so that the letters are
-    // centered instead, like the shortcut next to them.
-    let search_font = widgets::font(15.0);
-    let line_h = ui.fonts_mut(|f| f.row_height(&search_font));
-    let line_top = widgets::row_text_top(ui.ctx(), search_rect, &search_font);
-    let text_rect = text_rect.translate(Vec2::new(0.0, line_top + line_h / 2.0 - text_rect.center().y));
-    // Clicking anywhere in the capsule focuses the search editor (Go wraps
-    // the whole capsule in focusWrap).
-    let search_hit = ui
-        .interact(
-            search_rect,
-            Id::new("aura_sidebar_search_hit"),
-            Sense::click(),
-        )
-        .on_hover_cursor(CursorIcon::Text);
-    if search_hit.clicked() {
-        app.ui.search_open = true;
-        app.ui.suggest_hidden = false;
-        app.ui.last_suggest_query.clear();
-        ui.memory_mut(|m| m.request_focus(search_id));
-    }
-    let te = egui::TextEdit::singleline(&mut app.ui.search_query)
-        .id(search_id)
-        .frame(egui::Frame::NONE)
-        .font(widgets::font(15.0))
-        .text_color(theme.text)
-        // Laid out like typed text. A `RichText` can end up a pixel lower.
-        .hint_text(egui::WidgetText::from(egui::text::LayoutJob::simple_singleline(
-            i18n::t("Search").to_string(),
-            widgets::font(15.0),
-            ui.visuals().weak_text_color(),
-        )))
-        .desired_width(text_w)
-        .min_size(Vec2::new(text_w, 30.0))
-        .margin(Margin::ZERO)
-        .vertical_align(Align::Center);
-    let resp = ui.put(text_rect, te);
-    if resp.gained_focus() {
-        // Focusing the field always brings back its dropdown, even if the
-        // previous search had dismissed it.
-        app.ui.search_open = true;
-        app.ui.suggest_hidden = false;
-        app.ui.last_suggest_query.clear();
-    }
-    if app.ui.search_query.is_empty() {
-        paint_text_row(
-            ui,
-            Rect::from_min_max(
-                Pos2::new(search_rect.right() - 58.0, search_rect.top()),
-                Pos2::new(search_rect.right() - 12.0, search_rect.bottom()),
-            ),
-            "Ctrl F",
-            widgets::font(11.0),
-            11.0,
-            theme.muted,
-            Align::Max,
-            0.0,
-        );
-    } else {
-        let clear_rect = Rect::from_center_size(
-            Pos2::new(search_rect.right() - 26.0, search_rect.center().y),
-            Vec2::splat(26.0),
-        );
-        let clear_resp = ui
-            .interact(
-                clear_rect,
-                Id::new("aura_sidebar_search_clear"),
-                Sense::click(),
-            )
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(i18n::t("Clear search"));
-        let clear_ht = theme::animate_hover(
-            ui.ctx(),
-            clear_resp.id,
-            clear_resp.hovered() || clear_resp.is_pointer_button_down_on(),
-        );
-        if clear_ht > 0.001 {
-            theme::fill_rrect(
-                ui.painter(),
-                clear_rect,
-                7.0,
-                theme::hover_alpha(&theme, (0x14 as f32 * clear_ht).round() as u8),
-            );
-        }
-        widgets::paint_icon_centered(
-            ui,
-            &mut app.images,
-            clear_rect,
-            "close",
-            12.0,
-            IconColor::Custom(if clear_resp.hovered() {
-                theme.text
-            } else {
-                theme.muted
-            }),
-        );
-        if clear_resp.clicked() {
-            app.ui.search_query.clear();
-            app.ui.suggestions.clear();
-            app.ui.last_suggest_query.clear();
-            app.ui.search_open = true;
-            app.ui.suggest_hidden = false;
-            ui.memory_mut(|m| m.request_focus(search_id));
-        }
+    if toggle_resp.clicked() {
+        app.ui.sidebar_open = false;
     }
 
-    let changed = resp.changed();
-    let enter_key = ui.input(|i| i.key_pressed(egui::Key::Enter));
-    let mut submitted = false;
-    if enter_key && (resp.lost_focus() || resp.has_focus() || focused) {
-        submitted = true;
-    }
-    if changed && !submitted {
-        app.ui.suggest_hidden = false;
-        app.ui.last_suggest_query.clear();
-        app.ui.suggestions.clear();
-    }
-    if submitted {
-        let q = app.ui.search_query.clone();
-        app.ui.suggest_hidden = true;
-        app.ui.suggestions.clear();
-        app.ui.last_suggest_query.clear();
-        app.start_search(&q);
-        ui.memory_mut(|m| m.request_focus(search_id));
-    }
-
-    // Recompute inline suggestions from the in-memory library.
-    if app.ui.suggest_hidden {
-        app.ui.suggestions.clear();
-    } else {
-        let q = app.ui.search_query.trim();
-        if q.is_empty() {
-            app.ui.suggestions.clear();
-            app.ui.last_suggest_query.clear();
-        } else {
-            let lib_sig = (
-                app.library_artists.len(),
-                app.library_albums.len(),
-                app.library_songs.len(),
-            );
-            let sig_id = Id::new("aura_suggest_library_sig");
-            let last_sig = ui.data(|d| d.get_temp::<(usize, usize, usize)>(sig_id));
-            if q != app.ui.last_suggest_query || last_sig != Some(lib_sig) {
-                let q = q.to_string();
-                app.ui.suggestions = build_suggestions(app, &q, 5);
-                app.ui.last_suggest_query = q;
-                ui.data_mut(|d| d.insert_temp(sig_id, lib_sig));
-            }
-        }
-    }
-
-    // Navigation list.
-    let nav_y = search_y + search_h + 12.0;
-    let server_row_h = 46.0_f32;
-    let nav_h = (rect.bottom() - nav_y - server_row_h - 4.0).max(60.0);
+    // Navigation.
+    let nav_y = brand_top + d1.y + 22.0;
+    let server_row_h = 48.0_f32;
+    let nav_h = (rect.bottom() - nav_y - server_row_h - 2.0).max(60.0);
     let nav_area = Rect::from_min_max(
         Pos2::new(rect.left(), nav_y),
         Pos2::new(rect.right(), nav_y + nav_h),
     );
-    // Highlight the route the user just picked right away, even while the
-    // old page is still fading out; `app.route` itself only commits at the
-    // midpoint of the transition.
     let displayed_route = app.displayed_route().clone();
-    // Remember the most recent root section so detail / search / settings
-    // routes can keep their ancestor highlighted even if the shell resets
-    // `section_route` to the current route's own section.
     let last_root_id = Id::new("aura_last_root_section");
     let mut last_root = ui
         .data(|d| d.get_temp::<String>(last_root_id))
         .unwrap_or_default();
     if !matches!(
         &displayed_route,
-        Route::Detail(..) | Route::Search | Route::Settings
+        Route::Detail(..) | Route::Genre(_) | Route::Search | Route::Settings
     ) {
         let sec = displayed_route.section();
         if last_root != sec {
@@ -912,31 +596,32 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                 let mut y = 2.0_f32;
                 for (label, icon, route, section) in NAV_ITEMS.iter() {
                     if *section || route.is_none() {
-                        paint_text(
+                        paint_text_row(
                             ui,
                             Rect::from_min_size(
-                                Pos2::new(nav_area.left() + 20.0, origin.y + y + 9.0),
+                                Pos2::new(nav_area.left() + 16.0, origin.y + y + 4.0),
                                 Vec2::new((nav_area.width() - 28.0).max(10.0), 18.0),
                             ),
                             i18n::t(label),
-                            widgets::font(15.0),
+                            widgets::font(13.0),
+                            13.0,
                             theme.muted,
-                            Align2::LEFT_TOP,
-                            false,
+                            Align::Min,
+                            0.0,
                         );
-                        y += 30.0 + 7.0;
+                        y += 30.0 + 2.0;
                         continue;
                     }
                     let Some(route) = route else { continue };
                     let row_rect = Rect::from_min_max(
-                        Pos2::new(nav_area.left() + 12.0, origin.y + y),
-                        Pos2::new(nav_area.right() - 12.0, origin.y + y + 38.0),
+                        Pos2::new(nav_area.left() + 8.0, origin.y + y),
+                        Pos2::new(nav_area.right() - 8.0, origin.y + y + 36.0),
                     );
                     let active_root = &displayed_route == route;
                     let selected_ancestor = !active_root
                         && matches!(
                             &displayed_route,
-                            Route::Detail(..) | Route::Search | Route::Settings
+                            Route::Detail(..) | Route::Genre(_) | Route::Search | Route::Settings
                         )
                         && ancestor_section == route.section();
                     let resp = ui
@@ -945,17 +630,16 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                     if active_root {
                         theme::fill_rrect(
                             ui.painter(),
-                            row_rect.expand(2.0),
-                            12.0,
-                            theme::with_alpha(theme.accent, 0x28),
+                            row_rect,
+                            9.0,
+                            theme::surface_alpha(&theme, if theme.dark { 0x1C } else { 0x14 }),
                         );
-                        theme::fill_rrect(ui.painter(), row_rect, 10.0, theme.accent);
                     } else if selected_ancestor {
                         theme::fill_rrect(
                             ui.painter(),
                             row_rect,
-                            10.0,
-                            theme::surface_alpha(&theme, 0x26),
+                            9.0,
+                            theme::surface_alpha(&theme, 0x12),
                         );
                     } else {
                         let t = theme::animate_hover(ui.ctx(), resp.id, resp.hovered() || resp.is_pointer_button_down_on());
@@ -963,13 +647,12 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                             theme::fill_rrect(
                                 ui.painter(),
                                 row_rect,
-                                10.0,
-                                theme::hover_alpha(&theme, (0x14 as f32 * t).round() as u8),
+                                9.0,
+                                theme::hover_alpha(&theme, (0x10 as f32 * t).round() as u8),
                             );
                         }
                     }
-                    let icon_tint = if active_root { theme.accent_fg } else { theme.accent };
-                    let text_color = if active_root { theme.accent_fg } else { theme.text };
+                    let text_color = if active_root { theme.text } else { theme.text_dim };
                     widgets::paint_icon_centered(
                         ui,
                         &mut app.images,
@@ -979,17 +662,17 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                         ),
                         icon,
                         18.0,
-                        IconColor::Custom(icon_tint),
+                        IconColor::Custom(theme.accent),
                     );
                     paint_text_row(
                         ui,
                         Rect::from_min_max(
-                            Pos2::new(row_rect.left() + 42.0, row_rect.top()),
+                            Pos2::new(row_rect.left() + 40.0, row_rect.top()),
                             Pos2::new(row_rect.right() - 8.0, row_rect.bottom()),
                         ),
                         i18n::t(label),
-                        widgets::font(16.0),
-                        16.0,
+                        widgets::font(15.0),
+                        15.0,
                         text_color,
                         Align::Min,
                         0.0,
@@ -1000,16 +683,16 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                             app.ui.sidebar_open = false;
                         }
                     }
-                    y += 38.0 + 2.0;
+                    y += 36.0 + 2.0;
                 }
             });
         nav_scroll_new = nav_out.state.offset.y;
     });
     ui.data_mut(|d| d.insert_temp(nav_scroll_id, nav_scroll_new));
 
-    // Footer: server pill + settings gear.
+    // Footer: server picker + settings gear.
     let sy = rect.bottom() - server_row_h;
-    let gear_size = 26.0_f32;
+    let gear_size = 24.0_f32;
     let gear_rect = Rect::from_min_size(
         Pos2::new(
             rect.right() - 12.0 - gear_size,
@@ -1018,15 +701,13 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         Vec2::splat(gear_size),
     );
     let pill_rect = Rect::from_min_max(
-        Pos2::new(rect.left() + 8.0, sy + 2.0),
-        Pos2::new(gear_rect.left() - 4.0, rect.bottom() - 2.0),
+        Pos2::new(rect.left() + 8.0, sy + 3.0),
+        Pos2::new(gear_rect.left() - 4.0, rect.bottom() - 3.0),
     );
     let normal_name = {
         let n = app.server_display_name();
         if n.trim().is_empty() { i18n::t("No server").to_string() } else { n }
     };
-    // Footer notifications stay visible for 10 seconds after they are shown,
-    // then fall back to the server name.
     const NOTIFICATION_TTL: f64 = 10.0;
     let now = ui.input(|i| i.time);
     if app.ui.last_note_rev != app.ui.note_rev || app.note != app.ui.last_note_seen {
@@ -1103,20 +784,20 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     } else {
         green
     };
-    let dot_rect = Rect::from_min_size(
-        Pos2::new(pill_rect.left() + 10.0, pill_rect.center().y - 4.0),
-        Vec2::splat(8.0),
+    let dot_rect = Rect::from_center_size(
+        Pos2::new(pill_rect.left() + 11.0, pill_rect.center().y),
+        Vec2::splat(7.0),
     );
-    theme::fill_rrect(ui.painter(), dot_rect, 4.0, dot_color);
+    theme::fill_rrect(ui.painter(), dot_rect, 3.5, dot_color);
     paint_text_row(
         ui,
         Rect::from_min_max(
-            Pos2::new(pill_rect.left() + 26.0, pill_rect.top()),
-            Pos2::new(pill_rect.right() - 24.0, pill_rect.bottom()),
+            Pos2::new(pill_rect.left() + 24.0, pill_rect.top()),
+            Pos2::new(pill_rect.right() - 18.0, pill_rect.bottom()),
         ),
         &footer_label,
-        widgets::font(14.0),
-        14.0,
+        if is_status { widgets::font(13.0) } else { widgets::bold_font(13.0) },
+        13.0,
         if is_status { theme.text_dim } else { theme.text },
         Align::Min,
         0.0,
@@ -1124,8 +805,8 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     paint_chevron_up_down(
         ui.painter(),
         Rect::from_min_max(
-            Pos2::new(pill_rect.right() - 22.0, pill_rect.center().y - 6.0),
-            Pos2::new(pill_rect.right() - 10.0, pill_rect.center().y + 6.0),
+            Pos2::new(pill_rect.right() - 17.0, pill_rect.center().y - 5.0),
+            Pos2::new(pill_rect.right() - 7.0, pill_rect.center().y + 5.0),
         ),
         theme.muted,
     );
@@ -1149,8 +830,6 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         });
     }
     if pill_resp.clicked() {
-        app.ui.suggest_hidden = true;
-        app.ui.suggestions.clear();
         if matches!(&app.ui.menu, Some(MenuTarget::ServerList)) {
             app.ui.menu = None;
         } else {
@@ -1164,7 +843,7 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         &mut app.images,
         gear_rect,
         "gear",
-        16.0,
+        15.0,
         theme.text_dim,
         Some(theme::hover_alpha(&theme, 0x14)),
         7.0,
@@ -1175,44 +854,300 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         }
         app.open_settings();
     }
+}
 
-    // Inline suggestion dropdown, painted last so it sits above the nav list.
+// ---------------------------------------------------------------------------
+// Top search field (centred over the page, in the title-bar row)
+// ---------------------------------------------------------------------------
+
+pub fn draw_top_search(app: &mut App, ui: &mut Ui, rect: Rect) {
+    let theme = app.theme();
+    if rect.width() < 120.0 || rect.height() < 60.0 {
+        return;
+    }
+    let search_w = 440.0_f32.min((rect.width() - 32.0).max(100.0));
+    let search_h = 36.0_f32;
+    let search_x = rect.center().x - search_w / 2.0;
+    let search_y = rect.top() + 16.0;
+    let search_rect = Rect::from_min_size(Pos2::new(search_x, search_y), Vec2::new(search_w, search_h));
+    let search_id = Id::new("aura_top_search_edit");
+
+    const SUGGEST_ROW_H: f32 = 40.0;
+    const HISTORY_HEADER_H: f32 = 28.0;
+    let history_visible_now = app.ui.search_query.trim().is_empty()
+        && !app.ui.suggest_hidden
+        && !app.cfg.search_history.is_empty()
+        && app.ui.search_open;
+    let drop_rect_now = if !app.ui.suggestions.is_empty() && !app.ui.suggest_hidden {
+        Some(Rect::from_min_size(
+            Pos2::new(search_x, search_rect.bottom() + 6.0),
+            Vec2::new(search_w, 8.0 + app.ui.suggestions.len() as f32 * SUGGEST_ROW_H),
+        ))
+    } else if history_visible_now {
+        Some(Rect::from_min_size(
+            Pos2::new(search_x, search_rect.bottom() + 6.0),
+            Vec2::new(
+                search_w,
+                HISTORY_HEADER_H + 10.0 + app.cfg.search_history.len() as f32 * SUGGEST_ROW_H,
+            ),
+        ))
+    } else {
+        None
+    };
+
+    if ui.input(|i| i.pointer.primary_pressed()) {
+        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+            let inside_drop = drop_rect_now.is_some_and(|dr| dr.contains(pos));
+            if !search_rect.contains(pos) && !inside_drop {
+                if ui.memory(|m| m.has_focus(search_id)) {
+                    ui.memory_mut(|m| m.surrender_focus(search_id));
+                }
+                app.ui.search_open = false;
+                app.ui.suggest_hidden = true;
+                app.ui.suggestions.clear();
+            }
+        }
+    }
+
+    if app.ui.search_edit_requested {
+        ui.memory_mut(|m| m.request_focus(search_id));
+        app.ui.search_edit_requested = false;
+        app.ui.search_open = true;
+        app.ui.suggest_hidden = false;
+    }
+    if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
+        ui.memory_mut(|m| m.request_focus(search_id));
+        app.ui.search_open = true;
+        app.ui.suggest_hidden = false;
+    }
+    let focused = ui.memory(|m| m.has_focus(search_id));
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if !app.ui.suggestions.is_empty() {
+            app.ui.suggest_hidden = true;
+            app.ui.suggestions.clear();
+        }
+        if focused || app.ui.search_open {
+            app.ui.search_open = false;
+            ui.memory_mut(|m| m.surrender_focus(search_id));
+        }
+    }
+
+    {
+        let painter = ui.painter().with_clip_rect(rect);
+        theme::fill_rrect(
+            &painter,
+            search_rect,
+            search_h / 2.0,
+            theme::surface_alpha(&theme, if focused { 0x24 } else { 0x14 }),
+        );
+        if focused {
+            theme::stroke_rrect(
+                &painter,
+                search_rect.shrink(0.5),
+                search_h / 2.0,
+                1.6,
+                theme::with_alpha(theme.accent, 0xD8),
+            );
+        } else {
+            theme::stroke_rrect(
+                &painter,
+                search_rect.shrink(0.5),
+                search_h / 2.0,
+                1.0,
+                theme::surface_alpha(&theme, 0x12),
+            );
+        }
+    }
+    let icon_tint = if focused { theme.accent } else { theme.text_dim };
+    widgets::paint_icon_centered(
+        ui,
+        &mut app.images,
+        Rect::from_min_size(
+            Pos2::new(search_rect.left() + 14.0, search_rect.top()),
+            Vec2::new(15.0, search_h),
+        ),
+        "search",
+        15.0,
+        IconColor::Custom(icon_tint),
+    );
+
+    let text_x = search_rect.left() + 38.0;
+    let text_w = (search_w - 38.0 - 44.0).max(20.0);
+    let search_font = widgets::font(14.0);
+    let line_h = ui.fonts_mut(|f| f.row_height(&search_font));
+    let line_top = widgets::row_text_top(ui.ctx(), search_rect, &search_font);
+    let text_rect = Rect::from_min_size(
+        Pos2::new(text_x, search_rect.top() + 4.0),
+        Vec2::new(text_w, search_h - 8.0),
+    );
+    let text_rect = text_rect.translate(Vec2::new(
+        0.0,
+        line_top + line_h / 2.0 - text_rect.center().y,
+    ));
+    let search_hit = ui
+        .interact(search_rect, Id::new("aura_top_search_hit"), Sense::click())
+        .on_hover_cursor(CursorIcon::Text);
+    if search_hit.clicked() {
+        app.ui.search_open = true;
+        app.ui.suggest_hidden = false;
+        app.ui.last_suggest_query.clear();
+        ui.memory_mut(|m| m.request_focus(search_id));
+    }
+    let te = egui::TextEdit::singleline(&mut app.ui.search_query)
+        .id(search_id)
+        .frame(egui::Frame::NONE)
+        .font(search_font)
+        .text_color(theme.text)
+        .hint_text(egui::WidgetText::from(egui::text::LayoutJob::simple_singleline(
+            i18n::t("Search").to_string(),
+            widgets::font(14.0),
+            ui.visuals().weak_text_color(),
+        )))
+        .desired_width(text_w)
+        .min_size(Vec2::new(text_w, 28.0))
+        .margin(Margin::ZERO)
+        .vertical_align(Align::Center);
+    let resp = ui.put(text_rect, te);
+    if resp.gained_focus() {
+        app.ui.search_open = true;
+        app.ui.suggest_hidden = false;
+        app.ui.last_suggest_query.clear();
+    }
+    if app.ui.search_query.is_empty() {
+        paint_text_row(
+            ui,
+            Rect::from_min_max(
+                Pos2::new(search_rect.right() - 64.0, search_rect.top()),
+                Pos2::new(search_rect.right() - 14.0, search_rect.bottom()),
+            ),
+            "Ctrl F",
+            widgets::font(11.0),
+            11.0,
+            theme.faint,
+            Align::Max,
+            0.0,
+        );
+    } else {
+        let clear_rect = Rect::from_center_size(
+            Pos2::new(search_rect.right() - 22.0, search_rect.center().y),
+            Vec2::splat(26.0),
+        );
+        let clear_resp = ui
+            .interact(clear_rect, Id::new("aura_top_search_clear"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(i18n::t("Clear search"));
+        let clear_ht = theme::animate_hover(
+            ui.ctx(),
+            clear_resp.id,
+            clear_resp.hovered() || clear_resp.is_pointer_button_down_on(),
+        );
+        if clear_ht > 0.001 {
+            theme::fill_rrect(
+                ui.painter(),
+                clear_rect,
+                13.0,
+                theme::hover_alpha(&theme, (0x14 as f32 * clear_ht).round() as u8),
+            );
+        }
+        widgets::paint_icon_centered(
+            ui,
+            &mut app.images,
+            clear_rect,
+            "close",
+            12.0,
+            IconColor::Custom(if clear_resp.hovered() { theme.text } else { theme.muted }),
+        );
+        if clear_resp.clicked() {
+            app.ui.search_query.clear();
+            app.ui.suggestions.clear();
+            app.ui.last_suggest_query.clear();
+            app.ui.search_open = true;
+            app.ui.suggest_hidden = false;
+            ui.memory_mut(|m| m.request_focus(search_id));
+        }
+    }
+
+    let changed = resp.changed();
+    let enter_key = ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let mut submitted = false;
+    if enter_key && (resp.lost_focus() || resp.has_focus() || focused) {
+        submitted = true;
+    }
+    if changed && !submitted {
+        app.ui.suggest_hidden = false;
+        app.ui.last_suggest_query.clear();
+        app.ui.suggestions.clear();
+    }
+    if submitted {
+        let q = app.ui.search_query.clone();
+        app.ui.suggest_hidden = true;
+        app.ui.suggestions.clear();
+        app.ui.last_suggest_query.clear();
+        app.start_search(&q);
+        ui.memory_mut(|m| m.request_focus(search_id));
+    }
+
+    if app.ui.suggest_hidden {
+        app.ui.suggestions.clear();
+    } else {
+        let q = app.ui.search_query.trim();
+        if q.is_empty() {
+            app.ui.suggestions.clear();
+            app.ui.last_suggest_query.clear();
+        } else {
+            let lib_sig = (
+                app.library_artists.len(),
+                app.library_albums.len(),
+                app.library_songs.len(),
+            );
+            let sig_id = Id::new("aura_top_suggest_library_sig");
+            let last_sig = ui.data(|d| d.get_temp::<(usize, usize, usize)>(sig_id));
+            if q != app.ui.last_suggest_query || last_sig != Some(lib_sig) {
+                let q = q.to_string();
+                app.ui.suggestions = build_suggestions(app, &q, 5);
+                app.ui.last_suggest_query = q;
+                ui.data_mut(|d| d.insert_temp(sig_id, lib_sig));
+            }
+        }
+    }
+
+    // Inline suggestion dropdown, anchored under the pill.
     let suggestions = app.ui.suggestions.clone();
     if !suggestions.is_empty() && !app.ui.suggest_hidden {
         let row_h = SUGGEST_ROW_H;
-        let drop_h = 10.0 + suggestions.len() as f32 * row_h;
+        let drop_h = 8.0 + suggestions.len() as f32 * row_h;
         let drop_rect = Rect::from_min_size(
-            Pos2::new(search_x, search_y + search_h + 4.0),
+            Pos2::new(search_x, search_rect.bottom() + 6.0),
             Vec2::new(search_w, drop_h),
         );
         {
-            let painter = ui.painter().with_clip_rect(rect);
-            theme::dialog_panel(&painter, drop_rect, 12.0, &theme);
+            let painter = ui.painter().with_clip_rect(rect.expand(20.0));
+            theme::dialog_panel(&painter, drop_rect, 14.0, &theme);
         }
         let mut clicked_suggestion: Option<SearchSuggestion> = None;
         for (i, sug) in suggestions.iter().enumerate() {
             let row_rect = Rect::from_min_max(
-                Pos2::new(drop_rect.left() + 5.0, drop_rect.top() + 5.0 + i as f32 * row_h),
-                Pos2::new(drop_rect.right() - 5.0, drop_rect.top() + 5.0 + (i as f32 + 1.0) * row_h),
+                Pos2::new(drop_rect.left() + 6.0, drop_rect.top() + 4.0 + i as f32 * row_h),
+                Pos2::new(drop_rect.right() - 6.0, drop_rect.top() + 4.0 + (i as f32 + 1.0) * row_h),
             );
             let resp = ui
                 .allocate_rect(row_rect, Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
             let ht = theme::animate_hover(ui.ctx(), resp.id, resp.hovered() || resp.is_pointer_button_down_on());
             if ht > 0.001 {
-                theme::fill_rrect(ui.painter(), row_rect, 7.0, theme::hover_alpha(&theme, (0x0C as f32 * ht).round() as u8));
+                theme::fill_rrect(ui.painter(), row_rect, 8.0, theme::hover_alpha(&theme, (0x0E as f32 * ht).round() as u8));
             }
             let kind = i18n::t(sug.kind.label());
             let kind_w = (widgets::text_size(ui, kind, widgets::font(11.0)).x + 6.0).max(52.0);
             paint_text_row(
                 ui,
                 Rect::from_min_max(
-                    Pos2::new(row_rect.left() + 8.0, row_rect.top()),
-                    Pos2::new(row_rect.right() - 9.0 - kind_w, row_rect.bottom()),
+                    Pos2::new(row_rect.left() + 10.0, row_rect.top()),
+                    Pos2::new(row_rect.right() - 10.0 - kind_w, row_rect.bottom()),
                 ),
                 &sug.text,
-                widgets::font(13.0),
-                13.0,
+                widgets::font(14.0),
+                14.0,
                 theme.text,
                 Align::Min,
                 0.0,
@@ -1220,8 +1155,8 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             paint_text_row(
                 ui,
                 Rect::from_min_max(
-                    Pos2::new(row_rect.right() - 9.0 - kind_w, row_rect.top()),
-                    Pos2::new(row_rect.right() - 9.0, row_rect.bottom()),
+                    Pos2::new(row_rect.right() - 10.0 - kind_w, row_rect.top()),
+                    Pos2::new(row_rect.right() - 10.0, row_rect.bottom()),
                 ),
                 kind,
                 widgets::font(11.0),
@@ -1251,7 +1186,7 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         }
     }
 
-    // Recently searched queries, shown when the focused field is empty.
+    // Recently searched queries when the field is focused and empty.
     let history = app.cfg.search_history.clone();
     let history_visible = app.ui.search_query.trim().is_empty()
         && !app.ui.suggest_hidden
@@ -1261,12 +1196,12 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         let row_h = SUGGEST_ROW_H;
         let drop_h = HISTORY_HEADER_H + 10.0 + history.len() as f32 * row_h;
         let drop_rect = Rect::from_min_size(
-            Pos2::new(search_x, search_y + search_h + 4.0),
+            Pos2::new(search_x, search_rect.bottom() + 6.0),
             Vec2::new(search_w, drop_h),
         );
         {
-            let painter = ui.painter().with_clip_rect(rect);
-            theme::dialog_panel(&painter, drop_rect, 12.0, &theme);
+            let painter = ui.painter().with_clip_rect(rect.expand(20.0));
+            theme::dialog_panel(&painter, drop_rect, 14.0, &theme);
         }
         let header_rect = Rect::from_min_max(
             Pos2::new(drop_rect.left() + 14.0, drop_rect.top() + 5.0),
@@ -1279,10 +1214,7 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         );
         paint_text_row(
             ui,
-            Rect::from_min_max(
-                header_rect.min,
-                Pos2::new(clear_rect.left() - 4.0, header_rect.bottom()),
-            ),
+            Rect::from_min_max(header_rect.min, Pos2::new(clear_rect.left() - 4.0, header_rect.bottom())),
             i18n::t("Recently Searched"),
             widgets::font(11.0),
             11.0,
@@ -1308,11 +1240,11 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         for (i, entry) in history.iter().enumerate() {
             let row_rect = Rect::from_min_max(
                 Pos2::new(
-                    drop_rect.left() + 5.0,
+                    drop_rect.left() + 6.0,
                     drop_rect.top() + 5.0 + HISTORY_HEADER_H + i as f32 * row_h,
                 ),
                 Pos2::new(
-                    drop_rect.right() - 5.0,
+                    drop_rect.right() - 6.0,
                     drop_rect.top() + 5.0 + HISTORY_HEADER_H + (i as f32 + 1.0) * row_h,
                 ),
             );
@@ -1332,19 +1264,19 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                 theme::fill_rrect(
                     ui.painter(),
                     row_rect,
-                    7.0,
-                    theme::hover_alpha(&theme, (0x0C as f32 * row_ht).round() as u8),
+                    8.0,
+                    theme::hover_alpha(&theme, (0x0E as f32 * row_ht).round() as u8),
                 );
             }
             paint_text_row(
                 ui,
                 Rect::from_min_max(
-                    Pos2::new(row_rect.left() + 8.0, row_rect.top()),
+                    Pos2::new(row_rect.left() + 10.0, row_rect.top()),
                     Pos2::new(close_rect.left() - 3.0, row_rect.bottom()),
                 ),
                 entry,
-                widgets::font(13.0),
-                13.0,
+                widgets::font(14.0),
+                14.0,
                 theme.text,
                 Align::Min,
                 0.0,
@@ -1358,7 +1290,7 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                 theme::fill_rrect(
                     ui.painter(),
                     close_rect,
-                    7.0,
+                    8.0,
                     theme::hover_alpha(&theme, (0x14 as f32 * close_ht).round() as u8),
                 );
             }
@@ -1368,11 +1300,7 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                 close_rect,
                 "close",
                 12.0,
-                IconColor::Custom(if close_resp.hovered() {
-                    theme.text
-                } else {
-                    theme.muted
-                }),
+                IconColor::Custom(if close_resp.hovered() { theme.text } else { theme.muted }),
             );
             if close_resp.clicked() {
                 removed_history = Some(entry.clone());
@@ -1400,7 +1328,6 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
 pub fn draw_topbar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     let theme = app.theme();
     if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
-        app.ui.sidebar_open = true;
         app.ui.search_edit_requested = true;
     }
     stable_scope(ui, rect, "aura_topbar", |ui| {
@@ -1714,9 +1641,9 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     // #E5E5E5 in light mode, with matching foreground colours.
     let theme = app.theme();
     let bar_bg = if theme.dark {
-        Color32::from_rgba_unmultiplied(0x11, 0x11, 0x11, 0xFA)
+        Color32::from_rgba_unmultiplied(0x13, 0x12, 0x15, 0xF2)
     } else {
-        Color32::from_rgb(0xE5, 0xE5, 0xE5)
+        Color32::from_rgba_unmultiplied(0xED, 0xED, 0xF0, 0xF5)
     };
     let w = rect.width();
     let h = rect.height();
@@ -1736,12 +1663,12 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             theme::surface_alpha(&theme, 0x18),
         );
 
-        let compact = w < 940.0;
-        let pad = 22.0_f32;
+        let compact = w < 900.0;
+        let pad = 20.0_f32;
         let center_pad = 16.0_f32;
-        let volume_w = 122.0_f32;
+        let volume_w = 112.0_f32;
         let right_btn = 30.0_f32;
-        let right_gap = 6.0_f32;
+        let right_gap = 8.0_f32;
         let right_icons_w = 4.0 * right_btn + 3.0 * right_gap;
         let right_with_volume_w = right_icons_w + 12.0 + volume_w;
         // At the minimum window size the player bar switches to a compact
@@ -1753,7 +1680,7 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         let (left_w, right_w) = if compact {
             ((w * 0.26).clamp(190.0, 230.0), volume_w)
         } else {
-            let flank = if w >= 1180.0 { 336.0_f32 } else { 220.0_f32 };
+            let flank = if w >= 1120.0 { 320.0_f32 } else { 235.0_f32 };
             (flank, flank.max(right_with_volume_w))
         };
         let show_cover = !compact;
@@ -1765,10 +1692,11 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         let text_center_y = rect.center().y + 3.0;
 
         // --- Left: artwork, title / artist, favourite ---
-        let mut cover_size = 72.0_f32;
-        if cover_size > h - 16.0 {
-            cover_size = 44.0_f32.max(h - 16.0);
-        }
+        let cover_size = if compact {
+            44.0_f32
+        } else {
+            60.0_f32.min((h - 16.0).max(40.0))
+        };
         let info_w = left_w;
         let info_left = rect.left() + pad;
         let info = player_bar_info(ui.ctx(), app);
@@ -1789,7 +1717,7 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                     Pos2::new(cover_rect.left() + 2.0, cover_rect.top() + 3.0),
                     Vec2::splat(cover_size),
                 ),
-                10.0,
+                8.0,
                 Color32::from_black_alpha(0x50),
             );
 
@@ -1814,7 +1742,7 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                 &cover_title,
                 &cover_key,
                 &cover_id,
-                9.0,
+                7.0,
                 cover_hover,
             );
             if cover_clicked {
@@ -1827,7 +1755,7 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             }
         }
         let content_x = if show_cover {
-            cover_rect.right() + 14.0
+            cover_rect.right() + 12.0
         } else {
             info_left
         };
@@ -1845,8 +1773,8 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                 if max_text_w < 0.0 {
                     max_text_w = 0.0;
                 }
-                let title_font = widgets::bold_font(15.0);
-                let artist_font = widgets::font(13.0);
+                let title_font = widgets::bold_font(13.0);
+                let artist_font = widgets::font(11.0);
                 let title_w = widgets::text_size(ui, &title, title_font.clone())
                     .x
                     .min(max_text_w);
@@ -1881,7 +1809,7 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                     title_rect,
                     &title,
                     title_font,
-                    15.0,
+                    13.0,
                     title_col,
                     Align::Min,
                     0.0,
@@ -1896,7 +1824,7 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                     ui,
                     artist_rect,
                     &info.refs,
-                    13.0,
+                    11.0,
                     theme.text_dim,
                     theme.accent,
                 );
@@ -1930,7 +1858,7 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                         &mut app.images,
                         heart_rect,
                         if starred { "heart-filled" } else { "heart" },
-                        16.0,
+                        13.0,
                         IconColor::Custom(tint),
                     );
                     if h_resp.clicked() {
@@ -1957,8 +1885,8 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                 ui,
                 title_rect,
                 &title,
-                widgets::bold_font(15.0),
-                15.0,
+                widgets::bold_font(13.0),
+                13.0,
                 theme.text,
                 Align::Min,
                 0.0,
@@ -1971,8 +1899,8 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                 ui,
                 artist_rect,
                 &artist,
-                widgets::font(13.0),
-                13.0,
+                widgets::font(11.0),
+                11.0,
                 theme.text_dim,
                 Align::Min,
                 0.0,
@@ -1986,14 +1914,14 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             center_w = 260.0;
             center_x = rect.left() + (w - center_w) / 2.0;
         }
-        if center_w > 760.0 {
-            center_w = 760.0;
+        if center_w > 620.0 {
+            center_w = 620.0;
             center_x = rect.left() + (w - center_w) / 2.0;
         }
 
         let btn_size = 30.0_f32;
         let play_size = 36.0_f32;
-        let gap = 20.0_f32;
+        let gap = 22.0_f32;
         let total_btns = btn_size * 4.0 + play_size + gap * 4.0;
         let mut bx = center_x + (center_w - total_btns) / 2.0;
         let total_h = play_size + 8.0 + 22.0;
@@ -2106,9 +2034,9 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         }
 
         // Scrubber: elapsed left, slider, remaining right.
-        let scrub_y = start_y + play_size + 8.0;
+        let scrub_y = start_y + play_size + 7.0;
         let scrub_h = 22.0_f32;
-        let time_w = 44.0_f32;
+        let time_w = 38.0_f32;
         let pos_ms = app.audio_position_ms().max(0);
         let dur_ms = if app.duration_ms > 0 {
             app.duration_ms
@@ -2130,8 +2058,8 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                 Vec2::new(time_w, scrub_h),
             ),
             &format_millis(shown_pos),
-            widgets::font(12.0),
-            12.0,
+            widgets::font(10.0),
+            10.0,
             theme.text_dim,
             Align::Max,
             0.0,
@@ -2166,8 +2094,8 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                 Vec2::new(time_w, scrub_h),
             ),
             &format!("-{}", format_millis(remaining)),
-            widgets::font(12.0),
-            12.0,
+            widgets::font(10.0),
+            10.0,
             theme.text_dim,
             Align::Min,
             0.0,
@@ -2322,7 +2250,7 @@ pub fn draw_right_pane(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             theme::surface_alpha(&theme, 0x12),
         );
 
-        let top_pad = 58.0_f32;
+        let top_pad = 52.0_f32;
         let title = if app.ui.lyrics_open {
             i18n::t("Lyrics")
         } else {
@@ -2331,11 +2259,11 @@ pub fn draw_right_pane(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         paint_text(
             ui,
             Rect::from_min_size(
-                Pos2::new(rect.left() + 20.0, rect.top() + top_pad - 3.0),
-                Vec2::new((w - 100.0).max(40.0), 58.0),
+                Pos2::new(rect.left() + 18.0, rect.top() + top_pad - 3.0),
+                Vec2::new((w - 100.0).max(40.0), 50.0),
             ),
             title,
-            widgets::heading_font(46.0),
+            widgets::heading_font(39.0),
             theme.text,
             Align2::LEFT_TOP,
             true,
@@ -2474,7 +2402,7 @@ pub fn draw_queue_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             return;
         }
 
-        let row_h = 64.0_f32;
+        let row_h = 52.0_f32;
         let top_pad = 2.0_f32;
         let bottom_pad = 14.0_f32;
         let buffer = 4.0_f32;
@@ -2543,7 +2471,7 @@ pub fn draw_queue_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                     }
 
                     // Cover thumbnail.
-                    let thumb = 46.0_f32;
+                    let thumb = 38.0_f32;
                     let cover_rect = Rect::from_min_size(
                         Pos2::new(row_rect.left() + 4.0, row_rect.center().y - thumb / 2.0),
                         Vec2::splat(thumb),
@@ -2586,8 +2514,8 @@ pub fn draw_queue_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                             Pos2::new(text_right, row_rect.center().y - 1.0),
                         ),
                         title,
-                        widgets::font(15.0),
-                        15.0,
+                        widgets::font(14.0),
+                        14.0,
                         title_color,
                         Align::Min,
                         0.0,
@@ -2602,7 +2530,7 @@ pub fn draw_queue_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                         ui,
                         artist_rect,
                         &refs,
-                        13.0,
+                        12.0,
                         theme.text_dim,
                         theme.accent,
                     );
@@ -2613,7 +2541,7 @@ pub fn draw_queue_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                             Pos2::new(row_rect.right() - 4.0, row_rect.bottom()),
                         ),
                         &format_duration(song.duration as i64),
-                        widgets::font(13.0),
+                        widgets::font(12.0),
                         13.0,
                         theme.text_dim,
                         Align::Max,

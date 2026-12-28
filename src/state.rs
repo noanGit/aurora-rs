@@ -781,7 +781,7 @@ impl App {
             if !self.library_albums.is_empty() { parts.push(i18n::nalbums(self.library_albums.len())); }
             if !self.playlists.is_empty() { parts.push(i18n::nplaylists(self.playlists.len())); }
         }
-        parts.join("  ·  ")
+        parts.join(" · ")
     }
 }
 
