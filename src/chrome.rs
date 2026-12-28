@@ -2488,10 +2488,9 @@ pub fn draw_queue_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                     return;
                 }
 
-                for row in first..end {
-                    let orig = (pos + row) % n;
+                for row_idx in first..end {
+                    let orig = (pos + row_idx) % n;
                     let song = &queue[orig];
-                    let row_idx = first + row;
                     let y = origin.y + top_pad + row_idx as f32 * row_h;
                     let row_rect = Rect::from_min_size(
                         Pos2::new(inner_x, y),
