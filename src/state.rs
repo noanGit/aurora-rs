@@ -329,6 +329,7 @@ pub struct UiState {
     pub np_alpha: f32,
     pub np_last_time: f64,
     pub search_query: String,
+    pub search_open: bool,
     pub suggestions: Vec<SearchSuggestion>,
     pub suggest_hidden: bool,
     pub last_suggest_query: String,

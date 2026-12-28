@@ -548,7 +548,7 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     let history_visible_now = app.ui.search_query.trim().is_empty()
         && !app.ui.suggest_hidden
         && !app.cfg.search_history.is_empty()
-        && ui.memory(|m| m.has_focus(search_id));
+        && app.ui.search_open;
     let drop_rect_now = if !app.ui.suggestions.is_empty() && !app.ui.suggest_hidden {
         Some(Rect::from_min_size(
             Pos2::new(search_x, search_y + search_h + 4.0),
@@ -571,20 +571,20 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         None
     };
 
-    // Clicking outside the search capsule leaves search; clicking outside the
-    // dropdown dismisses the inline suggestions.
+    // Clicking outside the search capsule and its dropdown leaves search.
+    // Clicks inside the dropdown must keep focus so its rows and clear
+    // buttons receive their release event instead of the menu vanishing on
+    // the press frame.
     if ui.input(|i| i.pointer.primary_pressed()) {
         if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-            if !search_rect.contains(pos) {
+            let inside_drop = drop_rect_now.is_some_and(|dr| dr.contains(pos));
+            if !search_rect.contains(pos) && !inside_drop {
                 if ui.memory(|m| m.has_focus(search_id)) {
                     ui.memory_mut(|m| m.surrender_focus(search_id));
                 }
-                if let Some(dr) = drop_rect_now {
-                    if !dr.contains(pos) {
-                        app.ui.suggest_hidden = true;
-                        app.ui.suggestions.clear();
-                    }
-                }
+                app.ui.search_open = false;
+                app.ui.suggest_hidden = true;
+                app.ui.suggestions.clear();
             }
         }
     }
@@ -644,10 +644,12 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     if app.ui.search_edit_requested {
         ui.memory_mut(|m| m.request_focus(search_id));
         app.ui.search_edit_requested = false;
+        app.ui.search_open = true;
         app.ui.suggest_hidden = false;
     }
     if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
         ui.memory_mut(|m| m.request_focus(search_id));
+        app.ui.search_open = true;
         app.ui.suggest_hidden = false;
     }
     let focused = ui.memory(|m| m.has_focus(search_id));
@@ -656,7 +658,8 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             app.ui.suggest_hidden = true;
             app.ui.suggestions.clear();
         }
-        if focused {
+        if focused || app.ui.search_open {
+            app.ui.search_open = false;
             ui.memory_mut(|m| m.surrender_focus(search_id));
         }
     }
@@ -721,6 +724,7 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         )
         .on_hover_cursor(CursorIcon::Text);
     if search_hit.clicked() {
+        app.ui.search_open = true;
         app.ui.suggest_hidden = false;
         app.ui.last_suggest_query.clear();
         ui.memory_mut(|m| m.request_focus(search_id));
@@ -741,6 +745,13 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         .margin(Margin::ZERO)
         .vertical_align(Align::Center);
     let resp = ui.put(text_rect, te);
+    if resp.gained_focus() {
+        // Focusing the field always brings back its dropdown, even if the
+        // previous search had dismissed it.
+        app.ui.search_open = true;
+        app.ui.suggest_hidden = false;
+        app.ui.last_suggest_query.clear();
+    }
     if app.ui.search_query.is_empty() {
         paint_text_row(
             ui,
@@ -755,6 +766,52 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             Align::Max,
             0.0,
         );
+    } else {
+        let clear_rect = Rect::from_center_size(
+            Pos2::new(search_rect.right() - 26.0, search_rect.center().y),
+            Vec2::splat(26.0),
+        );
+        let clear_resp = ui
+            .interact(
+                clear_rect,
+                Id::new("aura_sidebar_search_clear"),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(i18n::t("Clear search"));
+        let clear_ht = theme::animate_hover(
+            ui.ctx(),
+            clear_resp.id,
+            clear_resp.hovered() || clear_resp.is_pointer_button_down_on(),
+        );
+        if clear_ht > 0.001 {
+            theme::fill_rrect(
+                ui.painter(),
+                clear_rect,
+                7.0,
+                theme::hover_alpha(&theme, (0x14 as f32 * clear_ht).round() as u8),
+            );
+        }
+        widgets::paint_icon_centered(
+            ui,
+            &mut app.images,
+            clear_rect,
+            "close",
+            12.0,
+            IconColor::Custom(if clear_resp.hovered() {
+                theme.text
+            } else {
+                theme.muted
+            }),
+        );
+        if clear_resp.clicked() {
+            app.ui.search_query.clear();
+            app.ui.suggestions.clear();
+            app.ui.last_suggest_query.clear();
+            app.ui.search_open = true;
+            app.ui.suggest_hidden = false;
+            ui.memory_mut(|m| m.request_focus(search_id));
+        }
     }
 
     let changed = resp.changed();
@@ -1178,10 +1235,15 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             }
         }
         if let Some(sug) = clicked_suggestion {
+            let search_query = app.ui.search_query.trim().to_string();
+            if !search_query.is_empty() {
+                app.record_search_history(&search_query);
+            }
             app.ui.suggest_hidden = true;
             app.ui.suggestions.clear();
             app.ui.search_query.clear();
             app.ui.last_suggest_query.clear();
+            app.ui.search_open = false;
             if ui.memory(|m| m.has_focus(search_id)) {
                 ui.memory_mut(|m| m.surrender_focus(search_id));
             }
@@ -1194,7 +1256,7 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     let history_visible = app.ui.search_query.trim().is_empty()
         && !app.ui.suggest_hidden
         && !history.is_empty()
-        && ui.memory(|m| m.has_focus(search_id));
+        && app.ui.search_open;
     if history_visible {
         let row_h = SUGGEST_ROW_H;
         let drop_h = HISTORY_HEADER_H + 10.0 + history.len() as f32 * row_h;

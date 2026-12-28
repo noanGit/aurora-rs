@@ -3120,6 +3120,7 @@ fn draw_song_row_at(
     use_track_numbers: bool,
     with_row_play: bool,
     on_play_opens_album: bool,
+    search_query: Option<&str>,
     row_id: egui::Id,
 ) {
     let song = &songs[idx];
@@ -3371,6 +3372,13 @@ fn draw_song_row_at(
     }
 
     let mut nested = false;
+    let record_search = |app: &mut App| {
+        if let Some(q) = search_query {
+            if !q.trim().is_empty() {
+                app.record_search_history(q);
+            }
+        }
+    };
     if heart_resp.clicked() {
         nested = true;
         if !song.id.is_empty() {
@@ -3379,10 +3387,12 @@ fn draw_song_row_at(
     }
     if album_clicked {
         nested = true;
+        record_search(app);
         app.open_album_for_song(song);
     }
     if let Some(a) = artist_click {
         nested = true;
+        record_search(app);
         app.open_artist(Artist {
             id: a.id,
             name: a.name,
@@ -3401,6 +3411,7 @@ fn draw_song_row_at(
     if play_clicked {
         nested = true;
         if with_row_play {
+            record_search(app);
             app.play_list(songs, idx, false);
         }
     }
@@ -3412,6 +3423,7 @@ fn draw_song_row_at(
             open_menu(app, ui, MenuTarget::Track(song.clone()), rect.center());
         }
     } else if row.clicked() {
+        record_search(app);
         if on_play_opens_album {
             app.open_song_album(song);
         } else {
@@ -3431,6 +3443,7 @@ fn song_table_block(
     show_track_numbers: bool,
     with_row_play: bool,
     on_play_opens_album: bool,
+    search_query: Option<&str>,
     sort_key: &str,
 ) -> f32 {
     let mut sorted_storage: Option<Vec<Song>> = None;
@@ -3510,6 +3523,7 @@ fn song_table_block(
                 show_track_numbers,
                 with_row_play,
                 on_play_opens_album,
+                search_query,
                 egui::Id::new(("song_row", sort_key, i)),
             );
         }
@@ -3552,6 +3566,7 @@ fn song_table_inline(
         use_track_numbers,
         false,
         false,
+        None,
         "inline",
     );
     ui.add_space(h);
@@ -3616,7 +3631,7 @@ fn draw_songs(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
             };
             return draw_empty_msg(ui, origin.x, origin.y, w, msg, th);
         }
-        song_table_block(app, ui, th, origin, w, &slice, false, false, false, "songs")
+        song_table_block(app, ui, th, origin, w, &slice, false, false, false, None, "songs")
     });
 }
 
@@ -3910,6 +3925,7 @@ fn draw_favorites(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
                 false,
                 false,
                 false,
+                None,
                 "favorites",
             );
         }
@@ -3999,6 +4015,7 @@ fn search_artist_rows(
     origin: Pos2,
     w: f32,
     artists: &[Artist],
+    query: &str,
 ) -> f32 {
     let row_h = 42.0;
     let total_h = artists.len() as f32 * row_h;
@@ -4073,10 +4090,16 @@ fn search_artist_rows(
                 &ar.id,
             );
             if play_clicked {
+                if !query.trim().is_empty() {
+                    app.record_search_history(query);
+                }
                 app.play_artist(ar);
             } else if parent.secondary_clicked() {
                 open_menu(app, ui, MenuTarget::Artist(ar.clone()), rect.center());
             } else if parent.clicked() {
+                if !query.trim().is_empty() {
+                    app.record_search_history(query);
+                }
                 app.open_artist(ar.clone());
             }
         }
@@ -4091,6 +4114,7 @@ fn search_album_rows(
     origin: Pos2,
     w: f32,
     albums: &[Album],
+    query: &str,
 ) -> f32 {
     let row_h = 58.0;
     let total_h = albums.len() as f32 * row_h;
@@ -4205,10 +4229,16 @@ fn search_album_rows(
                 &al.id,
             );
             if play_clicked {
+                if !query.trim().is_empty() {
+                    app.record_search_history(query);
+                }
                 app.play_album_id(&al.id);
             } else if parent.secondary_clicked() {
                 open_menu(app, ui, MenuTarget::Album(al.clone()), rect.center());
             } else if parent.clicked() {
+                if !query.trim().is_empty() {
+                    app.record_search_history(query);
+                }
                 app.open_album(al.clone());
             }
         }
@@ -4385,7 +4415,7 @@ fn draw_search(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
             first = false;
             y += draw_section_title(ui, th, x, y, "Artists");
             y += 10.0;
-            y += search_artist_rows(app, ui, th, pos2(x, y), w, &res.artists);
+            y += search_artist_rows(app, ui, th, pos2(x, y), w, &res.artists, &q);
         }
         if !res.albums.is_empty() {
             if !first {
@@ -4394,7 +4424,7 @@ fn draw_search(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
             first = false;
             y += draw_section_title(ui, th, x, y, "Albums");
             y += 10.0;
-            y += search_album_rows(app, ui, th, pos2(x, y), w, &res.albums);
+            y += search_album_rows(app, ui, th, pos2(x, y), w, &res.albums, &q);
         }
         if !res.songs.is_empty() {
             if !first {
@@ -4412,6 +4442,7 @@ fn draw_search(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
                 false,
                 true,
                 true,
+                Some(q.as_str()),
                 "search",
             );
         }
@@ -4577,6 +4608,7 @@ fn album_detail_view(
             true,
             false,
             false,
+            None,
             &table_key,
         );
     }
@@ -4681,6 +4713,7 @@ fn artist_detail_view(
             false,
             false,
             false,
+            None,
             &table_key,
         );
     }
@@ -4825,6 +4858,7 @@ fn playlist_detail_view(
             false,
             false,
             false,
+            None,
             &table_key,
         );
         if use_remove {
@@ -6192,6 +6226,7 @@ fn mix_detail_view(app: &mut App, ui: &mut Ui, th: &Theme, origin: Pos2, w: f32,
             true,
             false,
             false,
+            None,
             &table_key,
         );
         y += h;
