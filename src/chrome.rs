@@ -14,7 +14,9 @@ use eframe::egui::{
 use crate::i18n;
 use crate::images::{IconColor, ImageCache};
 use crate::model::*;
-use crate::state::{App, MenuTarget, NoteLevel};
+use crate::state::{
+    App, MenuTarget, NoteLevel, SearchSuggestion, SuggestionKind,
+};
 use crate::theme::{self, Theme};
 use crate::widgets;
 
@@ -223,9 +225,8 @@ fn open_song_album_or_artist(app: &mut App, song: &Song) {
 // Suggestions
 // ---------------------------------------------------------------------------
 
-fn suggestion_score(text: &str, needle: &str) -> i32 {
-    let lower = text.trim().to_lowercase();
-    if lower.is_empty() {
+fn suggestion_field_score(lower: &str, needle: &str) -> i32 {
+    if lower.is_empty() || needle.is_empty() {
         return 0;
     }
     if lower == needle {
@@ -234,8 +235,8 @@ fn suggestion_score(text: &str, needle: &str) -> i32 {
     if lower.starts_with(needle) {
         return 85;
     }
-    for field in lower.split_whitespace() {
-        if field.starts_with(needle) {
+    for word in lower.split_whitespace() {
+        if word.starts_with(needle) {
             return 70;
         }
     }
@@ -245,28 +246,112 @@ fn suggestion_score(text: &str, needle: &str) -> i32 {
     0
 }
 
-fn build_suggestions(app: &App, query: &str, limit: usize) -> Vec<String> {
+/// Scores an item against a live search query. Besides matching one field
+/// directly, a multi-word query is accepted when every token matches either
+/// the item's own name or one of its related fields (artist, album). That is
+/// how "artist + track" and "artist + album" queries find the same results
+/// the server search returns after Enter.
+fn suggestion_match_score(primary: &str, extras: &[&str], query: &str) -> i32 {
+    let primary_lower = primary.trim().to_lowercase();
+    if primary_lower.is_empty() || query.is_empty() {
+        return 0;
+    }
+    let primary_len = primary_lower.chars().count().min(99) as i32;
+    if primary_lower == query {
+        return 1000;
+    }
+    if primary_lower.starts_with(query) {
+        return 900 - primary_len;
+    }
+    if primary_lower
+        .split_whitespace()
+        .any(|word| word.starts_with(query))
+    {
+        return 850 - primary_len;
+    }
+    if primary_lower.contains(query) {
+        return 820 - primary_len;
+    }
+    let extras_lower: Vec<String> = extras
+        .iter()
+        .map(|field| field.trim().to_lowercase())
+        .filter(|field| !field.is_empty())
+        .collect();
+    let mut best_extra = 0;
+    for extra in &extras_lower {
+        best_extra = best_extra.max(suggestion_field_score(extra, query));
+    }
+    if best_extra > 0 {
+        return 500 + best_extra;
+    }
+
+    let tokens: Vec<&str> = query.split_whitespace().filter(|t| !t.is_empty()).collect();
+    if tokens.len() > 1 {
+        let mut total = 0i32;
+        for token in &tokens {
+            let mut best = suggestion_field_score(&primary_lower, token);
+            for extra in &extras_lower {
+                best = best.max(suggestion_field_score(extra, token));
+            }
+            if best == 0 {
+                return 0;
+            }
+            total += best;
+        }
+        let average = total / tokens.len() as i32;
+        let mut score = 760 + average / 5;
+        let combined = if extras_lower.is_empty() {
+            primary_lower.clone()
+        } else {
+            format!("{} {}", primary_lower, extras_lower.join(" "))
+        };
+        if combined.contains(query) {
+            score += 60;
+        }
+        return score;
+    }
+    0
+}
+
+fn build_suggestions(app: &App, query: &str, limit: usize) -> Vec<SearchSuggestion> {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
         return Vec::new();
     }
-    // (score, char_len, lowercase, display text)
-    let mut cands: Vec<(i32, usize, String, String)> = Vec::new();
-    let mut add = |text: &str| {
-        let score = suggestion_score(text, &needle);
+    // (score, char_len, lowercase, candidate)
+    let mut cands: Vec<(i32, usize, String, SearchSuggestion)> = Vec::new();
+    let mut add = |primary: &str, extras: &[&str], kind: SuggestionKind, id: &str| {
+        let score = suggestion_match_score(primary, extras, &needle);
         if score > 0 {
-            let lower = text.trim().to_lowercase();
-            cands.push((score, text.chars().count(), lower, text.to_string()));
+            let lower = primary.trim().to_lowercase();
+            if lower.is_empty() {
+                return;
+            }
+            cands.push((
+                score,
+                primary.chars().count(),
+                lower,
+                SearchSuggestion {
+                    text: primary.to_string(),
+                    kind,
+                    id: id.to_string(),
+                },
+            ));
         }
     };
     for a in &app.library_artists {
-        add(&a.name);
+        add(&a.name, &[], SuggestionKind::Artist, &a.id);
     }
     for a in &app.library_albums {
-        add(&a.name);
+        add(&a.name, &[&a.artist], SuggestionKind::Album, &a.id);
     }
     for s in &app.library_songs {
-        add(&s.title);
+        add(
+            &s.title,
+            &[&s.artist, &s.album],
+            SuggestionKind::Song,
+            &s.id,
+        );
     }
     cands.sort_by(|a, b| {
         b.0.cmp(&a.0)
@@ -275,12 +360,12 @@ fn build_suggestions(app: &App, query: &str, limit: usize) -> Vec<String> {
     });
     let mut seen: Vec<String> = Vec::new();
     let mut out = Vec::new();
-    for (_, _, lower, text) in cands {
+    for (_, _, lower, suggestion) in cands {
         if lower.is_empty() || seen.iter().any(|s| s == &lower) {
             continue;
         }
         seen.push(lower);
-        out.push(text);
+        out.push(suggestion);
         if out.len() >= limit {
             break;
         }
@@ -288,64 +373,69 @@ fn build_suggestions(app: &App, query: &str, limit: usize) -> Vec<String> {
     out
 }
 
-fn suggestion_kind(app: &App, text: &str) -> &'static str {
-    let key = text.trim().to_lowercase();
-    if app
-        .library_artists
-        .iter()
-        .any(|a| a.name.trim().to_lowercase() == key)
-    {
-        i18n::t("Artist")
-    } else if app
-        .library_albums
-        .iter()
-        .any(|a| a.name.trim().to_lowercase() == key)
-    {
-        i18n::t("Album")
-    } else if app
-        .library_songs
-        .iter()
-        .any(|s| s.title.trim().to_lowercase() == key)
-    {
-        i18n::t("Song")
-    } else {
-        ""
-    }
-}
-
-fn apply_suggestion(app: &mut App, text: &str) {
-    let key = text.trim().to_lowercase();
-    if let Some(a) = app
-        .library_artists
-        .iter()
-        .find(|a| a.name.trim().to_lowercase() == key)
-        .cloned()
-    {
-        if !a.id.is_empty() {
-            app.open_artist_by_id(&a.id);
-        } else {
-            app.open_artist(a);
+fn apply_suggestion(app: &mut App, suggestion: &SearchSuggestion) {
+    match suggestion.kind {
+        SuggestionKind::Artist => {
+            let artist = app
+                .library_artists
+                .iter()
+                .find(|a| !suggestion.id.is_empty() && a.id == suggestion.id)
+                .or_else(|| {
+                    app.library_artists.iter().find(|a| {
+                        a.name.trim().eq_ignore_ascii_case(suggestion.text.trim())
+                    })
+                })
+                .cloned();
+            if let Some(mut a) = artist {
+                a.id = if a.id.is_empty() {
+                    suggestion.id.clone()
+                } else {
+                    a.id
+                };
+                if !a.id.is_empty() {
+                    app.open_artist_by_id(&a.id);
+                } else {
+                    app.open_artist(a);
+                }
+            }
         }
-        return;
-    }
-    if let Some(al) = app
-        .library_albums
-        .iter()
-        .find(|a| a.name.trim().to_lowercase() == key)
-        .cloned()
-    {
-        if !al.id.is_empty() {
-            app.open_album(al);
+        SuggestionKind::Album => {
+            let album = app
+                .library_albums
+                .iter()
+                .find(|a| !suggestion.id.is_empty() && a.id == suggestion.id)
+                .or_else(|| {
+                    app.library_albums.iter().find(|a| {
+                        a.name.trim().eq_ignore_ascii_case(suggestion.text.trim())
+                    })
+                })
+                .cloned();
+            if let Some(mut a) = album {
+                a.id = if a.id.is_empty() {
+                    suggestion.id.clone()
+                } else {
+                    a.id
+                };
+                if !a.id.is_empty() {
+                    app.open_album(a);
+                }
+            }
         }
-        return;
-    }
-    if let Some(s) = app
-        .library_songs
-        .iter()
-        .find(|s| s.title.trim().to_lowercase() == key)
-        .cloned()
-    {
-        app.play_list(&[s], 0, false);
+        SuggestionKind::Song => {
+            let song = app
+                .library_songs
+                .iter()
+                .find(|s| !suggestion.id.is_empty() && s.id == suggestion.id)
+                .or_else(|| {
+                    app.library_songs.iter().find(|s| {
+                        s.title.trim().eq_ignore_ascii_case(suggestion.text.trim())
+                    })
+                })
+                .cloned();
+            if let Some(s) = song {
+                app.play_list(&[s], 0, false);
+            }
+        }
     }
 }
 
@@ -454,12 +544,27 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     let search_id = Id::new("aura_sidebar_search_edit");
 
     const SUGGEST_ROW_H: f32 = 34.0;
+    const HISTORY_HEADER_H: f32 = 26.0;
+    let history_visible_now = app.ui.search_query.trim().is_empty()
+        && !app.ui.suggest_hidden
+        && !app.cfg.search_history.is_empty()
+        && ui.memory(|m| m.has_focus(search_id));
     let drop_rect_now = if !app.ui.suggestions.is_empty() && !app.ui.suggest_hidden {
         Some(Rect::from_min_size(
             Pos2::new(search_x, search_y + search_h + 4.0),
             Vec2::new(
                 search_w,
                 10.0 + app.ui.suggestions.len() as f32 * SUGGEST_ROW_H,
+            ),
+        ))
+    } else if history_visible_now {
+        Some(Rect::from_min_size(
+            Pos2::new(search_x, search_y + search_h + 4.0),
+            Vec2::new(
+                search_w,
+                HISTORY_HEADER_H
+                    + 10.0
+                    + app.cfg.search_history.len() as f32 * SUGGEST_ROW_H,
             ),
         ))
     } else {
@@ -616,6 +721,8 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         )
         .on_hover_cursor(CursorIcon::Text);
     if search_hit.clicked() {
+        app.ui.suggest_hidden = false;
+        app.ui.last_suggest_query.clear();
         ui.memory_mut(|m| m.request_focus(search_id));
     }
     let te = egui::TextEdit::singleline(&mut app.ui.search_query)
@@ -1025,7 +1132,7 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             let painter = ui.painter().with_clip_rect(rect);
             theme::dialog_panel(&painter, drop_rect, 12.0, &theme);
         }
-        let mut clicked_suggestion: Option<String> = None;
+        let mut clicked_suggestion: Option<SearchSuggestion> = None;
         for (i, sug) in suggestions.iter().enumerate() {
             let row_rect = Rect::from_min_max(
                 Pos2::new(drop_rect.left() + 5.0, drop_rect.top() + 5.0 + i as f32 * row_h),
@@ -1038,7 +1145,7 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             if ht > 0.001 {
                 theme::fill_rrect(ui.painter(), row_rect, 7.0, theme::hover_alpha(&theme, (0x0C as f32 * ht).round() as u8));
             }
-            let kind = suggestion_kind(app, sug);
+            let kind = i18n::t(sug.kind.label());
             let kind_w = (widgets::text_size(ui, kind, widgets::font(11.0)).x + 6.0).max(52.0);
             paint_text_row(
                 ui,
@@ -1046,7 +1153,7 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                     Pos2::new(row_rect.left() + 8.0, row_rect.top()),
                     Pos2::new(row_rect.right() - 9.0 - kind_w, row_rect.bottom()),
                 ),
-                sug,
+                &sug.text,
                 widgets::font(13.0),
                 13.0,
                 theme.text,
@@ -1079,6 +1186,147 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                 ui.memory_mut(|m| m.surrender_focus(search_id));
             }
             apply_suggestion(app, &sug);
+        }
+    }
+
+    // Recently searched queries, shown when the focused field is empty.
+    let history = app.cfg.search_history.clone();
+    let history_visible = app.ui.search_query.trim().is_empty()
+        && !app.ui.suggest_hidden
+        && !history.is_empty()
+        && ui.memory(|m| m.has_focus(search_id));
+    if history_visible {
+        let row_h = SUGGEST_ROW_H;
+        let drop_h = HISTORY_HEADER_H + 10.0 + history.len() as f32 * row_h;
+        let drop_rect = Rect::from_min_size(
+            Pos2::new(search_x, search_y + search_h + 4.0),
+            Vec2::new(search_w, drop_h),
+        );
+        {
+            let painter = ui.painter().with_clip_rect(rect);
+            theme::dialog_panel(&painter, drop_rect, 12.0, &theme);
+        }
+        let header_rect = Rect::from_min_max(
+            Pos2::new(drop_rect.left() + 14.0, drop_rect.top() + 5.0),
+            Pos2::new(drop_rect.right() - 14.0, drop_rect.top() + 5.0 + HISTORY_HEADER_H),
+        );
+        let clear_w = 46.0_f32;
+        let clear_rect = Rect::from_min_max(
+            Pos2::new(header_rect.right() - clear_w, header_rect.top()),
+            header_rect.right_bottom(),
+        );
+        paint_text_row(
+            ui,
+            Rect::from_min_max(
+                header_rect.min,
+                Pos2::new(clear_rect.left() - 4.0, header_rect.bottom()),
+            ),
+            i18n::t("Recently Searched"),
+            widgets::font(11.0),
+            11.0,
+            theme.muted,
+            Align::Min,
+            0.0,
+        );
+        let clear_resp = ui
+            .interact(clear_rect, Id::new("aura_search_history_clear"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        paint_text_row(
+            ui,
+            clear_rect,
+            i18n::t("Clear"),
+            widgets::font(11.0),
+            11.0,
+            if clear_resp.hovered() { theme.accent } else { theme.muted },
+            Align::Max,
+            0.0,
+        );
+        let mut clicked_history: Option<String> = None;
+        let mut removed_history: Option<String> = None;
+        for (i, entry) in history.iter().enumerate() {
+            let row_rect = Rect::from_min_max(
+                Pos2::new(
+                    drop_rect.left() + 5.0,
+                    drop_rect.top() + 5.0 + HISTORY_HEADER_H + i as f32 * row_h,
+                ),
+                Pos2::new(
+                    drop_rect.right() - 5.0,
+                    drop_rect.top() + 5.0 + HISTORY_HEADER_H + (i as f32 + 1.0) * row_h,
+                ),
+            );
+            let close_rect = Rect::from_center_size(
+                Pos2::new(row_rect.right() - 16.0, row_rect.center().y),
+                Vec2::splat(26.0),
+            );
+            let row_resp = ui
+                .interact(row_rect, Id::new(("aura_search_history_row", i)), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let close_resp = ui
+                .interact(close_rect, Id::new(("aura_search_history_close", i)), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let row_hover = row_resp.hovered() || close_resp.hovered();
+            let row_ht = theme::animate_hover(ui.ctx(), row_resp.id, row_hover);
+            if row_ht > 0.001 {
+                theme::fill_rrect(
+                    ui.painter(),
+                    row_rect,
+                    7.0,
+                    theme::hover_alpha(&theme, (0x0C as f32 * row_ht).round() as u8),
+                );
+            }
+            paint_text_row(
+                ui,
+                Rect::from_min_max(
+                    Pos2::new(row_rect.left() + 8.0, row_rect.top()),
+                    Pos2::new(close_rect.left() - 3.0, row_rect.bottom()),
+                ),
+                entry,
+                widgets::font(13.0),
+                13.0,
+                theme.text,
+                Align::Min,
+                0.0,
+            );
+            let close_ht = theme::animate_hover(
+                ui.ctx(),
+                close_resp.id,
+                close_resp.hovered() || close_resp.is_pointer_button_down_on(),
+            );
+            if close_ht > 0.001 {
+                theme::fill_rrect(
+                    ui.painter(),
+                    close_rect,
+                    7.0,
+                    theme::hover_alpha(&theme, (0x14 as f32 * close_ht).round() as u8),
+                );
+            }
+            widgets::paint_icon_centered(
+                ui,
+                &mut app.images,
+                close_rect,
+                "close",
+                12.0,
+                IconColor::Custom(if close_resp.hovered() {
+                    theme.text
+                } else {
+                    theme.muted
+                }),
+            );
+            if close_resp.clicked() {
+                removed_history = Some(entry.clone());
+            } else if row_resp.clicked() {
+                clicked_history = Some(entry.clone());
+            }
+        }
+        if clear_resp.clicked() {
+            app.clear_search_history();
+        } else if let Some(entry) = removed_history {
+            app.remove_search_history(&entry);
+        } else if let Some(entry) = clicked_history {
+            app.ui.suggest_hidden = true;
+            app.ui.suggestions.clear();
+            app.ui.last_suggest_query.clear();
+            app.start_search(&entry);
         }
     }
 }
@@ -3005,4 +3253,27 @@ pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key:
             app.seek_ms((t * 1000.0).round() as i64);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suggestions_match_combined_artist_title_and_album_queries() {
+        let song = "Игрушка";
+        let song_extras = ["whitek3d; litk3d", "Альбом"];
+        assert!(suggestion_match_score(song, &song_extras, "whitek3d игрушка") > 0);
+        assert!(suggestion_match_score(song, &song_extras, "игрушка whitek3d") > 0);
+        assert!(suggestion_match_score(song, &song_extras, "whitek3d iгрушка") == 0);
+        assert!(suggestion_match_score(song, &song_extras, "whitek3d missing") == 0);
+        assert_eq!(suggestion_match_score(song, &[], "игрушка"), 1000);
+        assert!(suggestion_match_score("whitek3d", &[], "whitek3d") > suggestion_match_score(song, &song_extras, "whitek3d"));
+
+        let album = "Random Access Memories";
+        let album_extras = ["Daft Punk"];
+        assert!(suggestion_match_score(album, &album_extras, "daft punk random access memories") > 0);
+        assert!(suggestion_match_score(album, &album_extras, "random access memories daft punk") > 0);
+        assert!(suggestion_match_score(album, &album_extras, "daft punk discovery") == 0);
+    }
 }

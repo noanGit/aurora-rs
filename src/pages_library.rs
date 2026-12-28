@@ -4226,14 +4226,119 @@ fn draw_search(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
         if q.is_empty() {
             let h = draw_page_header(ui, x, y, w, "Search", "", th);
             y += h + 14.0;
-            y += draw_empty_msg(
-                ui,
-                x,
-                y,
-                w,
-                "Type a query above and press Enter to search songs, albums and artists.",
-                th,
-            );
+            let history = app.cfg.search_history.clone();
+            if history.is_empty() {
+                y += draw_empty_msg(
+                    ui,
+                    x,
+                    y,
+                    w,
+                    "Type a query above and press Enter to search songs, albums and artists.",
+                    th,
+                );
+                return y - origin.y;
+            }
+            y += draw_section_title(ui, th, x, y, "Recently Searched");
+            y += 10.0;
+            let row_w = w.min(760.0).max(280.0);
+            let row_h = 46.0_f32;
+            let gap = 6.0_f32;
+            let mut action: Option<(bool, String)> = None;
+            {
+                let images = &mut app.images;
+                for (i, entry) in history.iter().enumerate() {
+                    let row_rect = Rect::from_min_size(pos2(x, y), vec2(row_w, row_h));
+                    let close_rect = Rect::from_center_size(
+                        pos2(row_rect.right() - 22.0, row_rect.center().y),
+                        Vec2::splat(32.0),
+                    );
+                    let mut clicked_row = false;
+                    let mut clicked_close = false;
+                    abs_ui(ui, row_rect, |ui| {
+                        let row_resp = ui
+                            .interact(
+                                row_rect,
+                                ui.id().with(("aura_search_page_history", i)),
+                                Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let close_resp = ui
+                            .interact(
+                                close_rect,
+                                ui.id().with(("aura_search_page_history_close", i)),
+                                Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let hovered = row_resp.hovered() || close_resp.hovered();
+                        let ht = theme::animate_hover(ui.ctx(), row_resp.id, hovered);
+                        if ht > 0.001 {
+                            theme::fill_rrect(
+                                ui.painter(),
+                                row_rect,
+                                8.0,
+                                theme::hover_alpha(th, (0x0E as f32 * ht).round() as u8),
+                            );
+                        }
+                        widgets::paint_text(
+                            ui,
+                            Rect::from_min_max(
+                                Pos2::new(row_rect.left() + 10.0, row_rect.top()),
+                                Pos2::new(close_rect.left() - 4.0, row_rect.bottom()),
+                            ),
+                            entry,
+                            widgets::font(15.0),
+                            th.text,
+                            Align2::LEFT_CENTER,
+                            true,
+                        );
+                        let close_ht = theme::animate_hover(
+                            ui.ctx(),
+                            close_resp.id,
+                            close_resp.hovered() || close_resp.is_pointer_button_down_on(),
+                        );
+                        if close_ht > 0.001 {
+                            theme::fill_rrect(
+                                ui.painter(),
+                                close_rect,
+                                8.0,
+                                theme::hover_alpha(th, (0x16 as f32 * close_ht).round() as u8),
+                            );
+                        }
+                        widgets::paint_icon_centered(
+                            ui,
+                            images,
+                            close_rect,
+                            "close",
+                            15.0,
+                            IconColor::Custom(if close_resp.hovered() {
+                                th.text
+                            } else {
+                                th.muted
+                            }),
+                        );
+                        if close_resp.clicked() {
+                            clicked_close = true;
+                        } else if row_resp.clicked() {
+                            clicked_row = true;
+                        }
+                    });
+                    if clicked_close {
+                        action = Some((true, entry.clone()));
+                        break;
+                    } else if clicked_row {
+                        action = Some((false, entry.clone()));
+                        break;
+                    }
+                    y += row_h + gap;
+                }
+            }
+            if let Some((remove, entry)) = action {
+                if remove {
+                    app.remove_search_history(&entry);
+                } else {
+                    app.start_search(&entry);
+                }
+            }
             return y - origin.y;
         }
         if state.loading {

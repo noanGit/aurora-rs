@@ -218,6 +218,30 @@ pub enum MenuTarget {
     Tuner,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SuggestionKind {
+    Artist,
+    Album,
+    Song,
+}
+
+impl SuggestionKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Artist => "Artist",
+            Self::Album => "Album",
+            Self::Song => "Song",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SearchSuggestion {
+    pub text: String,
+    pub kind: SuggestionKind,
+    pub id: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum NoteLevel {
     #[default]
@@ -305,7 +329,7 @@ pub struct UiState {
     pub np_alpha: f32,
     pub np_last_time: f64,
     pub search_query: String,
-    pub suggestions: Vec<String>,
+    pub suggestions: Vec<SearchSuggestion>,
     pub suggest_hidden: bool,
     pub last_suggest_query: String,
     pub selected_mix_id: String,

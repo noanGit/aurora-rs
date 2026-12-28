@@ -2548,6 +2548,20 @@ fn song_share_artist(song: &Song) -> String {
         .join("; ")
 }
 
+fn album_share_artist(album: &Album) -> String {
+    let artist = album.artist.trim();
+    if !artist.is_empty() {
+        return artist.to_string();
+    }
+    album
+        .artists_refs()
+        .iter()
+        .map(|a| a.name.trim())
+        .filter(|name| !name.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 fn copy_song_link(app: &mut App, song: &Song, ctx: &egui::Context) {
     let artist = song_share_artist(song);
     app.request_copy_song_link(ctx, song.title.trim(), &artist);
@@ -4177,60 +4191,87 @@ fn share_modal(
     screen: Rect,
     target: &MenuTarget,
 ) {
-    let (title, artist, query, include_universal, target_key, track_lookup) =
-        match target {
-            MenuTarget::ShareTrack(song) => {
-                let raw_title = song.title.trim().to_string();
-                let artist = song_share_artist(song);
-                let t = if raw_title.is_empty() {
-                    i18n::t("Unknown title").to_string()
-                } else {
-                    raw_title.clone()
-                };
-                (
-                    t,
-                    artist.clone(),
-                    String::new(),
-                    true,
-                    format!("song:{}", song.id),
-                    Some((raw_title, artist)),
-                )
-            }
-            MenuTarget::ShareAlbum(album) => {
-                let t = if album.name.trim().is_empty() {
-                    i18n::t("Unknown album").to_string()
-                } else {
-                    album.name.clone()
-                };
-                let a = album.artist.clone();
-                let q = format!("{} {}", t, a).trim().to_string();
-                (t, a, q, false, format!("album:{}", album.id), None)
-            }
-            MenuTarget::ShareArtist(artist) => {
-                let t = if artist.name.trim().is_empty() {
-                    i18n::t("Unknown artist").to_string()
-                } else {
-                    artist.name.clone()
-                };
-                let q = t.clone();
-                (t, String::new(), q, false, format!("artist:{}", artist.id), None)
-            }
-            _ => (
-                i18n::t("Unknown").to_string(),
+    let (title, artist, query, include_universal, target_key, lookup) = match target {
+        MenuTarget::ShareTrack(song) => {
+            let raw_title = song.title.trim().to_string();
+            let artist = song_share_artist(song);
+            let title = if raw_title.is_empty() {
+                i18n::t("Unknown title").to_string()
+            } else {
+                raw_title.clone()
+            };
+            (
+                title,
+                artist.clone(),
+                String::new(),
+                true,
+                format!("song:{}", song.id),
+                Some((crate::song_links::ShareKind::Song, raw_title, artist)),
+            )
+        }
+        MenuTarget::ShareAlbum(album) => {
+            let raw_title = album.name.trim().to_string();
+            let artist = album_share_artist(album);
+            let title = if raw_title.is_empty() {
+                i18n::t("Unknown album").to_string()
+            } else {
+                raw_title.clone()
+            };
+            let lookup = if raw_title.is_empty() {
+                None
+            } else {
+                Some((crate::song_links::ShareKind::Album, raw_title, artist.clone()))
+            };
+            (
+                title,
+                artist,
+                String::new(),
+                false,
+                format!("album:{}", album.id),
+                lookup,
+            )
+        }
+        MenuTarget::ShareArtist(artist) => {
+            let raw_title = artist.name.trim().to_string();
+            let title = if raw_title.is_empty() {
+                i18n::t("Unknown artist").to_string()
+            } else {
+                raw_title.clone()
+            };
+            let lookup = if raw_title.is_empty() {
+                None
+            } else {
+                Some((crate::song_links::ShareKind::Artist, raw_title, String::new()))
+            };
+            (
+                title,
                 String::new(),
                 String::new(),
                 false,
-                "unknown".to_string(),
-                None,
-            ),
-        };
-    let _ = (title, artist);
-    if let Some((lookup_title, lookup_artist)) = track_lookup.as_ref() {
-        app.request_share_links(ctx, lookup_title, lookup_artist);
+                format!("artist:{}", artist.id),
+                lookup,
+            )
+        }
+        _ => (
+            i18n::t("Unknown").to_string(),
+            String::new(),
+            String::new(),
+            false,
+            "unknown".to_string(),
+            None,
+        ),
+    };
+    let query = if query.is_empty() {
+        format!("{} {}", title, artist).trim().to_string()
+    } else {
+        query
+    };
+    if let Some((kind, lookup_title, lookup_artist)) = lookup.as_ref() {
+        app.request_share_links(ctx, *kind, lookup_title, lookup_artist);
     }
-    let cached_key = track_lookup
-        .as_ref()
-        .map(|(lookup_title, lookup_artist)| crate::song_links::cache_key(lookup_title, lookup_artist));
+    let cached_key = lookup.as_ref().map(|(kind, lookup_title, lookup_artist)| {
+        crate::song_links::cache_key(*kind, lookup_title, lookup_artist)
+    });
     let ph = if include_universal { 540.0 } else { 450.0 };
 
     modal_shell(
@@ -4279,7 +4320,13 @@ fn share_modal(
                     Pos2::new(panel.max.x, body_bottom),
                 );
                 let platforms = if let Some(key) = cached_key.as_ref() {
-                    app.share_links_cache.get(key).map(build_track_platforms)
+                    app.share_links_cache.get(key).map(|links| {
+                        let mut rows = build_track_platforms(links);
+                        if !include_universal {
+                            rows.retain(|p| p.key != "universal");
+                        }
+                        rows
+                    })
                 } else {
                     Some(build_share_platforms(&query))
                 };

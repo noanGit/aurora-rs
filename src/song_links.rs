@@ -27,13 +27,35 @@ pub struct ResolvedLinks {
     pub yandex: Option<PlatformLink>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShareKind {
+    Song,
+    Album,
+    Artist,
+}
+
+impl ShareKind {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Song => "song",
+            Self::Album => "album",
+            Self::Artist => "artist",
+        }
+    }
+}
+
 struct CatalogueMatch {
     url: String,
     track_id: i64,
 }
 
-pub fn cache_key(title: &str, artist: &str) -> String {
-    format!("{}|{}", title.trim().to_lowercase(), artist.trim().to_lowercase())
+pub fn cache_key(kind: ShareKind, title: &str, artist: &str) -> String {
+    format!(
+        "{}|{}|{}",
+        kind.prefix(),
+        title.trim().to_lowercase(),
+        artist.trim().to_lowercase()
+    )
 }
 
 fn system_country() -> String {
@@ -171,6 +193,200 @@ fn search_deezer(
     })
 }
 
+fn search_itunes_album(
+    client: &reqwest::blocking::Client,
+    album: &str,
+    artist: &str,
+    country: &str,
+) -> Option<CatalogueMatch> {
+    let search_query = format!("{} {}", primary_artist(artist), clean_title(album))
+        .trim()
+        .to_string();
+    let url = format!(
+        "https://itunes.apple.com/search?term={}&media=music&entity=album&country={}&limit=10",
+        encode_query(&search_query),
+        encode_query(country),
+    );
+    let response = client.get(&url).send().ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let payload: Value = response.json().ok()?;
+    let results = payload.get("results")?.as_array()?;
+    let target = clean_title(album);
+    let mut best: Option<(i32, bool, String, i64)> = None;
+    for item in results {
+        let artist_name = item.get("artistName").and_then(Value::as_str);
+        if !artist.trim().is_empty() && !artist_matches(artist_name, artist) {
+            continue;
+        }
+        let collection_name = item.get("collectionName").and_then(Value::as_str);
+        let score = title_score(collection_name, &target);
+        if score <= 0 {
+            continue;
+        }
+        let Some(collection_id) = item.get("collectionId").and_then(Value::as_i64) else { continue };
+        if collection_id == 0 { continue; }
+        let Some(view_url) = item.get("collectionViewUrl").and_then(Value::as_str) else { continue };
+        if view_url.trim().is_empty() { continue; }
+        let exact = is_exact_artist(artist_name, artist);
+        let replace = match &best {
+            None => true,
+            Some((best_score, best_exact, _, _)) => {
+                score > *best_score || (score == *best_score && exact && !*best_exact)
+            }
+        };
+        if replace {
+            best = Some((score, exact, clean_store_url(view_url), collection_id));
+        }
+    }
+    let (_, _, url, id) = best?;
+    Some(CatalogueMatch { url, track_id: id })
+}
+
+fn search_deezer_album_query(
+    client: &reqwest::blocking::Client,
+    album: &str,
+    artist: &str,
+    query: &str,
+) -> Option<CatalogueMatch> {
+    let url = format!(
+        "https://api.deezer.com/search/album?q={}&limit=5",
+        encode_query(query)
+    );
+    let response = client.get(&url).send().ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let payload: Value = response.json().ok()?;
+    let results = payload.get("data")?.as_array()?;
+    let target = clean_title(album);
+    let mut best: Option<(i32, bool, String, i64)> = None;
+    for item in results {
+        let artist_name = item.get("artist").and_then(|a| a.get("name")).and_then(Value::as_str);
+        if !artist.trim().is_empty() && !artist_matches(artist_name, artist) {
+            continue;
+        }
+        let title = item.get("title").and_then(Value::as_str);
+        let score = title_score(title, &target);
+        if score <= 0 {
+            continue;
+        }
+        let Some(album_id) = item.get("id").and_then(Value::as_i64) else { continue };
+        if album_id == 0 { continue; }
+        let Some(link) = item.get("link").and_then(Value::as_str) else { continue };
+        if link.trim().is_empty() { continue; }
+        let exact = is_exact_artist(artist_name, artist);
+        let replace = match &best {
+            None => true,
+            Some((best_score, best_exact, _, _)) => {
+                score > *best_score || (score == *best_score && exact && !*best_exact)
+            }
+        };
+        if replace {
+            best = Some((score, exact, link.to_string(), album_id));
+        }
+    }
+    let (_, _, url, id) = best?;
+    Some(CatalogueMatch { url, track_id: id })
+}
+
+fn search_deezer_album(
+    client: &reqwest::blocking::Client,
+    album: &str,
+    artist: &str,
+) -> Option<CatalogueMatch> {
+    let escaped_artist = primary_artist(artist).replace('"', "\\\"");
+    let escaped_album = clean_title(album).replace('"', "\\\"");
+    let structured = if escaped_artist.trim().is_empty() {
+        format!("album:\"{}\"", escaped_album)
+    } else {
+        format!("artist:\"{}\" album:\"{}\"", escaped_artist, escaped_album)
+    };
+    search_deezer_album_query(client, album, artist, &structured).or_else(|| {
+        let plain = format!("{} {}", primary_artist(artist), clean_title(album));
+        search_deezer_album_query(client, album, artist, plain.trim())
+    })
+}
+
+fn search_itunes_artist(
+    client: &reqwest::blocking::Client,
+    artist: &str,
+    country: &str,
+) -> Option<CatalogueMatch> {
+    let url = format!(
+        "https://itunes.apple.com/search?term={}&media=music&entity=musicArtist&country={}&limit=5",
+        encode_query(artist.trim()),
+        encode_query(country),
+    );
+    let response = client.get(&url).send().ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let payload: Value = response.json().ok()?;
+    let results = payload.get("results")?.as_array()?;
+    let target = fold(artist);
+    for item in results {
+        let Some(name) = item.get("artistName").and_then(Value::as_str) else { continue };
+        if fold(name) != target {
+            continue;
+        }
+        let Some(link) = item.get("artistLinkUrl").and_then(Value::as_str) else { continue };
+        if link.trim().is_empty() {
+            continue;
+        }
+        return Some(CatalogueMatch {
+            url: clean_store_url(link),
+            track_id: item.get("artistId").and_then(Value::as_i64).unwrap_or(0),
+        });
+    }
+    None
+}
+
+fn search_deezer_artist(
+    client: &reqwest::blocking::Client,
+    artist: &str,
+) -> Option<CatalogueMatch> {
+    let url = format!(
+        "https://api.deezer.com/search/artist?q={}&limit=5",
+        encode_query(artist.trim())
+    );
+    let response = client.get(&url).send().ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let payload: Value = response.json().ok()?;
+    let results = payload.get("data")?.as_array()?;
+    let target = fold(artist);
+    for item in results {
+        let Some(id) = item.get("id").and_then(Value::as_i64) else { continue };
+        if id == 0 { continue; }
+        let Some(link) = item.get("link").and_then(Value::as_str) else { continue };
+        if link.trim().is_empty() { continue; }
+        let Some(name) = item.get("name").and_then(Value::as_str) else { continue };
+        if fold(name) == target {
+            return Some(CatalogueMatch { url: link.to_string(), track_id: id });
+        }
+    }
+    None
+}
+
+fn fallback_links(title: &str, artist: &str) -> ResolvedLinks {
+    let search = |url: String| Some(PlatformLink { url, is_search: true });
+    ResolvedLinks {
+        page_url: None,
+        spotify: search(spotify_search_url(title, artist)),
+        apple_music: None,
+        youtube_music: search(youtube_music_search_url(title, artist)),
+        deezer: None,
+        yandex: search(yandex_search_url(title, artist)),
+    }
+}
+
+fn direct_link(hit: Option<CatalogueMatch>) -> Option<PlatformLink> {
+    hit.map(|h| PlatformLink { url: h.url, is_search: false })
+}
+
 pub fn fetch_links(title: &str, artist: &str) -> ResolvedLinks {
     let (apple, deezer) = if let Some(client) = http_client() {
         let country = system_country();
@@ -200,18 +416,79 @@ pub fn fetch_links(title: &str, artist: &str) -> ResolvedLinks {
         None
     };
 
-    let search = |url: String| Some(PlatformLink { url, is_search: true });
-    let direct = |hit: Option<CatalogueMatch>| {
-        hit.map(|h| PlatformLink { url: h.url, is_search: false })
-    };
-
     ResolvedLinks {
         page_url,
-        spotify: search(spotify_search_url(title, artist)),
-        apple_music: direct(apple),
-        youtube_music: search(youtube_music_search_url(title, artist)),
-        deezer: direct(deezer),
-        yandex: search(yandex_search_url(title, artist)),
+        apple_music: direct_link(apple),
+        deezer: direct_link(deezer),
+        ..fallback_links(title, artist)
+    }
+}
+
+pub fn fetch_album_links(album: &str, artist: &str) -> ResolvedLinks {
+    let album = album.trim();
+    if album.is_empty() {
+        return ResolvedLinks::default();
+    }
+    let (apple, deezer) = if let Some(client) = http_client() {
+        let country = system_country();
+        let album1 = album.to_string();
+        let artist1 = artist.to_string();
+        let album2 = album.to_string();
+        let artist2 = artist.to_string();
+        std::thread::scope(|scope| {
+            let c1 = client.clone();
+            let c2 = client.clone();
+            let apple = scope.spawn(move || search_itunes_album(&c1, &album1, &artist1, &country));
+            let deezer = scope.spawn(move || search_deezer_album(&c2, &album2, &artist2));
+            (
+                apple.join().unwrap_or(None),
+                deezer.join().unwrap_or(None),
+            )
+        })
+    } else {
+        (None, None)
+    };
+    ResolvedLinks {
+        apple_music: direct_link(apple),
+        deezer: direct_link(deezer),
+        ..fallback_links(album, artist)
+    }
+}
+
+pub fn fetch_artist_links(artist: &str) -> ResolvedLinks {
+    let artist = artist.trim();
+    if artist.is_empty() {
+        return ResolvedLinks::default();
+    }
+    let (apple, deezer) = if let Some(client) = http_client() {
+        let country = system_country();
+        let artist1 = artist.to_string();
+        let artist2 = artist.to_string();
+        std::thread::scope(|scope| {
+            let c1 = client.clone();
+            let c2 = client.clone();
+            let apple = scope.spawn(move || search_itunes_artist(&c1, &artist1, &country));
+            let deezer = scope.spawn(move || search_deezer_artist(&c2, &artist2));
+            (
+                apple.join().unwrap_or(None),
+                deezer.join().unwrap_or(None),
+            )
+        })
+    } else {
+        (None, None)
+    };
+    ResolvedLinks {
+        apple_music: direct_link(apple),
+        deezer: direct_link(deezer),
+        ..fallback_links("", artist)
+    }
+}
+
+pub fn fetch_for_kind(kind: ShareKind, title: &str, artist: &str) -> ResolvedLinks {
+    match kind {
+        ShareKind::Song => fetch_links(title, artist),
+        ShareKind::Album => fetch_album_links(title, artist),
+        ShareKind::Artist => fetch_artist_links(title),
     }
 }
 
@@ -661,6 +938,27 @@ mod tests {
         ] {
             assert!(url.contains("Chatterton"), "{url}");
         }
+    }
+
+
+    #[test]
+    fn cache_keys_include_the_share_kind() {
+        assert_eq!(
+            cache_key(ShareKind::Song, " Song ", "Artist"),
+            "song|song|artist"
+        );
+        assert_eq!(
+            cache_key(ShareKind::Album, "Album", "Artist"),
+            "album|album|artist"
+        );
+        assert_eq!(
+            cache_key(ShareKind::Artist, "Artist", ""),
+            "artist|artist|"
+        );
+        assert_ne!(
+            cache_key(ShareKind::Song, "Same", "Artist"),
+            cache_key(ShareKind::Album, "Same", "Artist")
+        );
     }
 
     #[test]

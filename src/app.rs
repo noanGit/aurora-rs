@@ -1088,6 +1088,28 @@ fn fetch_radar_releases(
     }
     Ok((releases, in_library))
 }
+pub const SEARCH_HISTORY_LIMIT: usize = 5;
+
+pub fn remember_search(history: &mut Vec<String>, query: &str) -> bool {
+    let q = query.trim();
+    if q.is_empty() {
+        return false;
+    }
+    let key = q.to_lowercase();
+    let before = history.clone();
+    history.retain(|entry| entry.trim().to_lowercase() != key);
+    history.insert(0, q.to_string());
+    history.truncate(SEARCH_HISTORY_LIMIT);
+    *history != before
+}
+
+pub fn forget_search(history: &mut Vec<String>, query: &str) -> bool {
+    let key = query.trim().to_lowercase();
+    let before = history.len();
+    history.retain(|entry| entry.trim().to_lowercase() != key);
+    history.len() != before
+}
+
 fn urlencode_query(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
@@ -1970,6 +1992,25 @@ impl App {
         });
     }
 
+    pub fn record_search_history(&mut self, query: &str) {
+        if remember_search(&mut self.cfg.search_history, query) {
+            self.persist_config();
+        }
+    }
+
+    pub fn remove_search_history(&mut self, query: &str) {
+        if forget_search(&mut self.cfg.search_history, query) {
+            self.persist_config();
+        }
+    }
+
+    pub fn clear_search_history(&mut self) {
+        if !self.cfg.search_history.is_empty() {
+            self.cfg.search_history.clear();
+            self.persist_config();
+        }
+    }
+
     pub fn start_search(&mut self, query: &str) {
         let q = query.trim().to_string();
         self.ui.search_query = q.clone();
@@ -1978,6 +2019,7 @@ impl App {
         self.search_seq += 1;
         let seq = self.search_seq;
         if q.is_empty() { self.search.result = SearchResult3::default(); self.search.loading = false; self.search.loaded = false; return; }
+        self.record_search_history(&q);
         let Some(client) = self.client.clone() else { self.search.error = i18n::t("not connected").into(); return; };
         let generation = self.connect_generation;
         self.search.loading = true; self.search.loaded = false; self.search.error.clear();
@@ -3829,8 +3871,14 @@ impl App {
         }
     }
 
-    pub fn request_share_links(&mut self, ctx: &egui::Context, title: &str, artist: &str) {
-        let key = crate::song_links::cache_key(title, artist);
+    pub fn request_share_links(
+        &mut self,
+        ctx: &egui::Context,
+        kind: crate::song_links::ShareKind,
+        title: &str,
+        artist: &str,
+    ) {
+        let key = crate::song_links::cache_key(kind, title, artist);
         if self.share_links_cache.contains_key(&key) || !self.share_links_loading.insert(key.clone()) {
             return;
         }
@@ -3842,7 +3890,7 @@ impl App {
         let spawned = std::thread::Builder::new()
             .name("aurora-share-links".into())
             .spawn(move || {
-                let links = crate::song_links::fetch_links(&title, &artist);
+                let links = crate::song_links::fetch_for_kind(kind, &title, &artist);
                 let _ = tx.send(BackendMsg::ShareLinksLoaded { key, links });
                 repaint_ctx.request_repaint();
             });
@@ -3855,7 +3903,7 @@ impl App {
             self.set_note_error(i18n::t("No link found for this song"));
             return;
         }
-        let key = crate::song_links::cache_key(title, artist);
+        let key = crate::song_links::cache_key(crate::song_links::ShareKind::Song, title, artist);
         if let Some(links) = self.share_links_cache.get(&key) {
             if let Some(url) = links.page_url.as_ref() {
                 ctx.copy_text(url.clone());
@@ -3866,7 +3914,7 @@ impl App {
             return;
         }
         self.pending_copy_share_key = Some(key);
-        self.request_share_links(ctx, title, artist);
+        self.request_share_links(ctx, crate::song_links::ShareKind::Song, title, artist);
     }
 
     pub fn regenerate_mixes(&mut self) {
@@ -5543,6 +5591,21 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_history_keeps_last_five_unique_queries_in_order() {
+        let mut history = Vec::new();
+        for q in ["one", "two", "three", "four", "five", "six"] {
+            assert!(remember_search(&mut history, q));
+        }
+        assert_eq!(history, vec!["six", "five", "four", "three", "two"]);
+        assert!(remember_search(&mut history, "  FIVE "));
+        assert_eq!(history, vec!["FIVE", "six", "four", "three", "two"]);
+        assert!(forget_search(&mut history, "four"));
+        assert_eq!(history, vec!["FIVE", "six", "three", "two"]);
+        assert!(!forget_search(&mut history, "missing"));
+        assert!(!remember_search(&mut history, "   "));
+    }
 
     #[test]
     fn shuffle_permutations_are_valid_random_and_respect_keep_first() {
