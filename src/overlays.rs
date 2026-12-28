@@ -3327,13 +3327,7 @@ fn text_input(
     let hint = i18n::t(hint);
     let focused = ui.ctx().memory(|m| m.has_focus(widget_id));
     let p = ui.painter().clone();
-    theme::gradient_rrect(
-        &p,
-        rect,
-        9.0,
-        Color32::from_rgba_unmultiplied(0x18, 0x17, 0x1D, 0xE0),
-        Color32::from_rgba_unmultiplied(0x10, 0x0F, 0x14, 0xE8),
-    );
+    theme::fill_rrect(&p, rect, 9.0, theme::surface_alpha(theme, 0x16));
     if focused {
         theme::stroke_rrect(
             &p,
@@ -3357,7 +3351,7 @@ fn text_input(
             .frame(egui::Frame::NONE)
             .margin(egui::Margin::ZERO)
             .vertical_align(Align::Center)
-            .hint_text(RichText::new(hint).color(theme.faint))
+            .hint_text(RichText::new(hint).color(theme.muted))
             .font(widgets::font(15.0))
             .text_color(theme.text);
         ui.add_sized(

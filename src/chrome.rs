@@ -853,6 +853,38 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
 // Top search field (centred over the page, in the title-bar row)
 // ---------------------------------------------------------------------------
 
+/// Lightweight translucent panel for the top-search suggestions/history
+/// dropdowns so the page underneath shows through.
+fn search_dropdown_panel(painter: &egui::Painter, r: Rect, radius: f32, theme: &Theme) {
+    if r.width() <= 0.0 || r.height() <= 0.0 {
+        return;
+    }
+    let cr = egui::CornerRadius::same(radius.clamp(0.0, 255.0) as u8);
+    // Soft two-pass shadow.
+    for i in (1..=2).rev() {
+        let off = 3.0 * i as f32;
+        let shadow_rect = Rect::from_min_max(
+            Pos2::new(r.min.x - off * 0.5, r.min.y + 1.0),
+            Pos2::new(r.max.x + off * 0.5, r.max.y + off),
+        );
+        let a = if theme.dark { 22u8 / i as u8 } else { 14u8 / i as u8 };
+        painter.add(Shape::rect_filled(
+            shadow_rect,
+            egui::CornerRadius::same((radius + off * 0.5).clamp(0.0, 255.0) as u8),
+            Color32::from_black_alpha(a),
+        ));
+    }
+    let fill_alpha = if theme.dark { 0x22 } else { 0x18 };
+    painter.rect_filled(r, cr, theme::surface_alpha(theme, fill_alpha));
+    let border_alpha = if theme.dark { 0x40 } else { 0x24 };
+    painter.add(Shape::rect_stroke(
+        r.shrink(0.5),
+        egui::CornerRadius::same((radius - 0.5).max(0.0).clamp(0.0, 255.0) as u8),
+        Stroke::new(1.0, theme::surface_alpha(theme, border_alpha)),
+        egui::StrokeKind::Inside,
+    ));
+}
+
 pub fn draw_top_search(app: &mut App, ui: &mut Ui, rect: Rect) {
     let theme = app.theme();
     if rect.width() < 120.0 || rect.height() < 60.0 {
@@ -1129,7 +1161,7 @@ pub fn draw_top_search(app: &mut App, ui: &mut Ui, rect: Rect) {
         );
         {
             let painter = ui.painter().with_clip_rect(rect.expand(20.0));
-            theme::dialog_panel(&painter, drop_rect, 14.0, &theme);
+            search_dropdown_panel(&painter, drop_rect, 14.0, &theme);
         }
         let mut clicked_suggestion: Option<SearchSuggestion> = None;
         for (i, sug) in suggestions.iter().enumerate() {
@@ -1208,7 +1240,7 @@ pub fn draw_top_search(app: &mut App, ui: &mut Ui, rect: Rect) {
         );
         {
             let painter = ui.painter().with_clip_rect(rect.expand(20.0));
-            theme::dialog_panel(&painter, drop_rect, 14.0, &theme);
+            search_dropdown_panel(&painter, drop_rect, 14.0, &theme);
         }
         let header_rect = Rect::from_min_max(
             Pos2::new(drop_rect.left() + 14.0, drop_rect.top() + 5.0),

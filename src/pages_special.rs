@@ -1020,13 +1020,7 @@ fn text_field(
     let hint = i18n::t(hint);
     let focused = ui.memory(|m| m.has_focus(id));
     let p = ui.painter().clone();
-    theme::gradient_rrect(
-        &p,
-        rect,
-        9.0,
-        Color32::from_rgba_unmultiplied(0x18, 0x17, 0x1D, 0xE0),
-        Color32::from_rgba_unmultiplied(0x10, 0x0F, 0x14, 0xE8),
-    );
+    theme::fill_rrect(&p, rect, 9.0, theme::surface_alpha(theme, 0x16));
     if focused {
         theme::stroke_rrect(
             &p,
@@ -1039,16 +1033,8 @@ fn text_field(
         theme::stroke_rrect(&p, rect.shrink(0.5), 9.0, 1.0, theme.glass_edge);
         theme::stroke_rrect(&p, rect.shrink(0.5), 9.0, 1.0, theme.glass_hi);
     }
-    let fg = if theme.dark {
-        theme.text
-    } else {
-        Color32::from_rgb(0xF2, 0xF2, 0xF4)
-    };
-    let hint_col = if theme.dark {
-        theme.faint
-    } else {
-        Color32::from_rgb(0x7C, 0x7C, 0x84)
-    };
+    let fg = theme.text;
+    let hint_col = theme.muted;
     let font = widgets::font(14.0);
     let row_h = ui.fonts_mut(|f| f.row_height(&font)).max(16.0);
     let inner = Rect::from_min_size(

@@ -317,17 +317,17 @@ pub fn draw_library_page(app: &mut App, ui: &mut Ui, rect: Rect) -> bool {
         Route::RecentlyPlayed => draw_album_collection_page(
             app, ui, rect, &th, sc, "Recently Played", "recently-played",
             app.home.recent.clone(), app.home.loading && !app.home.loaded,
-            app.home.error.clone(),
+            app.home.error.clone(), false,
         ),
         Route::FrequentlyPlayed => draw_album_collection_page(
             app, ui, rect, &th, sc, "Frequently Played", "frequently-played",
             app.home.frequent.clone(), app.home.loading && !app.home.loaded,
-            app.home.error.clone(),
+            app.home.error.clone(), false,
         ),
         Route::Random => draw_album_collection_page(
             app, ui, rect, &th, sc, "Random", "random",
-            app.home.random.clone(), app.home.loading && !app.home.loaded,
-            app.home.error.clone(),
+            app.home.random.clone(), app.home.loading,
+            app.home.error.clone(), true,
         ),
         Route::Genres => draw_genres_page(app, ui, rect, &th, sc),
         Route::Genre(name) => draw_genre_page(app, ui, rect, &th, sc, &name),
@@ -1122,22 +1122,17 @@ fn draw_pager(
             None,
         );
         let box_rect = Rect::from_min_size(pos2(ox + 40.0, oy), vec2(52.0, 34.0));
-        let (top, bot, border, hint_col) = if th.dark {
-            (
-                Color32::from_rgba_unmultiplied(0x18, 0x17, 0x1D, 0xE0),
-                Color32::from_rgba_unmultiplied(0x10, 0x0F, 0x14, 0xE8),
-                th.glass_edge,
-                th.faint,
-            )
+        let box_focused = focused_at_start;
+        let border = if box_focused {
+            theme::accent_alpha(th, 0xCC)
+        } else if th.dark {
+            th.glass_edge
         } else {
-            (
-                Color32::from_rgb(0xF2, 0xF2, 0xF5),
-                Color32::from_rgb(0xE2, 0xE2, 0xE8),
-                Color32::from_black_alpha(0x28),
-                th.muted,
-            )
+            Color32::from_black_alpha(0x28)
         };
-        theme::gradient_rrect(ui.painter(), box_rect, 9.0, top, bot);
+        let hint_col = if th.dark { th.faint } else { th.muted };
+        let fill_a = if box_focused { 0x1A } else { 0x12 };
+        theme::fill_rrect(ui.painter(), box_rect, 9.0, theme::surface_alpha(th, fill_a));
         theme::stroke_rrect(ui.painter(), box_rect.shrink(0.5), 9.0, 1.0, border);
         let edit_rect = Rect::from_min_size(
             pos2(box_rect.left() + 4.0, box_rect.top() + 2.0),
@@ -4580,6 +4575,7 @@ fn genre_songs_snapshot(ctx: &egui::Context, app: &App, genre: &str) -> Arc<Genr
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_album_collection_page(
     app: &mut App,
     ui: &mut Ui,
@@ -4591,15 +4587,41 @@ fn draw_album_collection_page(
     albums: Vec<Album>,
     loading: bool,
     error: String,
+    refresh: bool,
 ) {
     let scroll_key = format!("collection:{}", key);
     page_scroll_core(ui, app, rect, 92.0 * sc, &scroll_key, |app, ui, origin, w| {
         let x = origin.x;
         let mut y = origin.y;
         let subtitle = if albums.is_empty() { String::new() } else { albums_label(albums.len()) };
-        y += draw_page_header(ui, x, y, w, title, &subtitle, th);
+        if refresh {
+            let (header_h, refreshed) = page_header_action(
+                app,
+                ui,
+                th,
+                x,
+                y,
+                w,
+                title,
+                &subtitle,
+                &format!("collection:{}:refresh", key),
+                i18n::t("Refresh"),
+                Some("repeat"),
+                15.0,
+                15.0,
+                128.0,
+                38.0,
+                app.home.loading,
+            );
+            if refreshed {
+                app.load_home();
+            }
+            y += header_h;
+        } else {
+            y += draw_page_header(ui, x, y, w, title, &subtitle, th);
+        }
         y += 12.0;
-        if loading {
+        if loading && albums.is_empty() {
             return (y - origin.y) + draw_empty_msg(ui, x, y, w, "Loading albums...", th);
         }
         if !error.is_empty() {
@@ -4607,7 +4629,10 @@ fn draw_album_collection_page(
             if retry {
                 app.load_home();
             }
-            return (y - origin.y) + 66.0;
+            if albums.is_empty() {
+                return (y - origin.y) + 66.0;
+            }
+            y += 66.0 + 16.0;
         }
         if albums.is_empty() {
             return (y - origin.y) + draw_empty_msg(ui, x, y, w, "No albums found yet.", th);
@@ -6818,11 +6843,11 @@ fn made_list_body(
         "Made For You",
         "Built from what you've been listening to",
         "made:regenerate",
-        "Regenerate",
+        i18n::t("Regenerate"),
         Some("repeat"),
-        14.0,
-        14.0,
-        200.0,
+        15.0,
+        15.0,
+        128.0,
         38.0,
         false,
     );
@@ -6973,7 +6998,7 @@ fn mix_detail_view(app: &mut App, ui: &mut Ui, th: &Theme, origin: Pos2, w: f32,
             label: "Regenerate",
             icon: Some("repeat"),
             icon_size: 15.0,
-            w: 168.0,
+            w: 144.0,
             accent: false,
             flat: true,
             disabled: false,
