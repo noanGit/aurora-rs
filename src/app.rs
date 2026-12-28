@@ -100,8 +100,18 @@ fn cover_id_ref(song: &Song) -> &str {
     }
 }
 
+fn library_cache_key(server: &Server) -> String {
+    format!(
+        "{}\0{}\0{}",
+        server.id.trim(),
+        server.base_url(),
+        server.username.trim()
+    )
+}
+
 #[derive(serde::Serialize)]
 struct LibraryCacheRef<'a> {
+    server_key: &'a str,
     songs: &'a [Song],
     albums: &'a [Album],
 }
@@ -1619,13 +1629,7 @@ impl App {
         });
     }
 
-    fn library_cache_path(&self, server: &Server) -> PathBuf {
-        let key = format!(
-            "{}\0{}\0{}",
-            server.id.trim(),
-            server.base_url(),
-            server.username.trim()
-        );
+    fn library_cache_path_for_key(&self, key: &str) -> PathBuf {
         let hash = md5::compute(key.as_bytes());
         self.paths
             .data_dir
@@ -1633,15 +1637,21 @@ impl App {
     }
 
     fn save_library_cache(&self, snapshot: Arc<LibrarySnapshot>) {
-        let Some(server) = self.current_server() else { return; };
-        let path = self.library_cache_path(&server);
+        if snapshot.server_key.is_empty() { return; }
+        // Save to the cache path of the server that produced the snapshot,
+        // never to whichever server happens to be selected right now.
+        let path = self.library_cache_path_for_key(&snapshot.server_key);
         let _ = std::thread::Builder::new()
             .name("aurora-library-cache".into())
             .spawn(move || {
                 if let Some(parent) = path.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                let cache = LibraryCacheRef { songs: &snapshot.songs, albums: &snapshot.albums };
+                let cache = LibraryCacheRef {
+                    server_key: &snapshot.server_key,
+                    songs: &snapshot.songs,
+                    albums: &snapshot.albums,
+                };
                 let Ok(bytes) = serde_json::to_vec(&cache) else { return; };
                 let tmp = path.with_extension("json.tmp");
                 if std::fs::write(&tmp, &bytes).is_ok() {
@@ -1680,7 +1690,8 @@ impl App {
         self.mixes_job_seq = self.mixes_job_seq.wrapping_add(1);
         self.library_rev = self.library_rev.wrapping_add(1);
 
-        let cache_path = self.library_cache_path(&server);
+        let server_key = library_cache_key(&server);
+        let cache_path = self.library_cache_path_for_key(&server_key);
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             // Reuse the persisted library snapshot across restarts: the cached
@@ -1694,31 +1705,38 @@ impl App {
             let mut snapshot_albums: Vec<Album> = Vec::new();
             let mut first_error: Option<String> = None;
             if let Ok(bytes) = std::fs::read(&cache_path) {
-                if let Ok(cache) = serde_json::from_slice::<LibraryCache>(&bytes) {
-                    let LibraryCache { songs, albums } = cache;
-                    if !songs.is_empty() {
-                        incremental = true;
-                        known_album_counts = albums
-                            .iter()
-                            .filter(|a| !a.id.is_empty())
-                            .map(|a| (a.id.clone(), a.song_count))
-                            .collect();
-                        known_song_ids = songs
-                            .iter()
-                            .filter(|s| !s.id.is_empty())
-                            .map(|s| s.id.clone())
-                            .collect();
-                        // Clone here on the worker: one copy streams to the UI,
-                        // one stays in the immutable snapshot for mix generation
-                        // and cache serialization.
-                        let _ = tx.send(BackendMsg::LibraryCacheLoaded {
-                            seq,
-                            generation,
-                            songs: songs.clone(),
-                            albums: albums.clone(),
-                        });
-                        snapshot_songs = songs;
-                        snapshot_albums = albums;
+                match serde_json::from_slice::<LibraryCache>(&bytes) {
+                    Ok(cache) if cache.matches_server(&server_key) => {
+                        let LibraryCache { songs, albums, .. } = cache;
+                        if !songs.is_empty() {
+                            incremental = true;
+                            known_album_counts = albums
+                                .iter()
+                                .filter(|a| !a.id.is_empty())
+                                .map(|a| (a.id.clone(), a.song_count))
+                                .collect();
+                            known_song_ids = songs
+                                .iter()
+                                .filter(|s| !s.id.is_empty())
+                                .map(|s| s.id.clone())
+                                .collect();
+                            // Clone here on the worker: one copy streams to the UI,
+                            // one stays in the immutable snapshot for mix generation
+                            // and cache serialization.
+                            let _ = tx.send(BackendMsg::LibraryCacheLoaded {
+                                seq,
+                                generation,
+                                songs: songs.clone(),
+                                albums: albums.clone(),
+                            });
+                            snapshot_songs = songs;
+                            snapshot_albums = albums;
+                        }
+                    }
+                    _ => {
+                        // Legacy caches (no server binding) and caches from a
+                        // different server cannot be trusted; drop and rebuild.
+                        let _ = std::fs::remove_file(&cache_path);
                     }
                 }
             }
@@ -1804,14 +1822,19 @@ impl App {
                         }
                     }
                     let _ = tx.send(BackendMsg::LibraryDelta {
+                        seq,
                         generation,
                         songs: new_songs,
                         albums: updated_albums,
                     });
                 }
-                let _ = tx.send(BackendMsg::PrefetchAlbumsDone { generation });
-                let snapshot = Arc::new(LibrarySnapshot { songs: snapshot_songs, albums: snapshot_albums });
-                let _ = tx.send(BackendMsg::PrefetchSongsDone { generation, complete: true, snapshot, error: first_error });
+                let _ = tx.send(BackendMsg::PrefetchAlbumsDone { seq, generation });
+                let snapshot = Arc::new(LibrarySnapshot {
+                    server_key: server_key.clone(),
+                    songs: snapshot_songs,
+                    albums: snapshot_albums,
+                });
+                let _ = tx.send(BackendMsg::PrefetchSongsDone { seq, generation, complete: true, snapshot, error: first_error });
             } else {
                 let mut albums_complete = true;
                 let mut offset = 0;
@@ -1820,7 +1843,7 @@ impl App {
                         Ok(mut albums) => {
                             let n = albums.len();
                             snapshot_albums.extend(albums.iter().cloned());
-                            let _ = tx.send(BackendMsg::AlbumsPage { generation, albums: std::mem::take(&mut albums) });
+                            let _ = tx.send(BackendMsg::AlbumsPage { seq, generation, albums: std::mem::take(&mut albums) });
                             if n < 500 { break; }
                             offset += 500;
                         }
@@ -1831,7 +1854,7 @@ impl App {
                         }
                     }
                 }
-                let _ = tx.send(BackendMsg::PrefetchAlbumsDone { generation });
+                let _ = tx.send(BackendMsg::PrefetchAlbumsDone { seq, generation });
                 let mut songs_complete = true;
                 let mut offset = 0;
                 loop {
@@ -1839,7 +1862,7 @@ impl App {
                         Ok(mut res) => {
                             let n = res.songs.len();
                             snapshot_songs.extend(res.songs.iter().cloned());
-                            let _ = tx.send(BackendMsg::SongsPage { generation, songs: std::mem::take(&mut res.songs) });
+                            let _ = tx.send(BackendMsg::SongsPage { seq, generation, songs: std::mem::take(&mut res.songs) });
                             if n < 500 { break; }
                             offset += 500;
                         }
@@ -1850,8 +1873,13 @@ impl App {
                         }
                     }
                 }
-                let snapshot = Arc::new(LibrarySnapshot { songs: snapshot_songs, albums: snapshot_albums });
+                let snapshot = Arc::new(LibrarySnapshot {
+                    server_key: server_key.clone(),
+                    songs: snapshot_songs,
+                    albums: snapshot_albums,
+                });
                 let _ = tx.send(BackendMsg::PrefetchSongsDone {
+                    seq,
                     generation,
                     complete: albums_complete && songs_complete,
                     snapshot,
@@ -3977,11 +4005,13 @@ impl App {
                         }
                     }
                 }
-                BackendMsg::AlbumsPage { generation, mut albums } => {
-                    if generation == self.connect_generation { self.library_albums.append(&mut albums); }
+                BackendMsg::AlbumsPage { seq, generation, mut albums } => {
+                    if generation == self.connect_generation && seq == self.prefetch_seq {
+                        self.library_albums.append(&mut albums);
+                    }
                 }
-                BackendMsg::LibraryDelta { generation, songs, albums } => {
-                    if generation == self.connect_generation {
+                BackendMsg::LibraryDelta { seq, generation, songs, albums } => {
+                    if generation == self.connect_generation && seq == self.prefetch_seq {
                         for album in albums {
                             if !album.id.is_empty() {
                                 if let Some(existing) = self.library_albums.iter_mut().find(|a| a.id == album.id) {
@@ -4000,17 +4030,22 @@ impl App {
                         self.library_rev = self.library_rev.wrapping_add(1);
                     }
                 }
-                BackendMsg::PrefetchAlbumsDone { generation } => {
-                    if generation == self.connect_generation { self.albums_loaded = true; }
+                BackendMsg::PrefetchAlbumsDone { seq, generation } => {
+                    if generation == self.connect_generation && seq == self.prefetch_seq {
+                        self.albums_loaded = true;
+                    }
                 }
-                BackendMsg::SongsPage { generation, mut songs } => {
-                    if generation == self.connect_generation {
+                BackendMsg::SongsPage { seq, generation, mut songs } => {
+                    if generation == self.connect_generation && seq == self.prefetch_seq {
                         self.library_songs.append(&mut songs);
                         self.library_rev = self.library_rev.wrapping_add(1);
                     }
                 }
-                BackendMsg::PrefetchSongsDone { generation, complete, snapshot, error } => {
-                    if generation == self.connect_generation {
+                BackendMsg::PrefetchSongsDone { seq, generation, complete, snapshot, error } => {
+                    let same_server = self
+                        .current_server()
+                        .is_some_and(|server| snapshot.server_key == library_cache_key(&server));
+                    if generation == self.connect_generation && seq == self.prefetch_seq && same_server {
                         self.songs_loaded = true;
                         self.library_snapshot = Some(snapshot.clone());
                         self.mixes_loading = false;
@@ -5253,6 +5288,32 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_cache_key_is_scoped_per_server() {
+        let a = Server {
+            id: "a".into(),
+            url: "https://one.example".into(),
+            username: "listener".into(),
+            ..Default::default()
+        };
+        let b = Server {
+            id: "b".into(),
+            url: "https://two.example".into(),
+            username: "listener".into(),
+            ..Default::default()
+        };
+        assert_ne!(library_cache_key(&a), library_cache_key(&b));
+        assert_eq!(library_cache_key(&a), library_cache_key(&a.clone()));
+        let same_endpoint_other_user = Server {
+            username: "other".into(),
+            ..a.clone()
+        };
+        assert_ne!(
+            library_cache_key(&a),
+            library_cache_key(&same_endpoint_other_user)
+        );
+    }
 
     #[test]
     fn classifies_connection_errors_for_actionable_messages() {

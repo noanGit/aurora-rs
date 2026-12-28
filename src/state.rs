@@ -67,8 +67,18 @@ pub struct ShelfScrollState {
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct LibraryCache {
+    /// Identity of the server this snapshot came from. Older cache files did
+    /// not store it, so they are ignored and rebuilt from scratch instead of
+    /// risking tracks from another server leaking into the library.
+    #[serde(default)] pub server_key: String,
     #[serde(default)] pub songs: Vec<Song>,
     #[serde(default)] pub albums: Vec<Album>,
+}
+
+impl LibraryCache {
+    pub fn matches_server(&self, server_key: &str) -> bool {
+        !self.server_key.is_empty() && self.server_key == server_key
+    }
 }
 
 /// Shared, immutable library snapshot built and owned off the UI thread. Used
@@ -76,6 +86,7 @@ pub struct LibraryCache {
 /// full library on the UI thread.
 #[derive(Clone, Debug, Default)]
 pub struct LibrarySnapshot {
+    pub server_key: String,
     pub songs: Vec<Song>,
     pub albums: Vec<Album>,
 }
@@ -386,11 +397,11 @@ pub enum BackendMsg {
     StarredRefreshed { seq: u64, rev: u64, result: Result<Starred2, String> },
     ArtistsLoaded { generation: u64, artists: Vec<Artist> },
     PlaylistsLoaded { generation: u64, result: Result<Vec<Playlist>, String> },
-    AlbumsPage { generation: u64, albums: Vec<Album> },
-    SongsPage { generation: u64, songs: Vec<Song> },
-    LibraryDelta { generation: u64, songs: Vec<Song>, albums: Vec<Album> },
-    PrefetchAlbumsDone { generation: u64 },
-    PrefetchSongsDone { generation: u64, complete: bool, snapshot: Arc<LibrarySnapshot>, error: Option<String> },
+    AlbumsPage { seq: u64, generation: u64, albums: Vec<Album> },
+    SongsPage { seq: u64, generation: u64, songs: Vec<Song> },
+    LibraryDelta { seq: u64, generation: u64, songs: Vec<Song>, albums: Vec<Album> },
+    PrefetchAlbumsDone { seq: u64, generation: u64 },
+    PrefetchSongsDone { seq: u64, generation: u64, complete: bool, snapshot: Arc<LibrarySnapshot>, error: Option<String> },
     MixesGenerated { seq: u64, nonce: u64, mixes: Vec<Mix> },
     SearchDone { seq: u64, generation: u64, query: String, result: Result<SearchResult3, String> },
     DetailAlbum { generation: u64, id: String, result: Result<AlbumWithSongs, String> },
@@ -748,6 +759,20 @@ fn local_hour() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_cache_requires_matching_server_key() {
+        let legacy: LibraryCache = serde_json::from_str(r#"{"songs":[],"albums":[]}"#).unwrap();
+        assert!(!legacy.matches_server("server-a"));
+        let cache = LibraryCache {
+            server_key: "server-a".into(),
+            ..Default::default()
+        };
+        let encoded = serde_json::to_vec(&cache).unwrap();
+        let decoded: LibraryCache = serde_json::from_slice(&encoded).unwrap();
+        assert!(decoded.matches_server("server-a"));
+        assert!(!decoded.matches_server("server-b"));
+    }
 
     #[test]
     fn typed_notes_carry_level_and_scope() {
