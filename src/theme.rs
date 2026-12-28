@@ -233,13 +233,9 @@ pub fn apply_style(ctx: &egui::Context, theme: &Theme) {
     visuals.widgets.active.bg_fill = with_alpha(theme.text, 0x28);
     visuals.selection.bg_fill = with_alpha(theme.accent, 0x66);
     visuals.selection.stroke = Stroke::new(1.0, theme.accent);
-    // Match egui's mode-specific coverage curves: dark mode uses the sharper
-    // 2c-c^2 curve so white-on-dark glyph edges do not look mushy.
-    visuals.text_alpha_from_coverage = if theme.dark {
-        egui::epaint::AlphaFromCoverage::TwoCoverageMinusCoverageSq
-    } else {
-        egui::epaint::AlphaFromCoverage::Linear
-    };
+    // Linear coverage in both modes. egui's sharper dark-mode curve (2c-c^2)
+    // hardens glyph edges, which looks jagged on unhinted text at 1x scale.
+    visuals.text_alpha_from_coverage = egui::epaint::AlphaFromCoverage::Linear;
     visuals.window_corner_radius = CornerRadius::same(12);
     visuals.window_stroke = Stroke::new(1.0, theme.glass_edge);
     ctx.set_visuals(visuals);
