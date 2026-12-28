@@ -2740,6 +2740,61 @@ fn pane_library(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
     });
     vspace(ui, 14.0);
 
+    card(ui, theme, Some("Sidebar Tabs"), |ui| {
+        let hidden = app.cfg.sidebar_hidden.clone();
+        for (label, _icon, route, section) in crate::chrome::NAV_ITEMS.iter() {
+            let Some(route) = route else { continue };
+            if *section {
+                continue;
+            }
+            let key = route.key();
+            let visible = !hidden.iter().any(|k| k == &key);
+            if toggle_row(ui, label, "", visible, theme) {
+                if visible {
+                    if !app.cfg.sidebar_hidden.contains(&key) {
+                        app.cfg.sidebar_hidden.push(key);
+                    }
+                } else {
+                    app.cfg.sidebar_hidden.retain(|k| k != &key);
+                }
+                dirty = true;
+            }
+        }
+        note_block(
+            ui,
+            "Choose which tabs appear in the left sidebar.",
+            theme.muted,
+            12.0,
+        );
+        let w = ui.available_width().max(140.0);
+        let (_, ar) = ui.allocate_space(Vec2::new(w, 36.0));
+        let reset_r = Rect::from_min_size(
+            ar.min,
+            Vec2::new(auto_button_w("Show All", false), 36.0),
+        );
+        if button_at(
+            ui,
+            reset_r,
+            "library:sidebar:show_all",
+            "Show All",
+            None,
+            BtnKind::Flat,
+            true,
+            &mut app.images,
+            theme,
+        ) {
+            app.cfg.sidebar_hidden.clear();
+            dirty = true;
+        }
+        note_block(
+            ui,
+            "Settings and the server picker always stay available.",
+            theme.muted,
+            12.0,
+        );
+    });
+    vspace(ui, 14.0);
+
     let lastfm_configured = !app.cfg.lastfm_username.trim().is_empty()
         && app
             .secrets

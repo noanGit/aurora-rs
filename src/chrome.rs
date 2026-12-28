@@ -443,7 +443,7 @@ fn apply_suggestion(app: &mut App, suggestion: &SearchSuggestion) {
 // Sidebar
 // ---------------------------------------------------------------------------
 
-const NAV_ITEMS: [(&str, &str, Option<Route>, bool); 15] = [
+pub(crate) const NAV_ITEMS: [(&str, &str, Option<Route>, bool); 15] = [
     ("Home", "home", Some(Route::Home), false),
     ("Made For You", "sparkle", Some(Route::Made), false),
     ("Radar", "radar", Some(Route::Radar), false),
@@ -461,12 +461,33 @@ const NAV_ITEMS: [(&str, &str, Option<Route>, bool); 15] = [
     ("Downloads", "download", Some(Route::Downloads), false),
 ];
 
-fn nav_total_height() -> f32 {
+fn nav_route_hidden(hidden: &[String], route: &Route) -> bool {
+    let key = route.key();
+    hidden.iter().any(|k| k == &key)
+}
+
+/// A section heading is only shown when at least one navigation item below it
+/// is still visible.
+fn nav_section_has_visible_items(hidden: &[String], section_idx: usize) -> bool {
+    NAV_ITEMS
+        .iter()
+        .skip(section_idx + 1)
+        .any(|(_, _, route, section)| {
+            !*section && route.as_ref().is_some_and(|r| !nav_route_hidden(hidden, r))
+        })
+}
+
+fn nav_total_height(hidden: &[String]) -> f32 {
     let mut h = 2.0_f32;
-    for (_, _, route, section) in NAV_ITEMS.iter() {
+    for (idx, (_, _, route, section)) in NAV_ITEMS.iter().enumerate() {
         if *section || route.is_none() {
-            h += 30.0 + 2.0;
-        } else {
+            if nav_section_has_visible_items(hidden, idx) {
+                h += 30.0 + 2.0;
+            }
+        } else if let Some(route) = route {
+            if nav_route_hidden(hidden, route) {
+                continue;
+            }
             h += 36.0 + 2.0;
         }
     }
@@ -572,7 +593,8 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     } else {
         displayed_route.section().to_string()
     };
-    let total_nav_h = nav_total_height();
+    let hidden_nav = app.cfg.sidebar_hidden.clone();
+    let total_nav_h = nav_total_height(&hidden_nav);
     let nav_scroll_id = Id::new("aura_sidebar_nav_scroll_offset");
     let nav_scroll_off = ui
         .data(|d| d.get_temp::<f32>(nav_scroll_id))
@@ -587,8 +609,11 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                 let origin = ui.max_rect().min;
                 ui.set_height(total_nav_h);
                 let mut y = 2.0_f32;
-                for (label, icon, route, section) in NAV_ITEMS.iter() {
+                for (idx, (label, icon, route, section)) in NAV_ITEMS.iter().enumerate() {
                     if *section || route.is_none() {
+                        if !nav_section_has_visible_items(&hidden_nav, idx) {
+                            continue;
+                        }
                         paint_text_row(
                             ui,
                             Rect::from_min_size(
@@ -606,6 +631,9 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                         continue;
                     }
                     let Some(route) = route else { continue };
+                    if nav_route_hidden(&hidden_nav, route) {
+                        continue;
+                    }
                     let row_rect = Rect::from_min_max(
                         Pos2::new(nav_area.left() + 8.0, origin.y + y),
                         Pos2::new(nav_area.right() - 8.0, origin.y + y + 36.0),

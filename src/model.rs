@@ -149,6 +149,8 @@ pub struct Config {
     #[serde(default)] pub home_custom_title: String,
     #[serde(default = "yes")] pub show_stats_on_home: bool,
     #[serde(default = "home_order")] pub home_section_order: Vec<String>,
+    /// Route keys of sidebar navigation tabs hidden by the user.
+    #[serde(default)] pub sidebar_hidden: Vec<String>,
     #[serde(default)] pub selected_music_folder_ids: Vec<i32>,
     #[serde(default = "large")] pub cover_size: String,
     #[serde(default)] pub mix_preferences: MixPreferences,
@@ -279,7 +281,7 @@ impl Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            current_server: String::new(), servers: vec![], volume: 1.0, accent: default_accent(), appearance: dark(), motion: standard(), startup_animation_enabled: true, language: crate::i18n::normalize_language_setting("").to_string(), stream_quality: lossless(), max_bitrate: normalize_stream_quality("lossless").1, shuffle: false, repeat: off(), fade_ms: 50, crossfade: false, crossfade_sec: 3, preload_tracks: preload_tracks(), output_sample_rate: 0, output_buffer_ms: output_buffer(), last_queue: vec![], last_queue_original: vec![], last_track: 0, search_history: vec![], replay_gain: false, scrobble_enabled: true, scrobble_threshold: 0.5, beta_karaoke_lyrics: true, translate_lyrics: false, lyrics_offset: 0.0, download_quality: high(), offline_mode: false, cache_enabled: true, cache_max_size_mb: 2048, beta_features_enabled: false, debug_overlay_enabled: false, external_service_url: ext_url(), external_service_port: 5030, slskd_username: slskd(), lastfm_username: String::new(), listenbrainz_username: String::new(), wrapped_show_on_home: false, radar_enabled: true, home_title_style: server_style(), home_custom_title: String::new(), show_stats_on_home: true, home_section_order: home_order(), selected_music_folder_ids: vec![], cover_size: large(), mix_preferences: MixPreferences::default(), lyrics_server_enabled: false, lyrics_server_address: String::new(), lyrics_server_user: String::new(), discord_enabled: true, discord_rpc_enabled: true, discord_client_id: String::new(), eq_preset: eq_default(), eq_custom_bands: eq_bands(), window_width: 1440, window_height: 900, window_mode: windowed(), window_x: None, window_y: None, zoom_factor: 1.0, mac_titlebar: false, pitch_algorithm: repitch(),
+            current_server: String::new(), servers: vec![], volume: 1.0, accent: default_accent(), appearance: dark(), motion: standard(), startup_animation_enabled: true, language: crate::i18n::normalize_language_setting("").to_string(), stream_quality: lossless(), max_bitrate: normalize_stream_quality("lossless").1, shuffle: false, repeat: off(), fade_ms: 50, crossfade: false, crossfade_sec: 3, preload_tracks: preload_tracks(), output_sample_rate: 0, output_buffer_ms: output_buffer(), last_queue: vec![], last_queue_original: vec![], last_track: 0, search_history: vec![], replay_gain: false, scrobble_enabled: true, scrobble_threshold: 0.5, beta_karaoke_lyrics: true, translate_lyrics: false, lyrics_offset: 0.0, download_quality: high(), offline_mode: false, cache_enabled: true, cache_max_size_mb: 2048, beta_features_enabled: false, debug_overlay_enabled: false, external_service_url: ext_url(), external_service_port: 5030, slskd_username: slskd(), lastfm_username: String::new(), listenbrainz_username: String::new(), wrapped_show_on_home: false, radar_enabled: true, home_title_style: server_style(), home_custom_title: String::new(), show_stats_on_home: true, home_section_order: home_order(), sidebar_hidden: vec![], selected_music_folder_ids: vec![], cover_size: large(), mix_preferences: MixPreferences::default(), lyrics_server_enabled: false, lyrics_server_address: String::new(), lyrics_server_user: String::new(), discord_enabled: true, discord_rpc_enabled: true, discord_client_id: String::new(), eq_preset: eq_default(), eq_custom_bands: eq_bands(), window_width: 1440, window_height: 900, window_mode: windowed(), window_x: None, window_y: None, zoom_factor: 1.0, mac_titlebar: false, pitch_algorithm: repitch(),
         }
     }
 }
@@ -753,6 +755,18 @@ mod tests {
     fn default_config_language_is_canonical() {
         assert_eq!(Config::default().language, "system");
         assert!(Config::default().discord_rpc_enabled);
+    }
+
+    #[test]
+    fn sidebar_hidden_defaults_empty_and_roundtrips() {
+        assert!(Config::default().sidebar_hidden.is_empty());
+        let legacy: Config = serde_json::from_str("{}").expect("legacy config without field");
+        assert!(legacy.sidebar_hidden.is_empty());
+        let mut cfg = Config::default();
+        cfg.sidebar_hidden = vec!["songs".into(), "downloads".into()];
+        let raw = serde_json::to_string(&cfg).unwrap();
+        let restored: Config = serde_json::from_str(&raw).unwrap();
+        assert_eq!(restored.sidebar_hidden, cfg.sidebar_hidden);
     }
 
     #[test]
