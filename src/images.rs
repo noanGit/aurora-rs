@@ -16,8 +16,12 @@ use crate::model::{cover_file_name, Paths};
 const IMAGE_WORKERS: usize = 3;
 /// Maximum queued jobs; callers retry on a later frame when the queue is full.
 const MAX_IMAGE_JOBS: usize = 96;
-/// Bounded texture cache for covers and remote images.
-const COVER_CACHE_LIMIT: usize = 128;
+/// Bounded texture cache for covers and remote images: at most this many
+/// renditions, and at most this much texture memory.
+const COVER_CACHE_LIMIT: usize = 512;
+const COVER_CACHE_BYTES: usize = 256 * 1024 * 1024;
+/// Sizes covers are requested from the server and stored on disk in.
+const COVER_DISK_SIZES: [i32; 4] = [72, 168, 640, 1024];
 /// Stale failed keys are pruned and the map itself is capped.
 const FAILED_CACHE_LIMIT: usize = 512;
 const FAILED_TTL: Duration = Duration::from_secs(120);
@@ -41,13 +45,32 @@ const IMAGE_RETRY_MAX: Duration = Duration::from_secs(2);
 /// display size from the server yields a hard, visibly compressed JPEG near
 /// 1:1, while area-averaging a larger source removes those artifacts.
 fn canonical_cover_size(display_px: i32) -> i32 {
-    let disk = display_px.clamp(48, 1024);
-    match disk {
-        0..=90 => 72,
-        91..=180 => 168,
-        181..=400 => 640,
-        _ => 1024,
-    }
+    // Leave the resampler about 1.5x the drawn size to work with.
+    let wanted = display_px.saturating_mul(3) / 2;
+    COVER_DISK_SIZES.into_iter().find(|&size| size >= wanted).unwrap_or(1024)
+}
+
+/// A cover that is already on disk in at least `wanted` pixels, smallest first.
+fn cover_on_disk(dir: &Path, cover_id: &str, wanted: i32) -> Option<PathBuf> {
+    COVER_DISK_SIZES
+        .into_iter()
+        .filter(|&size| size >= wanted)
+        .map(|size| dir.join(cover_file_name(cover_id, size)))
+        .find(|path| is_non_empty_file(path))
+}
+
+/// The largest smaller cover on disk, for when the wanted one is unavailable.
+fn smaller_cover_on_disk(dir: &Path, cover_id: &str, wanted: i32) -> Option<(PathBuf, i32)> {
+    COVER_DISK_SIZES
+        .into_iter()
+        .rev()
+        .filter(|&size| size < wanted)
+        .map(|size| (dir.join(cover_file_name(cover_id, size)), size))
+        .find(|(path, _)| is_non_empty_file(path))
+}
+
+fn is_non_empty_file(path: &Path) -> bool {
+    std::fs::metadata(path).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
 }
 
 /// High-quality CPU downscale before uploading the texture. Letting the GPU
@@ -78,52 +101,61 @@ fn prepare_cover_texture(img: image::DynamicImage, target_px: i32) -> image::Rgb
 
 type CoverKey = String;
 
-/// One texture per cover/URL identity. Smaller requests reuse a larger
-/// texture via GPU sampling; a later larger request upgrades it in place.
-struct CachedCover {
-    handle: TextureHandle,
-    px: i32,
-}
-
-/// Small insertion/access-ordered bounded map. Used to keep decoded cover and
-/// remote textures from growing without bound over long sessions.
+/// Small access-ordered map, bounded by entry count and by total cost (bytes).
+/// Used to keep decoded cover and remote textures from growing without bound
+/// over long sessions.
 struct LruMap<K: Eq + std::hash::Hash + Clone, V> {
-    map: HashMap<K, (V, u64)>,
+    map: HashMap<K, LruEntry<V>>,
     tick: u64,
     cap: usize,
+    cost: usize,
+    max_cost: usize,
+}
+
+struct LruEntry<V> {
+    value: V,
+    last_used: u64,
+    cost: usize,
 }
 
 impl<K: Eq + std::hash::Hash + Clone, V> LruMap<K, V> {
-    fn new(cap: usize) -> Self {
-        Self { map: HashMap::new(), tick: 0, cap: cap.max(1) }
+    fn new(cap: usize, max_cost: usize) -> Self {
+        Self { map: HashMap::new(), tick: 0, cap: cap.max(1), cost: 0, max_cost }
     }
 
     fn get(&mut self, key: &K) -> Option<&V> {
         self.tick = self.tick.wrapping_add(1);
-        let tick = self.tick;
-        let (value, last) = self.map.get_mut(key)?;
-        *last = tick;
-        Some(value)
+        let entry = self.map.get_mut(key)?;
+        entry.last_used = self.tick;
+        Some(&entry.value)
     }
 
-    fn insert(&mut self, key: K, value: V) {
+    fn insert(&mut self, key: K, value: V, cost: usize) {
         self.tick = self.tick.wrapping_add(1);
-        self.map.insert(key, (value, self.tick));
-        while self.map.len() > self.cap {
+        let entry = LruEntry { value, last_used: self.tick, cost };
+        self.cost += cost;
+        if let Some(old) = self.map.insert(key, entry) {
+            self.cost -= old.cost;
+        }
+        // The newest entry always stays, even if it is over budget by itself.
+        while self.map.len() > 1 && (self.map.len() > self.cap || self.cost > self.max_cost) {
             let oldest = self
                 .map
                 .iter()
-                .min_by_key(|(_, (_, tick))| *tick)
+                .min_by_key(|(_, entry)| entry.last_used)
                 .map(|(key, _)| key.clone());
-            match oldest {
-                Some(key) => { self.map.remove(&key); }
-                None => break,
-            }
+            let Some(old) = oldest.and_then(|key| self.map.remove(&key)) else { break };
+            self.cost -= old.cost;
         }
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &K> {
+        self.map.keys()
     }
 
     fn clear(&mut self) {
         self.map.clear();
+        self.cost = 0;
     }
 
     #[cfg(test)]
@@ -132,8 +164,15 @@ impl<K: Eq + std::hash::Hash + Clone, V> LruMap<K, V> {
     }
 }
 
+/// Of the cached sizes, the one that looks best drawn at `wanted` pixels: the
+/// next larger one, or else the largest.
+fn nearest_size(sizes: impl Iterator<Item = i32>, wanted: i32) -> Option<i32> {
+    sizes.min_by_key(|&px| if px >= wanted { (0, px) } else { (1, -px) })
+}
+
 enum ImgMsg {
-    Loaded { epoch: u64, key: CoverKey, px: i32, image: ColorImage },
+    /// `fallback` marks a stand-in smaller than what was asked for.
+    Loaded { epoch: u64, key: CoverKey, px: i32, image: ColorImage, fallback: bool },
     Failed { epoch: u64, key: CoverKey },
 }
 
@@ -150,7 +189,7 @@ enum ImgJob {
         cover_id: String,
         disk_size: i32,
         display_px: i32,
-        path: PathBuf,
+        dir: PathBuf,
         client: Option<Arc<SubsonicClient>>,
         ctx: egui::Context,
     },
@@ -342,43 +381,52 @@ fn decode_file_message(
             let rgba = prepare_cover_texture(img, display_px);
             let (w, h) = rgba.dimensions();
             let image = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
-            ImgMsg::Loaded { epoch, key, px: display_px, image }
+            ImgMsg::Loaded { epoch, key, px: display_px, image, fallback: false }
         }
         None => ImgMsg::Failed { epoch, key },
     }
 }
 
+fn download_cover(
+    dir: &Path,
+    cover_id: &str,
+    size: i32,
+    client: Option<&SubsonicClient>,
+    http: Option<&reqwest::blocking::Client>,
+) -> Option<PathBuf> {
+    let (client, http) = (client?, http?);
+    let url = client.cover_url(cover_id, size).ok()?;
+    let headers: Vec<(String, String)> = if is_remote_url(cover_id) {
+        Vec::new()
+    } else {
+        client.server.headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    };
+    let path = dir.join(cover_file_name(cover_id, size));
+    let bytes = fetch_bytes_with_retry(http, &url, &headers, true).ok()?;
+    write_file_atomic(&path, &bytes).ok()?;
+    Some(path)
+}
+
 fn process_job(job: ImgJob, http: &Option<Arc<reqwest::blocking::Client>>) -> ImgMsg {
     match job {
-        ImgJob::Cover { epoch, key, cover_id, disk_size, display_px, path, client, .. } => {
-            let exists = std::fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false);
-            if !exists {
-                let Some(client) = client else {
-                    return ImgMsg::Failed { epoch, key };
-                };
-                let Ok(url) = client.cover_url(&cover_id, disk_size) else {
-                    return ImgMsg::Failed { epoch, key };
-                };
-                let headers: Vec<(String, String)> = if is_remote_url(&cover_id) {
-                    Vec::new()
-                } else {
-                    client.server.headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-                };
-                let Some(http) = http.as_ref() else {
-                    return ImgMsg::Failed { epoch, key };
-                };
-                match fetch_bytes_with_retry(http, &url, &headers, true)
-                    .and_then(|bytes| write_file_atomic(&path, &bytes))
-                {
-                    Ok(()) => {}
-                    Err(_) => return ImgMsg::Failed { epoch, key },
-                }
+        ImgJob::Cover { epoch, key, cover_id, disk_size, display_px, dir, client, .. } => {
+            let source = cover_on_disk(&dir, &cover_id, disk_size)
+                .or_else(|| download_cover(&dir, &cover_id, disk_size, client.as_deref(), http.as_deref()));
+            if let Some(path) = source {
+                return decode_file_message(&path, display_px, key, epoch);
             }
-            decode_file_message(&path, display_px, key, epoch)
+            // Offline, or the server failed: a smaller copy beats a placeholder.
+            let Some((path, size)) = smaller_cover_on_disk(&dir, &cover_id, disk_size) else {
+                return ImgMsg::Failed { epoch, key };
+            };
+            let mut msg = decode_file_message(&path, display_px.min(size), key, epoch);
+            if let ImgMsg::Loaded { px, fallback, .. } = &mut msg {
+                *fallback = *px < display_px;
+            }
+            msg
         }
         ImgJob::Remote { epoch, key, url, display_px, path, dir, http: job_http, .. } => {
-            let exists = std::fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false);
-            if !exists {
+            if !is_non_empty_file(&path) {
                 let client = job_http.or_else(|| http.clone());
                 let Some(client) = client else {
                     return ImgMsg::Failed { epoch, key };
@@ -456,7 +504,9 @@ fn prune_failed_map(map: &mut HashMap<CoverKey, FailedEntry>, now: Instant) {
 }
 
 pub struct ImageCache {
-    covers: LruMap<CoverKey, CachedCover>,
+    /// One texture per cover/URL and physical pixel size it is drawn at.
+    /// egui has no mipmaps, so shrinking a larger one on the GPU aliases.
+    covers: LruMap<(CoverKey, i32), TextureHandle>,
     icons: HashMap<String, TextureHandle>,
     pending: HashMap<CoverKey, (i32, Instant)>,
     failed: HashMap<CoverKey, FailedEntry>,
@@ -494,7 +544,7 @@ impl ImageCache {
                 .spawn(move || worker_loop(q, worker_tx, worker_http));
         }
         Self {
-            covers: LruMap::new(COVER_CACHE_LIMIT),
+            covers: LruMap::new(COVER_CACHE_LIMIT, COVER_CACHE_BYTES),
             icons: HashMap::new(),
             pending: HashMap::new(),
             failed: HashMap::new(),
@@ -522,15 +572,21 @@ impl ImageCache {
     pub fn poll(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                ImgMsg::Loaded { epoch, key, px, image } => {
+                ImgMsg::Loaded { epoch, key, px, image, fallback } => {
                     if epoch != self.epoch {
                         continue;
                     }
-                    self.pending.remove(&key);
-                    self.failed.remove(&key);
+                    if fallback {
+                        // Show it, but try for the real size again later.
+                        record_failed(&mut self.failed, &mut self.pending, key.clone(), Instant::now());
+                    } else {
+                        self.pending.remove(&key);
+                        self.failed.remove(&key);
+                    }
                     let name = format!("{}:{}", key, px);
+                    let bytes = image.pixels.len() * std::mem::size_of::<Color32>();
                     let handle = ctx.load_texture(name, image, TextureOptions::LINEAR);
-                    self.covers.insert(key, CachedCover { handle, px });
+                    self.covers.insert((key, px), handle, bytes);
                 }
                 ImgMsg::Failed { epoch, key } => {
                     if epoch != self.epoch {
@@ -567,57 +623,16 @@ impl ImageCache {
         let ppp = ctx.pixels_per_point().max(1.0);
         let display_px = ((size * ppp).round() as i32).clamp(16, 1024);
         let key = format!("cover:{}", cover_id);
-        let cached = self.covers.get(&key).map(|c| (c.handle.id(), c.px));
-        if let Some((id, cached_px)) = cached {
-            if cached_px >= display_px {
-                return Some(id);
-            }
-            // A larger rendition is needed (e.g. a list thumbnail was cached
-            // before the album grid). Keep showing the old texture while the
-            // upgrade runs so the cover never flickers back to a placeholder.
-            if self.pending.contains_key(&key)
-                || is_failed_recently(&self.failed, &key, FAILED_BASE_COOLDOWN, Instant::now())
-            {
-                return Some(id);
-            }
-            let disk_size = canonical_cover_size(display_px);
-            let path = self.cover_path(cover_id, disk_size);
-            let job = ImgJob::Cover {
-                epoch: self.epoch,
-                key: key.clone(),
-                cover_id: cover_id.to_string(),
-                disk_size,
-                display_px,
-                path,
-                client: self.client.clone(),
-                ctx: ctx.clone(),
-            };
-            if self.queue.push(job) {
-                self.pending.insert(key, (display_px, Instant::now()));
-            }
-            return Some(id);
-        }
-        if is_failed_recently(&self.failed, &key, FAILED_BASE_COOLDOWN, Instant::now()) {
-            return None;
-        }
-        if self.pending.contains_key(&key) { return None; }
-        let disk_size = canonical_cover_size(display_px);
-        let path = self.cover_path(cover_id, disk_size);
-        let job = ImgJob::Cover {
-            epoch: self.epoch,
-            key: key.clone(),
+        self.rendition(key, display_px, FAILED_BASE_COOLDOWN, |cache, key| ImgJob::Cover {
+            epoch: cache.epoch,
+            key,
             cover_id: cover_id.to_string(),
-            disk_size,
+            disk_size: canonical_cover_size(display_px),
             display_px,
-            path,
-            client: self.client.clone(),
+            dir: cache.paths.cover_dir.clone(),
+            client: cache.client.clone(),
             ctx: ctx.clone(),
-        };
-        if !self.queue.push(job) {
-            return None;
-        }
-        self.pending.insert(key, (display_px, Instant::now()));
-        None
+        })
     }
 
     /// Load a remote image URL (e.g. Deezer Radar covers) with a small disk cache.
@@ -627,56 +642,48 @@ impl ImageCache {
         let ppp = ctx.pixels_per_point().max(1.0);
         let display_px = ((size * ppp).round() as i32).clamp(24, 1024);
         let key = format!("url:{}", url);
-        let cached = self.covers.get(&key).map(|c| (c.handle.id(), c.px));
-        if let Some((id, cached_px)) = cached {
-            if cached_px >= display_px {
-                return Some(id);
-            }
-            if self.pending.contains_key(&key)
-                || is_failed_recently(&self.failed, &key, REMOTE_FAILED_BASE_COOLDOWN, Instant::now())
-            {
-                return Some(id);
-            }
-            let hash = format!("{:x}", md5::compute(url.as_bytes()));
-            let dir = self.paths.cache_dir.join("remote");
-            let path = dir.join(format!("{}.img", hash));
-            let job = ImgJob::Remote {
-                epoch: self.epoch,
-                key: key.clone(),
+        self.rendition(key, display_px, REMOTE_FAILED_BASE_COOLDOWN, |cache, key| {
+            let dir = cache.paths.cache_dir.join("remote");
+            ImgJob::Remote {
+                epoch: cache.epoch,
+                key,
                 url: url.to_string(),
                 display_px,
-                path,
+                path: dir.join(format!("{:x}.img", md5::compute(url.as_bytes()))),
                 dir,
-                http: self.http.clone(),
+                http: cache.http.clone(),
                 ctx: ctx.clone(),
-            };
-            if self.queue.push(job) {
-                self.pending.insert(key, (display_px, Instant::now()));
             }
-            return Some(id);
+        })
+    }
+
+    /// The texture for `key` at exactly `px` pixels. While that is being made
+    /// the closest cached size stands in, so covers never flicker back to a
+    /// placeholder. One job per image runs at a time, whatever sizes it is
+    /// wanted in, which also keeps a window resize from flooding the queue.
+    fn rendition(
+        &mut self,
+        key: CoverKey,
+        px: i32,
+        cooldown: Duration,
+        job: impl FnOnce(&Self, CoverKey) -> ImgJob,
+    ) -> Option<TextureId> {
+        let exact = (key, px);
+        if let Some(texture) = self.covers.get(&exact) {
+            return Some(texture.id());
         }
-        if is_failed_recently(&self.failed, &key, REMOTE_FAILED_BASE_COOLDOWN, Instant::now()) {
-            return None;
+        let key = exact.0;
+        let sizes = self.covers.keys().filter(|(k, _)| *k == key).map(|(_, px)| *px);
+        let nearest = nearest_size(sizes, px);
+        let stand_in = nearest.and_then(|px| self.covers.get(&(key.clone(), px)).map(|t| t.id()));
+        let now = Instant::now();
+        if !self.pending.contains_key(&key) && !is_failed_recently(&self.failed, &key, cooldown, now) {
+            let job = job(self, key.clone());
+            if self.queue.push(job) {
+                self.pending.insert(key, (px, now));
+            }
         }
-        if self.pending.contains_key(&key) { return None; }
-        let hash = format!("{:x}", md5::compute(url.as_bytes()));
-        let dir = self.paths.cache_dir.join("remote");
-        let path = dir.join(format!("{}.img", hash));
-        let job = ImgJob::Remote {
-            epoch: self.epoch,
-            key: key.clone(),
-            url: url.to_string(),
-            display_px,
-            path,
-            dir,
-            http: self.http.clone(),
-            ctx: ctx.clone(),
-        };
-        if !self.queue.push(job) {
-            return None;
-        }
-        self.pending.insert(key, (display_px, Instant::now()));
-        None
+        stand_in
     }
 
     fn icon_texture_key(name: &str, size: i32, color: &IconColor) -> String {
@@ -769,16 +776,97 @@ mod tests {
 
     #[test]
     fn lru_evicts_least_recently_used_and_refreshes_hits() {
-        let mut map = LruMap::new(2);
-        map.insert("a", 1);
-        map.insert("b", 2);
+        let mut map = LruMap::new(2, 100);
+        map.insert("a", 1, 1);
+        map.insert("b", 2, 1);
         // Refresh "a" so "b" becomes the least recently used.
         assert_eq!(map.get(&"a"), Some(&1));
-        map.insert("c", 3);
+        map.insert("c", 3, 1);
         assert_eq!(map.len(), 2);
         assert_eq!(map.get(&"b"), None);
         assert_eq!(map.get(&"a"), Some(&1));
         assert_eq!(map.get(&"c"), Some(&3));
+    }
+
+    #[test]
+    fn lru_stays_within_its_cost_budget() {
+        let mut map = LruMap::new(10, 100);
+        map.insert("a", 1, 40);
+        map.insert("b", 2, 40);
+        // Replacing an entry must not count it twice.
+        map.insert("b", 3, 50);
+        assert_eq!(map.len(), 2);
+        map.insert("c", 4, 50);
+        assert_eq!(map.get(&"a"), None);
+        assert_eq!(map.get(&"b"), Some(&3));
+        // Larger than the whole budget: kept, but alone.
+        map.insert("d", 5, 500);
+        assert_eq!((map.len(), map.get(&"d")), (1, Some(&5)));
+    }
+
+    #[test]
+    fn stand_in_prefers_the_next_larger_size() {
+        assert_eq!(nearest_size([48, 170, 340].into_iter(), 60), Some(170));
+        assert_eq!(nearest_size([27, 48].into_iter(), 60), Some(48));
+        assert_eq!(nearest_size(std::iter::empty(), 60), None);
+    }
+
+    #[test]
+    fn cover_sources_leave_room_for_downsampling() {
+        assert_eq!(canonical_cover_size(48), 72);
+        assert_eq!(canonical_cover_size(60), 168);
+        assert_eq!(canonical_cover_size(170), 640);
+        assert_eq!(canonical_cover_size(340), 640);
+        assert_eq!(canonical_cover_size(1024), 1024);
+    }
+
+    fn cover_cache(name: &str, sizes: &[i32]) -> ImageCache {
+        let dir = std::env::temp_dir().join(format!("aurora-covers-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for &size in sizes {
+            let img = image::RgbImage::from_pixel(size as u32, size as u32, image::Rgb([200, 40, 40]));
+            let path = dir.join(cover_file_name("c", size));
+            img.save_with_format(path, image::ImageFormat::Png).unwrap();
+        }
+        let mut paths = Paths::default_paths();
+        paths.cover_dir = dir;
+        ImageCache::new(paths)
+    }
+
+    /// Ask for a cover until its job has finished, and return the texture width.
+    fn settle(cache: &mut ImageCache, ctx: &egui::Context, size: f32) -> Option<usize> {
+        let _ = cache.cover(ctx, "c", size);
+        for _ in 0..1000 {
+            if cache.pending.is_empty() { break; }
+            std::thread::sleep(Duration::from_millis(5));
+            cache.poll(ctx);
+        }
+        let id = cache.cover(ctx, "c", size)?;
+        cache.covers.map.values().find(|e| e.value.id() == id).map(|e| e.value.size()[0])
+    }
+
+    #[test]
+    fn each_drawn_size_gets_its_own_texture() {
+        let ctx = egui::Context::default();
+        let mut cache = cover_cache("sizes", &[640]);
+        assert_eq!(settle(&mut cache, &ctx, 340.0), Some(340));
+        // The big texture stands in at first, but must not be kept for this.
+        assert!(cache.cover(&ctx, "c", 48.0).is_some());
+        assert_eq!(settle(&mut cache, &ctx, 48.0), Some(48));
+        assert_eq!(settle(&mut cache, &ctx, 340.0), Some(340));
+        assert!(cache.pending.is_empty());
+        let _ = std::fs::remove_dir_all(&cache.paths.cover_dir);
+    }
+
+    #[test]
+    fn offline_covers_fall_back_to_a_smaller_file() {
+        let ctx = egui::Context::default();
+        let mut cache = cover_cache("offline", &[72]);
+        assert_eq!(settle(&mut cache, &ctx, 340.0), Some(72));
+        // Backing off, so it is not decoded again on every frame.
+        assert!(cache.pending.is_empty() && cache.failed.contains_key("cover:c"));
+        let _ = std::fs::remove_dir_all(&cache.paths.cover_dir);
     }
 
     #[test]

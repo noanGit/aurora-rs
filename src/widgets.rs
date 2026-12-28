@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Response, RichText, Sense, Ui, Vec2};
+use eframe::egui::emath::GuiRounding as _;
 
 use crate::images::{IconColor, ImageCache};
 use crate::model::default_cover_colors;
@@ -176,6 +177,12 @@ pub fn paint_text_wrapped(ui: &Ui, rect: Rect, text: &str, font_id: FontId, colo
     painter.galley(pos, galley, color);
 }
 
+/// `rect` moved to whole physical pixels, so that a texture made for its size
+/// is drawn one texel per pixel.
+pub fn snap_to_pixels(ctx: &egui::Context, rect: Rect) -> Rect {
+    rect.round_to_pixels(ctx.pixels_per_point())
+}
+
 pub fn paint_cover(ui: &mut Ui, images: &mut ImageCache, rect: Rect, title: &str, key: &str, cover_id: &str, radius: f32, hover: f32) {
     let painter = ui.painter().clone();
     // Hover shading is opt-in for interactive covers/cards/rows; decorative
@@ -183,6 +190,7 @@ pub fn paint_cover(ui: &mut Ui, images: &mut ImageCache, rect: Rect, title: &str
     let hovered = hover > 0.001;
     let hover_id = egui::Id::new(("cover_hover", key, cover_id, rect.min.x.to_bits(), rect.min.y.to_bits(), rect.width().to_bits(), rect.height().to_bits()));
     let anim = theme::animate_hover(ui.ctx(), hover_id, hovered);
+    let rect = snap_to_pixels(ui.ctx(), rect);
     if let Some(tex) = images.cover(ui.ctx(), cover_id, rect.width()) {
         let corner = CornerRadius::same(radius.clamp(0.0, 255.0) as u8);
         let shape = egui::epaint::RectShape::filled(rect, corner, Color32::WHITE)
@@ -212,6 +220,7 @@ pub fn paint_cover_url(ui: &mut Ui, images: &mut ImageCache, rect: Rect, url: &s
     let hovered = hover > 0.001;
     let hover_id = egui::Id::new(("cover_url_hover", key, rect.min.x.to_bits(), rect.min.y.to_bits(), rect.width().to_bits(), rect.height().to_bits()));
     let anim = theme::animate_hover(ui.ctx(), hover_id, hovered);
+    let rect = snap_to_pixels(ui.ctx(), rect);
     if let Some(tex) = images.remote(ui.ctx(), url, rect.width()) {
         let corner = CornerRadius::same(radius.clamp(0.0, 255.0) as u8);
         let shape = egui::epaint::RectShape::filled(rect, corner, Color32::WHITE)

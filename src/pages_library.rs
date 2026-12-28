@@ -5421,6 +5421,7 @@ fn paint_mix_cell(
     if rect.width() <= 0.0 || rect.height() <= 0.0 {
         return;
     }
+    let rect = widgets::snap_to_pixels(ui.ctx(), rect);
     let max_r = rect.width().min(rect.height()) * 0.5;
     let rad = [
         radii[0].clamp(0.0, max_r),

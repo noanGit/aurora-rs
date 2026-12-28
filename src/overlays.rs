@@ -205,10 +205,11 @@ fn paint_cover_alpha(
     radius: f32,
     opacity: f32,
 ) {
+    let rect = widgets::snap_to_pixels(ctx, rect);
     let op = opacity.clamp(0.0, 1.0);
     let mut drew = false;
     if !cover_id.is_empty() {
-        if let Some(tex) = app.images.cover(ctx, cover_id, rect.width().max(48.0)) {
+        if let Some(tex) = app.images.cover(ctx, cover_id, rect.width()) {
             paint_texture_rounded(
                 painter,
                 tex,
