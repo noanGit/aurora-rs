@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use eframe::egui::{
     self, Align, Align2, Color32, CursorIcon, FontId, Id, Margin, Mesh, Pos2, Rect,
-    Response, RichText, ScrollArea, Sense, Shape, Stroke, Ui, Vec2,
+    Response, ScrollArea, Sense, Shape, Stroke, Ui, Vec2,
 };
 
 use crate::i18n;

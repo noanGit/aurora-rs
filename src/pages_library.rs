@@ -3181,12 +3181,18 @@ fn draw_song_row_at(
     } else {
         let num_rect = Rect::from_min_size(pos2(origin.x + 24.0, rect.top()), vec2(30.0, 40.0));
         if current {
+            // On the left edge of the numbers, less the empty margin that the
+            // icon has and they don't.
+            let icon_size = 12.0;
             widgets::paint_icon_centered(
                 ui,
                 &mut app.images,
-                num_rect,
+                Rect::from_min_size(
+                    pos2(num_rect.left() - 0.7, num_rect.top()),
+                    vec2(icon_size, num_rect.height()),
+                ),
                 "volume",
-                12.0,
+                icon_size,
                 IconColor::Custom(th.accent),
             );
         } else {
