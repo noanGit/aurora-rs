@@ -441,8 +441,7 @@ fn flow_text_wrap(
     lines
 }
 
-/// Single-line text aligned like Gio's `drawTextRow`: the label's line box
-/// (estimated at 1.35 * size) is vertically centred inside `rect`.
+/// Single-line text in the vertical middle of `rect`.
 fn draw_row_text(
     ui: &Ui,
     rect: Rect,
@@ -465,12 +464,6 @@ fn draw_row_text(
     if shown.is_empty() {
         return;
     }
-    let y = rect.top() + (rect.height() - size * 1.35) / 2.0;
-    let (x, align) = match ax {
-        Align::Min => (rect.left(), Align2::LEFT_TOP),
-        Align::Center => (rect.center().x, Align2::CENTER_TOP),
-        Align::Max => (rect.right(), Align2::RIGHT_TOP),
-    };
     let ui_clip = ui.clip_rect();
     let clip = ui_clip.intersect(Rect::from_min_max(
         pos2(rect.left(), ui_clip.top()),
@@ -480,8 +473,7 @@ fn draw_row_text(
         return;
     }
     let painter = ui.painter().with_clip_rect(clip);
-    let pos = pos2(x, y);
-    painter.text(pos, align, shown.as_ref(), font, color);
+    widgets::paint_row_text(&painter, rect, shown.as_ref(), font, color, ax);
 }
 
 /// Top-aligned single-line text (used where Gio uses `drawTextCentered`).
@@ -4814,8 +4806,7 @@ fn parse_hex_color(hex: &str) -> Option<Color32> {
     Some(Color32::from_rgb(p(0)?, p(2)?, p(4)?))
 }
 
-/// Single-line heading text vertically centred in `rect` using Gio's 1.35
-/// line-box estimate (the Vavin equivalent of `drawRowText`).
+/// The heading font equivalent of `draw_row_text`.
 fn draw_row_heading(
     ui: &Ui,
     rect: Rect,
@@ -4837,12 +4828,6 @@ fn draw_row_heading(
     if shown.is_empty() {
         return;
     }
-    let y = rect.top() + (rect.height() - size * 1.35) / 2.0;
-    let (x, align) = match ax {
-        Align::Min => (rect.left(), Align2::LEFT_TOP),
-        Align::Center => (rect.center().x, Align2::CENTER_TOP),
-        Align::Max => (rect.right(), Align2::RIGHT_TOP),
-    };
     let ui_clip = ui.clip_rect();
     let clip = ui_clip.intersect(Rect::from_min_max(
         pos2(rect.left(), ui_clip.top()),
@@ -4852,7 +4837,7 @@ fn draw_row_heading(
         return;
     }
     let painter = ui.painter().with_clip_rect(clip);
-    painter.text(pos2(x, y), align, shown.as_ref(), font, color);
+    widgets::paint_row_text(&painter, rect, shown.as_ref(), font, color, ax);
 }
 
 fn wrapped_text_lines(ui: &Ui, text: &str, size: f32, heading: bool, max_w: f32) -> usize {

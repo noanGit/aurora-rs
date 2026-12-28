@@ -147,10 +147,33 @@ pub fn truncate_to_width_cow<'a>(ui: &Ui, text: &'a str, font_id: FontId, max_w:
     }
 }
 
+/// Where a row of text has to start for its capital letters to sit in the
+/// middle of `rect` as it is drawn, like an icon in the same rect.
+pub fn row_text_top(ctx: &egui::Context, rect: Rect, font_id: &FontId) -> f32 {
+    let capital = ctx.fonts_mut(|f| f.layout_no_wrap("H".to_owned(), font_id.clone(), Color32::WHITE));
+    let middle = capital
+        .rows
+        .first()
+        .and_then(|row| row.glyphs.first())
+        .map_or(capital.size().y / 2.0, |g| g.pos.y + g.uv_rect.offset.y + g.uv_rect.size.y / 2.0);
+    (snap_to_pixels(ctx, rect).center().y - middle).round_to_pixels(ctx.pixels_per_point())
+}
+
+/// A single line of text in the vertical middle of `rect`.
+pub fn paint_row_text(painter: &egui::Painter, rect: Rect, text: &str, font_id: FontId, color: Color32, align: egui::Align) {
+    let x = rect.left() + rect.width() * align.to_factor();
+    let y = row_text_top(painter.ctx(), rect, &font_id);
+    painter.text(Pos2::new(x, y), Align2([align, egui::Align::Min]), text, font_id, color);
+}
+
 pub fn paint_text(ui: &Ui, rect: Rect, text: &str, font_id: FontId, color: Color32, align: Align2, truncate: bool) {
     if text.is_empty() || rect.width() <= 1.0 || rect.height() <= 1.0 { return; }
     let painter = ui.painter().with_clip_rect(rect);
     let shown: Cow<'_, str> = if truncate { truncate_to_width_cow(ui, text, font_id.clone(), rect.width()) } else { Cow::Borrowed(text) };
+    if align.y() == egui::Align::Center && !shown.contains('\n') {
+        paint_row_text(&painter, rect, shown.as_ref(), font_id, color, align.x());
+        return;
+    }
     let pos = match (align.x(), align.y()) {
         (egui::Align::Min, egui::Align::Min) => rect.left_top(),
         (egui::Align::Max, egui::Align::Min) => rect.right_top(),

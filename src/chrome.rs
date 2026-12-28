@@ -72,18 +72,20 @@ fn paint_text(
         return;
     }
     let painter = ui.painter().with_clip_rect(clip);
+    if align.y() == Align::Center && !shown.contains('\n') {
+        widgets::paint_row_text(&painter, rect, shown.as_ref(), font_id, color, align.x());
+        return;
+    }
     painter.text(text_anchor(rect, align), align, shown.as_ref(), font_id, color);
 }
 
-/// Single-line text placed with the Go `drawTextRow` metrics: the 1.35em
-/// line box is centred in `rect` and clipped to it. The small +0.45 offset
-/// compensates for egui's galley top padding relative to Gio's label layout.
+/// Single-line text in the vertical middle of `rect` and clipped to it.
 fn paint_text_row(
     ui: &Ui,
     rect: Rect,
     text: &str,
     font_id: FontId,
-    size: f32,
+    _size: f32,
     color: Color32,
     align_x: Align,
     _weight: f32,
@@ -95,19 +97,12 @@ fn paint_text_row(
     if shown.is_empty() {
         return;
     }
-    let y = rect.top() + (rect.height() - size * 1.35) / 2.0 + 0.45;
-    let x = match align_x {
-        Align::Min => rect.left(),
-        Align::Center => rect.center().x,
-        Align::Max => rect.right(),
-    };
     let clip = ui.clip_rect().intersect(rect);
     if clip.width() <= 0.5 || clip.height() <= 0.5 {
         return;
     }
     let painter = ui.painter().with_clip_rect(clip);
-    let align = Align2([align_x, Align::Min]);
-    painter.text(Pos2::new(x, y), align, shown.as_ref(), font_id, color);
+    widgets::paint_row_text(&painter, rect, shown.as_ref(), font_id, color, align_x);
 }
 
 /// Word-wrapped text centred horizontally inside `rect` and anchored at its
@@ -591,8 +586,8 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         ui,
         &mut app.images,
         Rect::from_min_size(
-            Pos2::new(search_rect.left() + 13.0, search_rect.center().y - 7.5),
-            Vec2::splat(15.0),
+            Pos2::new(search_rect.left() + 13.0, search_rect.top()),
+            Vec2::new(15.0, search_h),
         ),
         "search",
         15.0,
@@ -605,6 +600,12 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         Pos2::new(text_x, search_rect.top() + 4.0),
         Vec2::new(text_w, search_h - 8.0),
     );
+    // The editor centers the whole line. Move it so that the letters are
+    // centered instead, like the shortcut next to them.
+    let search_font = widgets::font(15.0);
+    let line_h = ui.fonts_mut(|f| f.row_height(&search_font));
+    let line_top = widgets::row_text_top(ui.ctx(), search_rect, &search_font);
+    let text_rect = text_rect.translate(Vec2::new(0.0, line_top + line_h / 2.0 - text_rect.center().y));
     // Clicking anywhere in the capsule focuses the search editor (Go wraps
     // the whole capsule in focusWrap).
     let search_hit = ui
@@ -622,11 +623,12 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
         .frame(egui::Frame::NONE)
         .font(widgets::font(15.0))
         .text_color(theme.text)
-        .hint_text(
-            RichText::new(i18n::t("Search"))
-                .font(widgets::font(15.0))
-                .color(theme.text_dim),
-        )
+        // Laid out like typed text. A `RichText` can end up a pixel lower.
+        .hint_text(egui::WidgetText::from(egui::text::LayoutJob::simple_singleline(
+            i18n::t("Search").to_string(),
+            widgets::font(15.0),
+            ui.visuals().weak_text_color(),
+        )))
         .desired_width(text_w)
         .min_size(Vec2::new(text_w, 30.0))
         .margin(Margin::ZERO)
@@ -808,8 +810,8 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                         ui,
                         &mut app.images,
                         Rect::from_min_size(
-                            Pos2::new(row_rect.left() + 12.0, row_rect.center().y - 9.0),
-                            Vec2::splat(18.0),
+                            Pos2::new(row_rect.left() + 12.0, row_rect.top()),
+                            Vec2::new(18.0, row_rect.height()),
                         ),
                         icon,
                         18.0,
