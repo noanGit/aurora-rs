@@ -253,11 +253,14 @@ pub fn initials(title: &str) -> String {
 }
 
 pub fn paint_icon(ui: &mut Ui, images: &mut ImageCache, rect: Rect, name: &str, color: IconColor) {
-    if let Some(tex) = images.icon(ui.ctx(), name, rect.width(), color) {
-        let mut mesh = egui::Mesh::with_texture(tex);
-        mesh.add_rect_with_uv(rect, Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)), Color32::WHITE);
-        ui.painter().add(egui::Shape::mesh(mesh));
-    }
+    let ppp = ui.ctx().pixels_per_point();
+    let Some(tex) = images.icon(ui.ctx(), name, rect.width()) else { return };
+    // Whole physical pixels, or the filtering would blur the icon.
+    let size = Vec2::splat(rect.width().round_to_pixels(ppp));
+    let rect = Rect::from_min_size((rect.center() - size / 2.0).round_to_pixels(ppp), size);
+    let mut mesh = egui::Mesh::with_texture(tex);
+    mesh.add_rect_with_uv(rect, Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)), color.tint());
+    ui.painter().add(egui::Shape::mesh(mesh));
 }
 
 pub fn paint_icon_centered(ui: &mut Ui, images: &mut ImageCache, center_rect: Rect, name: &str, size: f32, color: IconColor) {
@@ -268,17 +271,7 @@ pub fn paint_icon_centered(ui: &mut Ui, images: &mut ImageCache, center_rect: Re
 pub fn paint_icon_centered_alpha(ui: &mut Ui, images: &mut ImageCache, center_rect: Rect, name: &str, size: f32, color: Color32, alpha: f32) {
     let alpha = alpha.clamp(0.0, 1.0);
     if alpha <= 0.001 { return; }
-    let r = Rect::from_center_size(center_rect.center(), Vec2::splat(size));
-    let opaque = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 255);
-    if let Some(tex) = images.icon(ui.ctx(), name, r.width(), IconColor::Custom(opaque)) {
-        let mut mesh = egui::Mesh::with_texture(tex);
-        mesh.add_rect_with_uv(
-            r,
-            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
-            Color32::from_white_alpha((alpha * 255.0).round() as u8),
-        );
-        ui.painter().add(egui::Shape::mesh(mesh));
-    }
+    paint_icon_centered(ui, images, center_rect, name, size, IconColor::Custom(color.gamma_multiply(alpha)));
 }
 
 pub fn icon_button(ui: &mut Ui, images: &mut ImageCache, rect: Rect, icon: &str, icon_size: f32, color: IconColor, theme: &Theme, active: Option<bool>) -> Response {

@@ -678,31 +678,6 @@ fn paint_star(painter: &Painter, center: Pos2, r: f32, color: Color32) {
     }
 }
 
-fn paint_heart_filled(painter: &Painter, rect: Rect, color: Color32) {
-    if rect.width() <= 0.0 || rect.height() <= 0.0 {
-        return;
-    }
-    let w = rect.width();
-    let h = rect.height();
-    let r = w * 0.235;
-    painter.circle_filled(
-        pos2(rect.left() + w * 0.29, rect.top() + h * 0.33),
-        r,
-        color,
-    );
-    painter.circle_filled(
-        pos2(rect.left() + w * 0.71, rect.top() + h * 0.33),
-        r,
-        color,
-    );
-    let pts = vec![
-        pos2(rect.left() + w * 0.075, rect.top() + h * 0.36),
-        pos2(rect.left() + w * 0.925, rect.top() + h * 0.36),
-        pos2(rect.left() + w * 0.5, rect.top() + h * 0.93),
-    ];
-    painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
-}
-
 /// Paints an album name like an inline artist link: hover accent, pointer
 /// cursor and truncation, returning true when clicked.
 pub(crate) fn draw_album_link(ui: &mut Ui, th: &Theme, rect: Rect, album: &str) -> bool {
@@ -3172,19 +3147,14 @@ fn draw_song_row_at(
     if song.id.is_empty() {
         heart_col = theme::with_alpha(heart_col, 0x55);
     }
-    let heart_icon_rect = Rect::from_center_size(heart_box.center(), Vec2::splat(14.0));
-    if starred {
-        paint_heart_filled(&painter, heart_icon_rect, heart_col);
-    } else {
-        widgets::paint_icon_centered(
-            ui,
-            &mut app.images,
-            heart_box,
-            "heart",
-            14.0,
-            IconColor::Custom(heart_col),
-        );
-    }
+    widgets::paint_icon_centered(
+        ui,
+        &mut app.images,
+        heart_box,
+        if starred { "heart-filled" } else { "heart" },
+        14.0,
+        IconColor::Custom(heart_col),
+    );
 
     let title = if song.title.is_empty() {
         i18n::t("Unknown title")

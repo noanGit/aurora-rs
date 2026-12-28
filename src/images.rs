@@ -686,15 +686,9 @@ impl ImageCache {
         stand_in
     }
 
-    fn icon_texture_key(name: &str, size: i32, color: &IconColor) -> String {
-        match color {
-            IconColor::Light => format!("{}_{}_{}", name, size, "light"),
-            IconColor::Muted => format!("{}_{}_{}", name, size, "muted"),
-            IconColor::Dark => format!("{}_{}_{}", name, size, "dark"),
-            IconColor::Custom(c) => format!("{}_{}_{:02x}{:02x}{:02x}", name, size, c.r(), c.g(), c.b()),
-        }
-    }
-    pub fn icon(&mut self, ctx: &egui::Context, name: &str, size_px: f32, color: IconColor) -> Option<TextureId> {
+    /// White icon at the physical pixel size it is drawn at (`size` points),
+    /// to be tinted when painting.
+    pub fn icon(&mut self, ctx: &egui::Context, name: &str, size: f32) -> Option<TextureId> {
         let canonical = match name {
             "go-home-symbolic" => "home", "starred-symbolic" => "sparkle", "network-wireless-symbolic" => "radar",
             "view-grid-symbolic" => "grid", "folder-music-symbolic" => "note", "view-list-symbolic" => "playlist",
@@ -708,32 +702,8 @@ impl ImageCache {
             "audio-volume-high-symbolic" => "volume", "view-fullscreen-symbolic" => "fullscreen", "window-close-symbolic" => "close",
             "system-search-symbolic" => "search", other => other,
         };
-        let sizes = [14, 15, 16, 18, 22];
-        let mut size = sizes[0];
-        let mut best = (size as f32 - size_px).abs();
-        for s in sizes.iter().skip(1) {
-            let d = (*s as f32 - size_px).abs();
-            if d < best { best = d; size = *s; }
-        }
-        let key = Self::icon_texture_key(canonical, size, &color);
-        if let Some(t) = self.icons.get(&key) { return Some(t.id()); }
-        let variant = match color { IconColor::Muted => "muted", IconColor::Dark => "dark", _ => "light" };
-        let path = format!("icons/{}_{}_{}.png", canonical, size, variant);
-        let bytes = crate::assets::asset_bytes(&path).or_else(|| crate::assets::asset_bytes(&format!("icons/disc_{}_{}.png", size, variant)))?;
-        let img = image::load_from_memory(bytes).ok()?;
-        let mut rgba = img.to_rgba8();
-        if let IconColor::Custom(c) = color {
-            for px in rgba.pixels_mut() {
-                let a = px[3];
-                px[0] = c.r(); px[1] = c.g(); px[2] = c.b(); px[3] = ((c.a() as u16 * a as u16) / 255) as u8;
-            }
-        }
-        let (w, h) = rgba.dimensions();
-        let image = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
-        let handle = ctx.load_texture(key.clone(), image, TextureOptions::LINEAR);
-        let id = handle.id();
-        self.icons.insert(key, handle);
-        Some(id)
+        self.embedded(ctx, &format!("icons/{canonical}.png"), size)
+            .or_else(|| self.embedded(ctx, "icons/disc.png", size))
     }
     /// Embedded PNG, resampled to the physical pixel size it is drawn at.
     /// Textures have no mipmaps, so shrinking a large one on the GPU aliases.
@@ -768,6 +738,17 @@ pub enum IconColor {
     Muted,
     Dark,
     Custom(Color32),
+}
+
+impl IconColor {
+    pub fn tint(self) -> Color32 {
+        match self {
+            IconColor::Light => Color32::from_rgb(0xF3, 0xF0, 0xF1),
+            IconColor::Muted => Color32::from_rgb(0xD6, 0xD1, 0xD3),
+            IconColor::Dark => Color32::from_rgb(0x1B, 0x16, 0x12),
+            IconColor::Custom(color) => color,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -818,6 +799,22 @@ mod tests {
         assert_eq!(canonical_cover_size(170), 640);
         assert_eq!(canonical_cover_size(340), 640);
         assert_eq!(canonical_cover_size(1024), 1024);
+    }
+
+    #[test]
+    fn icons_are_made_for_the_size_and_zoom_they_are_drawn_at() {
+        let mut cache = cover_cache("icons", &[]);
+        for (zoom, px) in [(1.0, 16), (1.5, 24), (5.0, 80)] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(zoom);
+            let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+            cache.icons.clear();
+            for name in ["heart", "heart-filled", "refresh", "open-menu-symbolic", "no such icon"] {
+                assert!(cache.icon(&ctx, name, 16.0).is_some(), "{name}");
+            }
+            assert!(cache.icons.values().all(|t| t.size() == [px, px]), "zoom {zoom}");
+        }
+        let _ = std::fs::remove_dir_all(&cache.paths.cover_dir);
     }
 
     fn cover_cache(name: &str, sizes: &[i32]) -> ImageCache {

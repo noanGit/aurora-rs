@@ -4854,7 +4854,7 @@ fn draw_downloaded_table(app: &mut App, ui: &mut egui::Ui, theme: &Theme, songs:
             ui,
             &mut app.images,
             heart_box,
-            "heart",
+            if starred { "heart-filled" } else { "heart" },
             14.0,
             IconColor::Custom(heart_color),
         );

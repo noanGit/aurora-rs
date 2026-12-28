@@ -187,22 +187,6 @@ fn icon_button_custom(
     resp
 }
 
-fn paint_heart_filled(painter: &egui::Painter, rect: Rect, color: Color32) {
-    // Approximates the Go cubic heart path (ink spans ~0.86 of the 16px box).
-    let w = rect.width();
-    let h = rect.height();
-    let c = rect.center();
-    let r = w * 0.235;
-    painter.circle_filled(Pos2::new(c.x - w * 0.21, c.y - h * 0.13), r, color);
-    painter.circle_filled(Pos2::new(c.x + w * 0.21, c.y - h * 0.13), r, color);
-    let pts = vec![
-        Pos2::new(c.x - w * 0.43, c.y - h * 0.03),
-        Pos2::new(c.x + w * 0.43, c.y - h * 0.03),
-        Pos2::new(c.x, c.y + h * 0.43),
-    ];
-    painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
-}
-
 fn paint_chevron_up_down(painter: &egui::Painter, rect: Rect, color: Color32) {
     let cx = rect.center().x;
     let cy = rect.center().y;
@@ -1629,19 +1613,14 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                             theme::hover_alpha(&theme, (0x14 as f32 * ht).round() as u8),
                         );
                     }
-                    if starred {
-                        let hr = Rect::from_center_size(heart_rect.center(), Vec2::splat(16.0));
-                        paint_heart_filled(ui.painter(), hr, tint);
-                    } else {
-                        widgets::paint_icon_centered(
-                            ui,
-                            &mut app.images,
-                            heart_rect,
-                            "heart",
-                            16.0,
-                            IconColor::Custom(tint),
-                        );
-                    }
+                    widgets::paint_icon_centered(
+                        ui,
+                        &mut app.images,
+                        heart_rect,
+                        if starred { "heart-filled" } else { "heart" },
+                        16.0,
+                        IconColor::Custom(tint),
+                    );
                     if h_resp.clicked() {
                         if let Some(song) = app.current_song.clone() {
                             if !song.id.is_empty() {

@@ -8,7 +8,8 @@ fn collect(dir: &Path, base: &Path, out: &mut Vec<(String, String)>) {
             let p = entry.path();
             if p.is_dir() {
                 collect(&p, base, out);
-            } else if p.is_file() {
+            } else if p.is_file() && p.extension().map_or(true, |ext| ext != "svg") {
+                // The SVGs are only the sources of the PNGs next to them.
                 let rel = p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
                 out.push((rel, p.to_string_lossy().replace('\\', "/")));
             }

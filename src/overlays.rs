@@ -287,24 +287,6 @@ fn draw_star(painter: &Painter, center: Pos2, radius: f32, color: Color32) {
     painter.add(egui::Shape::mesh(mesh));
 }
 
-fn paint_heart_filled(painter: &Painter, rect: Rect, color: Color32) {
-    let w = rect.width();
-    let h = rect.height();
-    if w <= 0.0 || h <= 0.0 {
-        return;
-    }
-    let c = rect.center();
-    let r = w * 0.27;
-    painter.circle_filled(Pos2::new(c.x - w * 0.23, c.y - h * 0.12), r, color);
-    painter.circle_filled(Pos2::new(c.x + w * 0.23, c.y - h * 0.12), r, color);
-    let pts = vec![
-        Pos2::new(c.x - w * 0.47, c.y - h * 0.04),
-        Pos2::new(c.x + w * 0.47, c.y - h * 0.04),
-        Pos2::new(c.x, c.y + h * 0.45),
-    ];
-    painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
-}
-
 fn draw_quote_bubble(painter: &Painter, r: Rect, color: Color32) {
     let w = r.width();
     let h = r.height();
@@ -335,34 +317,6 @@ fn draw_quote_bubble(painter: &Painter, r: Rect, color: Color32) {
     let brad = CornerRadius::same((w / 14.0).max(1.0) as u8);
     painter.rect_filled(bar1, brad, color);
     painter.rect_filled(bar2, brad, color);
-}
-
-fn draw_refresh_icon(painter: &Painter, r: Rect, color: Color32) {
-    let cx = r.center().x;
-    let cy = r.center().y;
-    let rad = r.width().min(r.height()) * 0.36;
-    let stroke = (r.width() / 8.0).max(1.0);
-    let start = -std::f32::consts::PI * 0.35;
-    let end = start + std::f32::consts::PI * 1.55;
-    let mut pts = Vec::with_capacity(19);
-    for i in 0..=18 {
-        let a = start + (end - start) * i as f32 / 18.0;
-        pts.push(Pos2::new(cx + rad * a.cos(), cy + rad * a.sin()));
-    }
-    painter.add(egui::Shape::line(pts, Stroke::new(stroke, color)));
-    let ex = cx + rad * end.cos();
-    let ey = cy + rad * end.sin();
-    let head = (r.width() / 4.0).max(2.0);
-    let base_ang = end.cos().atan2(-end.sin());
-    for sign in [-1.0_f32, 1.0_f32] {
-        let ang = base_ang + sign * 0.65;
-        let hx = ex - head * ang.cos();
-        let hy = ey - head * ang.sin();
-        painter.line_segment(
-            [Pos2::new(ex, ey), Pos2::new(hx, hy)],
-            Stroke::new(stroke, color),
-        );
-    }
 }
 
 /// Mask that softly fades lyric lines as they approach the top/bottom edges.
@@ -1010,22 +964,14 @@ fn np_controls(
                 );
             }
             let tint = if starred { theme.accent } else { theme.text_dim };
-            if starred {
-                paint_heart_filled(
-                    ui.painter(),
-                    Rect::from_center_size(heart_rect.center(), Vec2::splat(16.0)),
-                    tint,
-                );
-            } else {
-                widgets::paint_icon_centered(
-                    ui,
-                    &mut app.images,
-                    heart_rect,
-                    "heart",
-                    16.0,
-                    IconColor::Custom(tint),
-                );
-            }
+            widgets::paint_icon_centered(
+                ui,
+                &mut app.images,
+                heart_rect,
+                if starred { "heart-filled" } else { "heart" },
+                16.0,
+                IconColor::Custom(tint),
+            );
             if hresp.clicked() && !song.id.is_empty() {
                 app.toggle_favorite(&song);
             }
@@ -1903,7 +1849,7 @@ fn np_lyrics(
     let label = i18n::t("Reload");
     let label_font = widgets::font(11.0);
     let sz = widgets::text_size(ui, label, label_font.clone());
-    let icon_size = 11.0_f32;
+    let icon_size = 13.0_f32;
     let pad_h = 10.0_f32;
     let pad_v = 6.0_f32;
     let gap = 5.0_f32;
@@ -1930,7 +1876,7 @@ fn np_lyrics(
         Pos2::new(pill.min.x + pad_h + icon_size / 2.0, pill.center().y),
         Vec2::splat(icon_size),
     );
-    draw_refresh_icon(&painter, icon_rect, fg);
+    widgets::paint_icon(ui, &mut app.images, icon_rect, "refresh", IconColor::Custom(fg));
     let text_rect = Rect::from_min_max(
         Pos2::new(pill.min.x + pad_h + icon_size + gap, pill.min.y),
         Pos2::new(pill.max.x - pad_h, pill.max.y),
@@ -2033,7 +1979,7 @@ fn draw_menu_icon(
             widgets::paint_icon_centered(ui, images, rect, "heart", 16.0, IconColor::Custom(color));
         }
         "favorite-filled" => {
-            paint_heart_filled(&p, rect, color);
+            widgets::paint_icon_centered(ui, images, rect, "heart-filled", 16.0, IconColor::Custom(color));
         }
         "info" => {
             p.circle_stroke(rect.center(), w * 0.40, stroke);

@@ -9,6 +9,7 @@ official Aura project: https://github.com/adrbn/aura
 - `src/state.rs` — `App`, `UiState`, `BackendMsg`, menus, downloads, mixes, Wrapped and history state.
 - `src/theme.rs` — theme palette, fonts, background, panels, hover animation helpers.
 - `src/images.rs` — cover/icon cache and texture loading.
+- `assets/icons` — one white 256 px PNG per icon, resampled and tinted at runtime. After editing an SVG, re-render its PNG: `resvg -w 256 -h 256 heart.svg heart.png`.
 - `src/widgets.rs` — shared buttons, sliders, covers, icons, text helpers.
 - `src/api.rs` — Subsonic client, stream/download helpers and lyrics API.
 - `src/config.rs` — config/secrets persistence.
