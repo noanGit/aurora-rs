@@ -2277,6 +2277,25 @@ fn pane_playback(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
             }
             dirty = true;
         }
+        let rate_opts = [
+            ("0", "Automatic"),
+            ("44100", "44.1 kHz"),
+            ("48000", "48 kHz"),
+            ("96000", "96 kHz"),
+            ("192000", "192 kHz"),
+        ];
+        if let Some(v) = choice_row(
+            ui,
+            "pb:rate",
+            "Output Sample Rate",
+            "Automatic plays every song at its own rate, with a short pause when the rate changes. A fixed rate converts songs instead, without the pause. Applies from the next song.",
+            &rate_opts,
+            &app.cfg.output_rate().to_string(),
+            theme,
+        ) {
+            app.cfg.output_sample_rate = v.parse().unwrap_or(0);
+            dirty = true;
+        }
         let fade = app.cfg.fade_ms;
         if let Some(v) = spin_row(
             ui,

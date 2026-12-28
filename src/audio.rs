@@ -48,6 +48,7 @@ enum Cmd {
     SetVolume(f32),
     Seek(i64),
     SetEq([f64; 5]),
+    SetOutputRate(u32),
     SetPitch {
         algorithm: PitchAlgorithm,
         semitones: i32,
@@ -63,6 +64,7 @@ pub struct AudioEngine {
     desired_generation: Arc<AtomicU64>,
     eq: Arc<Mutex<[f64; 5]>>,
     preloader: Arc<Preloader>,
+    output_rate: u32,
     next_generation: u64,
 }
 
@@ -106,6 +108,7 @@ impl AudioEngine {
             last_tick: std::time::Instant::now(),
             preloader: preloader.clone(),
             tail_until: None,
+            fixed_rate: 0,
             rejected_rates: Vec::new(),
         };
 
@@ -126,6 +129,7 @@ impl AudioEngine {
             desired_generation,
             eq,
             preloader,
+            output_rate: 0,
             next_generation: 0,
         }
     }
@@ -239,6 +243,15 @@ impl AudioEngine {
         let _ = self.tx.send(Cmd::SetEq(gains));
     }
 
+    /// Play everything at this sample rate, from the next track on. 0 is the
+    /// rate of each track.
+    pub fn set_output_rate(&mut self, rate: u32) {
+        if self.output_rate != rate {
+            self.output_rate = rate;
+            let _ = self.tx.send(Cmd::SetOutputRate(rate));
+        }
+    }
+
     pub fn set_pitch(&mut self, algorithm: PitchAlgorithm, semitones: i32) {
         let _ = self.tx.send(Cmd::SetPitch {
             algorithm,
@@ -296,6 +309,8 @@ struct ThreadState {
     preloader: Arc<Preloader>,
     /// When the device has played the end of the track that ended last.
     tail_until: Option<Instant>,
+    /// The sample rate to play everything at, or 0 for that of each track.
+    fixed_rate: u32,
     /// Sample rates that the device does not accept.
     rejected_rates: Vec<u32>,
 }
@@ -431,17 +446,18 @@ impl ThreadState {
             self.fade_out = None;
             None
         };
-        // Reconfigure the output sink to the track's native sample rate when
-        // possible. During a crossfade the outgoing player still needs the old
-        // sink, so in that case (and if the device rejects the rate) the
-        // ResampleSource above handles conversion continuously instead.
+        // Reconfigure the output sink to the track's native sample rate, or to
+        // the one from the settings, when possible. During a crossfade the
+        // outgoing player still needs the old sink, so in that case (and if the
+        // device rejects the rate) ResampleSource handles the conversion.
         if old.is_none() && self.fade_out.is_none() {
             let current_rate = sink
                 .as_ref()
                 .map(|s| s.config().sample_rate().get())
                 .unwrap_or(0);
-            if current_rate != source_rate && !self.rejected_rates.contains(&source_rate) {
-                self.reopen_sink(sink, current_rate, source_rate);
+            let wanted_rate = if self.fixed_rate > 0 { self.fixed_rate } else { source_rate };
+            if current_rate != wanted_rate && !self.rejected_rates.contains(&wanted_rate) {
+                self.reopen_sink(sink, current_rate, wanted_rate);
             }
         }
         if sink.is_none() {
@@ -752,6 +768,7 @@ impl ThreadState {
             Cmd::SetEq(gains) => {
                 if let Ok(mut g) = self.eq.lock() { *g = gains; }
             }
+            Cmd::SetOutputRate(rate) => self.fixed_rate = rate,
             Cmd::SetPitch { algorithm, semitones } => {
                 let semitones = semitones.clamp(-6, 6);
                 self.pitch_algorithm = algorithm;
@@ -1892,8 +1909,110 @@ impl<I: Source> Source for PositionSource<I> {
     }
 }
 
+fn read_input_frame<I: Source>(input: &mut I, channels: usize, dst: &mut [f32]) -> bool {
+    for ch in 0..channels {
+        match input.next() {
+            Some(sample) => dst[ch] = sample,
+            None => return false,
+        }
+    }
+    true
+}
+
+/// The sinc filter of the resampler, for one side. It passes 20 kHz at 44.1 kHz
+/// and is down by 100 dB at half the sample rate.
+const SINC_ZEROS: usize = 72;
+const SINC_STEPS: usize = 512;
+const SINC_CUTOFF: f64 = 0.955;
+const SINC_KAISER_BETA: f64 = 10.0;
+
+/// Samples of the filter, `SINC_STEPS` per input sample.
+fn sinc_table() -> &'static [f32] {
+    static TABLE: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let bessel = |x: f64| {
+            let (mut sum, mut term, mut k) = (1.0, 1.0, 1.0);
+            while term > sum * 1.0e-12 {
+                term *= (x / (2.0 * k)).powi(2);
+                sum += term;
+                k += 1.0;
+            }
+            sum
+        };
+        let len = SINC_ZEROS * SINC_STEPS;
+        let mut table: Vec<f32> = (0..=len)
+            .map(|i| {
+                let x = std::f64::consts::PI * SINC_CUTOFF * i as f64 / SINC_STEPS as f64;
+                let sinc = if i == 0 { 1.0 } else { x.sin() / x };
+                let window = bessel(SINC_KAISER_BETA * (1.0 - (i as f64 / len as f64).powi(2)).sqrt())
+                    / bessel(SINC_KAISER_BETA);
+                (SINC_CUTOFF * sinc * window) as f32
+            })
+            .collect();
+        table.push(0.0);
+        table
+    })
+}
+
+/// The filter for one conversion, for `SINC_STEPS` positions between two input
+/// samples. Positions between those are interpolated.
+struct SincFilter {
+    /// How many input samples it takes on either side.
+    half: usize,
+    rows: Vec<f32>,
+}
+
+impl SincFilter {
+    /// `step` is how many input samples there are for one of the output.
+    fn new(step: f64, max_half: usize) -> Self {
+        // When there are fewer output than input samples, the filter also has
+        // to remove what the output can't hold.
+        let scale = (1.0 / step).min(1.0);
+        let half = ((SINC_ZEROS as f64 / scale).ceil() as usize).min(max_half);
+        let table = sinc_table();
+        let mut rows = Vec::with_capacity((SINC_STEPS + 1) * 2 * half);
+        for row in 0..=SINC_STEPS {
+            let pos = row as f64 / SINC_STEPS as f64;
+            rows.extend((0..2 * half).map(|i| {
+                let distance = (i as f64 - (half - 1) as f64 - pos).abs();
+                let at = distance * scale * SINC_STEPS as f64;
+                let index = at as usize;
+                if index + 1 >= table.len() {
+                    return 0.0;
+                }
+                let (a, b) = (table[index], table[index + 1]);
+                (a + (b - a) * (at - index as f64) as f32) * scale as f32
+            }));
+        }
+        Self { half, rows }
+    }
+
+    /// The value at `pos` past the middle of `input`, from 0 to 1.
+    fn apply(&self, input: &[f32], pos: f64) -> f32 {
+        const LANES: usize = 8;
+        let taps = 2 * self.half;
+        let at = pos * SINC_STEPS as f64;
+        let row = (at as usize).min(SINC_STEPS - 1);
+        let mix = (at - row as f64) as f32;
+        let (a, b) = self.rows[row * taps..(row + 2) * taps].split_at(taps);
+        let input = &input[..taps];
+        // Separate sums, so that the compiler can use vector instructions.
+        let mut sums = [0.0f32; LANES];
+        let chunks = input.chunks_exact(LANES).zip(a.chunks_exact(LANES)).zip(b.chunks_exact(LANES));
+        for ((x, a), b) in chunks {
+            for i in 0..LANES {
+                sums[i] += x[i] * (a[i] + (b[i] - a[i]) * mix);
+            }
+        }
+        let rest = taps - taps % LANES;
+        let rest: f32 = (rest..taps).map(|i| input[i] * (a[i] + (b[i] - a[i]) * mix)).sum();
+        sums.iter().sum::<f32>() + rest
+    }
+}
+
 /// Converts decoded audio to the output device sample rate/channels and
-/// applies playback-rate (pitch) changes with continuous interpolation.
+/// applies playback-rate (pitch) changes. Samples pass through unchanged if
+/// there is nothing to convert.
 ///
 /// Doing this inside the playback source rather than leaving it to rodio's
 /// mixer is important: the mixer restarts its sample-rate converter at every
@@ -1907,24 +2026,22 @@ struct ResampleSource<I: Source> {
     in_rate: f64,
     out_rate: f64,
     rate: Arc<AtomicU32>,
-    current: Vec<f32>,
-    next: Vec<f32>,
+    /// The input around the current frame, for each channel.
+    input_channels: Vec<Vec<f32>>,
+    /// How many frames that is, without the silence added at the end.
+    frames: usize,
+    read_frame: Vec<f32>,
+    /// The input frame at or before the current position, and how far it is
+    /// past that one.
+    center: usize,
+    pos: f64,
+    /// How many frames to keep before the center.
+    history: usize,
+    filter: SincFilter,
     out_frame: Vec<f32>,
     out_ch: usize,
-    pos: f64,
     step: f64,
-    initialized: bool,
-    ended: bool,
-}
-
-fn read_input_frame<I: Source>(input: &mut I, channels: usize, dst: &mut [f32]) -> bool {
-    for ch in 0..channels {
-        match input.next() {
-            Some(sample) => dst[ch] = sample,
-            None => return false,
-        }
-    }
-    true
+    input_ended: bool,
 }
 
 impl<I: Source> ResampleSource<I> {
@@ -1933,71 +2050,104 @@ impl<I: Source> ResampleSource<I> {
         let out_channels = (out_channels as usize).max(1);
         let in_rate = (input.sample_rate().get() as f64).max(1.0);
         let out_rate = (out_sample_rate.max(1)) as f64;
-        Self {
+        let step = in_rate / out_rate;
+        // The filter gets longer with the step. 6 semitones up is 1.42 times.
+        let history = (SINC_ZEROS as f64 * (step * 1.42).max(1.0)).ceil() as usize + 1;
+        let mut source = Self {
             input,
             in_channels,
             out_channels,
             in_rate,
             out_rate,
             rate,
-            current: vec![0.0; in_channels],
-            next: vec![0.0; in_channels],
+            input_channels: vec![Vec::new(); in_channels],
+            frames: 0,
+            read_frame: vec![0.0; in_channels],
+            center: 0,
+            pos: 0.0,
+            history,
+            filter: SincFilter::new(step, history),
             out_frame: vec![0.0; out_channels],
             out_ch: 0,
-            pos: 0.0,
-            step: in_rate / out_rate,
-            initialized: false,
-            ended: false,
-        }
+            step,
+            input_ended: false,
+        };
+        source.reset_state();
+        source
     }
 
     fn reset_state(&mut self) {
-        self.current.fill(0.0);
-        self.next.fill(0.0);
+        for channel in &mut self.input_channels {
+            channel.clear();
+            channel.resize(self.history, 0.0);
+        }
+        self.frames = self.history;
+        self.center = self.history;
+        self.pos = 0.0;
         self.out_frame.fill(0.0);
         self.out_ch = 0;
-        self.pos = 0.0;
-        self.initialized = false;
-        self.ended = false;
+        self.input_ended = false;
+    }
+
+    /// Read input until there are `count` frames, or silence for them.
+    fn read_until(&mut self, count: usize) {
+        while self.frames < count && !self.input_ended {
+            if read_input_frame(&mut self.input, self.in_channels, &mut self.read_frame) {
+                for (channel, sample) in self.input_channels.iter_mut().zip(&self.read_frame) {
+                    channel.push(*sample);
+                }
+                self.frames += 1;
+            } else {
+                self.input_ended = true;
+            }
+        }
+        if self.input_ended {
+            for channel in &mut self.input_channels {
+                if channel.len() < count {
+                    channel.resize(count, 0.0);
+                }
+            }
+        }
     }
 
     fn prepare_frame(&mut self) -> bool {
-        if self.ended {
-            return false;
-        }
-        if !self.initialized {
-            if !read_input_frame(&mut self.input, self.in_channels, &mut self.current) {
-                self.ended = true;
-                return false;
+        let whole = self.pos.floor();
+        self.center += whole as usize;
+        self.pos -= whole;
+        // Drop old frames now and then, not for every frame.
+        if self.center > self.history + 4096 && self.center <= self.frames {
+            let drop = self.center - self.history;
+            for channel in &mut self.input_channels {
+                channel.drain(..drop);
             }
-            if !read_input_frame(&mut self.input, self.in_channels, &mut self.next) {
-                self.ended = true;
-                return false;
-            }
-            self.initialized = true;
-            self.pos = 0.0;
-        } else {
-            while self.pos >= 1.0 {
-                self.current.copy_from_slice(&self.next);
-                if !read_input_frame(&mut self.input, self.in_channels, &mut self.next) {
-                    self.ended = true;
-                    return false;
-                }
-                self.pos -= 1.0;
-            }
+            self.center -= drop;
+            self.frames -= drop;
         }
         let speed = f32::from_bits(self.rate.load(Ordering::Relaxed)).clamp(0.25, 4.0) as f64;
-        self.step = (self.in_rate * speed / self.out_rate).max(0.0);
-        let frac = self.pos as f32;
-        for out_ch in 0..self.out_channels {
-            let (cur, nxt) = if self.in_channels == 1 {
-                (self.current[0], self.next[0])
-            } else if out_ch < self.in_channels {
-                (self.current[out_ch], self.next[out_ch])
+        let step = self.in_rate * speed / self.out_rate;
+        if step != self.step {
+            self.step = step;
+            self.filter = SincFilter::new(step, self.history);
+        }
+        let half = self.filter.half;
+        self.read_until(self.center + half + 1);
+        if self.center >= self.frames {
+            return false;
+        }
+        let unchanged = self.step == 1.0 && self.pos == 0.0;
+        let first = self.center + 1 - half;
+        for ch in 0..self.out_channels {
+            self.out_frame[ch] = if self.in_channels == 1 && ch > 0 {
+                self.out_frame[0]
+            } else if let Some(channel) = self.input_channels.get(ch) {
+                if unchanged {
+                    channel[self.center]
+                } else {
+                    self.filter.apply(&channel[first..first + 2 * half], self.pos)
+                }
             } else {
-                (0.0, 0.0)
+                0.0
             };
-            self.out_frame[out_ch] = cur + (nxt - cur) * frac;
         }
         true
     }
@@ -3559,5 +3709,63 @@ mod tests {
         for t in [plain, slow] {
             let _ = std::fs::remove_file(stream_cache_path(&t.url));
         }
+    }
+
+    /// Converts a sine and returns what comes out for it, and everything that
+    /// is not the sine, both relative to the input in dB.
+    fn resample_sine(freq: f64, from: u32, to: u32, speed: f32) -> (f64, f64) {
+        let data: Vec<f32> = (0..from as usize / 5)
+            .flat_map(|i| [(TAU_F64 * freq * i as f64 / from as f64).sin() as f32 * 0.5; 2])
+            .collect();
+        let rate = Arc::new(AtomicU32::new(speed.to_bits()));
+        let out: Vec<f32> = ResampleSource::new(VecSource { data, index: 0, rate: from }, to, 2, rate).collect();
+        let left: Vec<f64> = out.iter().step_by(2).map(|s| *s as f64).collect();
+        let middle = &left[left.len() / 4..left.len() * 3 / 4];
+        let w = TAU_F64 * freq * speed as f64 / to as f64;
+        // Least squares fit of the sine, so that nothing leaks into the rest.
+        let (mut ss, mut sc, mut cc, mut xs, mut xc) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for (i, x) in middle.iter().enumerate() {
+            let (s, c) = (w * i as f64).sin_cos();
+            ss += s * s; sc += s * c; cc += c * c; xs += x * s; xc += x * c;
+        }
+        let det = ss * cc - sc * sc;
+        let (a, b) = ((xs * cc - xc * sc) / det, (xc * ss - xs * sc) / det);
+        let rest: f64 = middle.iter().enumerate().map(|(i, x)| {
+            let (s, c) = (w * i as f64).sin_cos();
+            (x - a * s - b * c).powi(2)
+        }).sum::<f64>() / middle.len() as f64;
+        let db = |power: f64| 10.0 * (power / 0.125).max(1e-20).log10();
+        (db((a * a + b * b) / 2.0), db(rest))
+    }
+
+    #[test]
+    fn resampling_is_transparent() {
+        for (from, to) in [(44_100, 48_000), (48_000, 44_100), (96_000, 44_100), (44_100, 192_000), (192_000, 48_000)] {
+            for freq in [1_000.0, 19_000.0] {
+                let (level, rest) = resample_sine(freq, from, to, 1.0);
+                assert!(level.abs() < 0.05, "{from} to {to}: {freq} Hz changed by {level:.3} dB");
+                assert!(rest < -90.0, "{from} to {to}: {freq} Hz has distortion at {rest:.1} dB");
+            }
+        }
+        // 30 kHz does not fit into 44.1 kHz. It must not come back as 14.1 kHz.
+        let data: Vec<f32> = (0..20_000)
+            .flat_map(|i| [(TAU_F64 * 30_000.0 * i as f64 / 96_000.0).sin() as f32 * 0.5; 2])
+            .collect();
+        let rate = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let out: Vec<f32> = ResampleSource::new(VecSource { data, index: 0, rate: 96_000 }, 44_100, 2, rate).collect();
+        let peak = out[out.len() / 4..out.len() * 3 / 4].iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(peak < 0.5e-4, "aliasing at {peak}");
+    }
+
+    #[test]
+    fn resampling_keeps_samples_and_length() {
+        let data: Vec<f32> = (0..20_000).map(|i| ((i * 7919) % 2001) as f32 / 1000.0 - 1.0).collect();
+        let convert = |to: u32| -> Vec<f32> {
+            let rate = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+            ResampleSource::new(VecSource { data: data.clone(), index: 0, rate: 48_000 }, to, 2, rate).collect()
+        };
+        assert_eq!(convert(48_000), data, "changed samples that need no conversion");
+        assert_eq!(convert(96_000).len(), 40_000);
+        assert_eq!(convert(24_000).len(), 10_000);
     }
 }
