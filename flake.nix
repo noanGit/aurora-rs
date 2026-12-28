@@ -46,27 +46,13 @@
                 ./build.rs
                 ./src
                 ./assets
+                ./vendor
               ];
             };
 
-            # Every dependency comes from crates.io and is checked against the
-            # checksums in Cargo.lock.
+            # Registry dependencies are checked against checksums in Cargo.lock;
+            # egui-wgpu is patched in ./vendor via [patch.crates-io] in Cargo.toml.
             cargoLock.lockFile = ./Cargo.lock;
-
-            # egui-wgpu queues a frame's uploads before acquiring the surface and
-            # returns without submitting them if that fails, so staging memory
-            # grows without bound. Submit them on the error path too.
-            postPatch = ''
-              crate=$(echo "$cargoDepsCopy"/egui-wgpu-0.32.3 "$cargoDepsCopy"/*/egui-wgpu-0.32.3 | tr ' ' '\n' | grep -v '[*]' | head -n1)
-              cp -rL "$crate" egui-wgpu-patched
-              chmod -R u+w egui-wgpu-patched
-              rm -rf "$crate"
-              mv egui-wgpu-patched "$crate"
-              substituteInPlace "$crate/src/winit.rs" --replace-fail \
-                'Err(err) => match (*self.configuration.on_surface_error)(err) {' \
-                'Err(err) => match { render_state.queue.submit(user_cmd_bufs); (*self.configuration.on_surface_error)(err) } {'
-              sed -i 's/"files":{[^}]*}/"files":{}/' "$crate/.cargo-checksum.json"
-            '';
 
             nativeBuildInputs = with pkgs; [
               pkg-config

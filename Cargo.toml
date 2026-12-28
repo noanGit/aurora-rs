@@ -27,6 +27,11 @@ zbus = "5"
 raw-window-handle = "0.6"
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Performance", "Win32_System_Pipes", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
+[patch.crates-io]
+# Patched egui-wgpu 0.32.3: submit queued GPU uploads when surface frame
+# acquisition fails so pending uploads cannot accumulate without bound.
+egui-wgpu = { path = "vendor/egui-wgpu" }
+
 [profile.release]
 opt-level = 2
 lto = "thin"
