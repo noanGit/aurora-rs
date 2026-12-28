@@ -5401,71 +5401,12 @@ fn paint_mix_cell(
     ];
     let painter = ui.painter().clone();
     if let Some(tex) = images.cover(ui.ctx(), cover_id, rect.width()) {
-        let w = rect.width().max(1.0);
-        let h = rect.height().max(1.0);
-        let uv_for = |p: Pos2| Pos2::new((p.x - rect.min.x) / w, (p.y - rect.min.y) / h);
-        let mut mesh = egui::Mesh::with_texture(tex);
-        mesh.vertices.push(egui::epaint::Vertex {
-            pos: rect.center(),
-            uv: Pos2::new(0.5, 0.5),
-            color: Color32::WHITE,
-        });
-        let mut perim: Vec<Pos2> = Vec::new();
-        let segs = 6;
-        let corners = [
-            (
-                Pos2::new(rect.min.x + rad[0], rect.min.y + rad[0]),
-                std::f32::consts::PI,
-                1.5 * std::f32::consts::PI,
-                rad[0],
-                rect.left_top(),
-            ),
-            (
-                Pos2::new(rect.max.x - rad[1], rect.min.y + rad[1]),
-                1.5 * std::f32::consts::PI,
-                2.0 * std::f32::consts::PI,
-                rad[1],
-                rect.right_top(),
-            ),
-            (
-                Pos2::new(rect.max.x - rad[2], rect.max.y - rad[2]),
-                0.0,
-                0.5 * std::f32::consts::PI,
-                rad[2],
-                rect.right_bottom(),
-            ),
-            (
-                Pos2::new(rect.min.x + rad[3], rect.max.y - rad[3]),
-                0.5 * std::f32::consts::PI,
-                std::f32::consts::PI,
-                rad[3],
-                rect.left_bottom(),
-            ),
-        ];
-        for (c, a0, a1, r, sharp) in corners {
-            if r <= 0.5 {
-                perim.push(sharp);
-            } else {
-                for i in 0..=segs {
-                    let a = a0 + (a1 - a0) * (i as f32 / segs as f32);
-                    perim.push(Pos2::new(c.x + r * a.cos(), c.y + r * a.sin()));
-                }
-            }
-        }
-        for p in &perim {
-            mesh.vertices.push(egui::epaint::Vertex {
-                pos: *p,
-                uv: uv_for(*p),
-                color: Color32::WHITE,
-            });
-        }
-        let n = perim.len() as u32;
-        for i in 0..n {
-            let a = 1 + i;
-            let b = 1 + (i + 1) % n;
-            mesh.indices.extend_from_slice(&[0, a, b]);
-        }
-        painter.with_clip_rect(rect).add(egui::Shape::mesh(mesh));
+        // egui smooths the edges of its own shapes, but not of raw meshes.
+        let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        painter.add(
+            egui::epaint::RectShape::filled(rect, corner_radius_from(rad), Color32::WHITE)
+                .with_texture(tex, whole),
+        );
     } else {
         let (top, bot) = default_cover_colors(if key.trim().is_empty() { title } else { key });
         let mid_y = rect.center().y;
