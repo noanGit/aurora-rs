@@ -4658,6 +4658,7 @@ impl App {
         let events = self.audio.poll();
         for ev in events { self.handle_audio_event(ev); }
         self.audio.set_output_rate(self.cfg.output_rate());
+        self.audio.set_output_buffer(self.cfg.output_buffer());
         self.audio.set_cache_limit(self.cfg.audio_cache_limit());
         self.update_preload();
         self.apply_audio_volume();

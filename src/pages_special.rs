@@ -2297,6 +2297,19 @@ fn pane_playback(app: &mut App, ui: &mut egui::Ui, theme: &Theme) -> bool {
             app.cfg.output_sample_rate = v.parse().unwrap_or(0);
             dirty = true;
         }
+        let buffer_opts = [("50", "Normal"), ("100", "Large"), ("200", "Very large")];
+        if let Some(v) = choice_row(
+            ui,
+            "pb:buffer",
+            "Output Buffer",
+            "A larger buffer prevents dropouts when the computer is busy, but the volume and other controls take a little longer to react. Applies from the next song.",
+            &buffer_opts,
+            &app.cfg.output_buffer().to_string(),
+            theme,
+        ) {
+            app.cfg.output_buffer_ms = v.parse().unwrap_or(0);
+            dirty = true;
+        }
         let fade = app.cfg.fade_ms;
         if let Some(v) = spin_row(
             ui,

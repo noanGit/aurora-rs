@@ -49,6 +49,7 @@ enum Cmd {
     Seek(i64),
     SetEq([f64; 5]),
     SetOutputRate(u32),
+    SetOutputBuffer(u32),
     SetPitch {
         algorithm: PitchAlgorithm,
         semitones: i32,
@@ -65,6 +66,7 @@ pub struct AudioEngine {
     eq: Arc<Mutex<[f64; 5]>>,
     preloader: Arc<Preloader>,
     output_rate: u32,
+    output_buffer_ms: u32,
     next_generation: u64,
 }
 
@@ -108,7 +110,10 @@ impl AudioEngine {
             last_tick: std::time::Instant::now(),
             preloader: preloader.clone(),
             tail_until: None,
+            output_tail: output_tail(DEFAULT_BUFFER_MS),
             fixed_rate: 0,
+            buffer_ms: DEFAULT_BUFFER_MS,
+            sink_buffer_ms: DEFAULT_BUFFER_MS,
             rejected_rates: Vec::new(),
         };
 
@@ -130,6 +135,7 @@ impl AudioEngine {
             eq,
             preloader,
             output_rate: 0,
+            output_buffer_ms: DEFAULT_BUFFER_MS,
             next_generation: 0,
         }
     }
@@ -252,6 +258,14 @@ impl AudioEngine {
         }
     }
 
+    /// How long the output buffer should be, from the next track on.
+    pub fn set_output_buffer(&mut self, ms: u32) {
+        if self.output_buffer_ms != ms {
+            self.output_buffer_ms = ms;
+            let _ = self.tx.send(Cmd::SetOutputBuffer(ms));
+        }
+    }
+
     pub fn set_pitch(&mut self, algorithm: PitchAlgorithm, semitones: i32) {
         let _ = self.tx.send(Cmd::SetPitch {
             algorithm,
@@ -309,15 +323,38 @@ struct ThreadState {
     preloader: Arc<Preloader>,
     /// When the device has played the end of the track that ended last.
     tail_until: Option<Instant>,
+    /// How long the output takes to play what it has buffered.
+    output_tail: Duration,
     /// The sample rate to play everything at, or 0 for that of each track.
     fixed_rate: u32,
+    /// The length of the output buffer from the settings, and the one that the
+    /// sink was opened with.
+    buffer_ms: u32,
+    sink_buffer_ms: u32,
     /// Sample rates that the device does not accept.
     rejected_rates: Vec<u32>,
 }
 
+/// The length that rodio aims for by default.
+pub const DEFAULT_BUFFER_MS: u32 = 50;
+
 /// A track has ended for us when its last samples are in the output buffer.
-/// That holds up to 100 ms, and the system adds some of its own.
-const OUTPUT_TAIL: Duration = Duration::from_millis(150);
+/// There are two of those, up to a third longer than asked for because of the
+/// rounding, and the system adds some of its own.
+fn output_tail(buffer_ms: u32) -> Duration {
+    Duration::from_millis(buffer_ms as u64 * 8 / 3 + 50)
+}
+
+/// The size of the output buffer in frames: the power of two closest to
+/// `buffer_ms`. It has to grow with the sample rate to last equally long.
+fn buffer_frames(sample_rate: u32, buffer_ms: u32) -> u32 {
+    let frames = (sample_rate as u64 * buffer_ms as u64 / 1000).clamp(MIN_BUFFER_FRAMES as u64, 1 << 20) as u32;
+    let above = frames.next_power_of_two();
+    let below = (above / 2).max(MIN_BUFFER_FRAMES);
+    if frames - below.min(frames) <= above - frames { below } else { above }
+}
+
+const MIN_BUFFER_FRAMES: u32 = 512;
 /// DACs are mute for a moment when their sample rate changes.
 const RATE_CHANGE_SILENCE: Duration = Duration::from_millis(300);
 
@@ -386,7 +423,7 @@ impl ThreadState {
         self.load_decoder(decoder, duration_hint_ms, sink, sink_error, fade_in_ms, keep_old);
     }
 
-    /// Move the output to another sample rate without losing the end of the
+    /// Move the output to another sample rate or buffer size without losing the end of the
     /// last track or the start of the next one.
     fn reopen_sink(&mut self, sink: &mut Option<MixerDeviceSink>, old_rate: u32, new_rate: u32) {
         if let Some(until) = self.tail_until.take() {
@@ -395,15 +432,17 @@ impl ThreadState {
         // Close the old stream first. The system can only change the rate of
         // the device once nothing uses it any more.
         *sink = None;
-        *sink = open_sink_at_rate(new_rate);
+        *sink = open_sink(new_rate, self.buffer_ms);
         if sink.is_some() {
             // An empty sink plays silence.
             std::thread::sleep(RATE_CHANGE_SILENCE);
         } else {
             self.rejected_rates.push(new_rate);
-            *sink = open_sink_at_rate(old_rate)
+            *sink = open_sink(old_rate, self.buffer_ms)
                 .or_else(|| rodio::DeviceSinkBuilder::open_default_sink().ok());
         }
+        self.sink_buffer_ms = self.buffer_ms;
+        self.output_tail = output_tail(self.buffer_ms);
     }
 
     fn load_decoder<S>(
@@ -456,8 +495,10 @@ impl ThreadState {
                 .map(|s| s.config().sample_rate().get())
                 .unwrap_or(0);
             let wanted_rate = if self.fixed_rate > 0 { self.fixed_rate } else { source_rate };
-            if current_rate != wanted_rate && !self.rejected_rates.contains(&wanted_rate) {
-                self.reopen_sink(sink, current_rate, wanted_rate);
+            let new_rate = if self.rejected_rates.contains(&wanted_rate) { current_rate } else { wanted_rate };
+            let new_buffer = sink.is_some() && self.sink_buffer_ms != self.buffer_ms;
+            if new_rate != current_rate || new_buffer {
+                self.reopen_sink(sink, current_rate, new_rate);
             }
         }
         if sink.is_none() {
@@ -769,6 +810,7 @@ impl ThreadState {
                 if let Ok(mut g) = self.eq.lock() { *g = gains; }
             }
             Cmd::SetOutputRate(rate) => self.fixed_rate = rate,
+            Cmd::SetOutputBuffer(ms) => self.buffer_ms = ms,
             Cmd::SetPitch { algorithm, semitones } => {
                 let semitones = semitones.clamp(-6, 6);
                 self.pitch_algorithm = algorithm;
@@ -853,7 +895,7 @@ impl ThreadState {
         if ended_now {
             if !self.ended {
                 self.ended = true;
-                self.tail_until = Some(Instant::now() + OUTPUT_TAIL);
+                self.tail_until = Some(Instant::now() + self.output_tail);
                 self.set_playing(false);
                 self.emit(AudioEvent::TrackEnded);
             }
@@ -865,13 +907,19 @@ impl ThreadState {
 /// Open the default output at a specific native track sample rate if the
 /// device accepts that configuration. Returns None when unsupported so the
 /// caller can keep the current sink and let ResampleSource convert.
-fn open_sink_at_rate(sample_rate: u32) -> Option<MixerDeviceSink> {
+fn open_sink(sample_rate: u32, buffer_ms: u32) -> Option<MixerDeviceSink> {
     let rate = std::num::NonZeroU32::new(sample_rate)?;
-    rodio::DeviceSinkBuilder::from_default_device()
-        .ok()?
-        .with_sample_rate(rate)
-        .open_stream()
-        .ok()
+    let builder = || Some(rodio::DeviceSinkBuilder::from_default_device().ok()?.with_sample_rate(rate));
+    // The device may not have room for a buffer this large.
+    let mut frames = buffer_frames(sample_rate, buffer_ms);
+    while frames >= MIN_BUFFER_FRAMES {
+        let sink = builder()?.with_buffer_size(rodio::cpal::BufferSize::Fixed(frames)).open_stream();
+        if let Ok(sink) = sink {
+            return Some(sink);
+        }
+        frames /= 2;
+    }
+    builder()?.open_stream().ok()
 }
 
 fn audio_thread_main(cmd_rx: Receiver<Cmd>, mut state: ThreadState) {
@@ -3767,5 +3815,21 @@ mod tests {
         assert_eq!(convert(48_000), data, "changed samples that need no conversion");
         assert_eq!(convert(96_000).len(), 40_000);
         assert_eq!(convert(24_000).len(), 10_000);
+    }
+
+    #[test]
+    fn output_buffer_lasts_equally_long_at_every_rate() {
+        // What rodio picks for the usual rates.
+        assert_eq!(buffer_frames(44_100, DEFAULT_BUFFER_MS), 2048);
+        assert_eq!(buffer_frames(48_000, DEFAULT_BUFFER_MS), 2048);
+        for ms in crate::model::OUTPUT_BUFFERS_MS {
+            for rate in [8_000, 44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000] {
+                let frames = buffer_frames(rate, ms);
+                let length = frames as f64 * 1000.0 / rate as f64;
+                assert!(length > ms as f64 * 0.7, "{frames} frames at {rate} Hz are only {length:.0} ms");
+                let both = Duration::from_secs_f64(2.0 * length / 1000.0);
+                assert!(output_tail(ms) > both, "{frames} frames at {rate} Hz outlast the tail");
+            }
+        }
     }
 }

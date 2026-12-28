@@ -99,6 +99,7 @@ impl Default for MixPreferences {
 
 pub const MAX_PRELOAD_TRACKS: i32 = 20;
 pub const OUTPUT_SAMPLE_RATES: [u32; 5] = [44_100, 48_000, 96_000, 192_000, 384_000];
+pub const OUTPUT_BUFFERS_MS: [u32; 3] = [50, 100, 200];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
@@ -120,6 +121,7 @@ pub struct Config {
     #[serde(default = "preload_tracks")] pub preload_tracks: i32,
     /// 0 plays every song at its own sample rate.
     #[serde(default)] pub output_sample_rate: u32,
+    #[serde(default = "output_buffer")] pub output_buffer_ms: u32,
     #[serde(default)] pub last_queue: Vec<Song>,
     #[serde(default)] pub last_track: i32,
     #[serde(default)] pub replay_gain: bool,
@@ -213,6 +215,7 @@ fn off() -> String { "off".into() }
 fn fade() -> i32 { 50 }
 fn crossfade_sec() -> i32 { 3 }
 fn preload_tracks() -> i32 { 3 }
+fn output_buffer() -> u32 { crate::audio::DEFAULT_BUFFER_MS }
 fn half() -> f64 { 0.5 }
 fn cache_mb() -> i32 { 2048 }
 fn ext_url() -> String { "127.0.0.1".into() }
@@ -256,6 +259,10 @@ impl Config {
     pub fn output_rate(&self) -> u32 {
         if OUTPUT_SAMPLE_RATES.contains(&self.output_sample_rate) { self.output_sample_rate } else { 0 }
     }
+    /// How long the output buffer should be.
+    pub fn output_buffer(&self) -> u32 {
+        if OUTPUT_BUFFERS_MS.contains(&self.output_buffer_ms) { self.output_buffer_ms } else { output_buffer() }
+    }
     /// How many tracks of the queue to download ahead of the current one.
     pub fn preload_count(&self) -> usize {
         self.preload_tracks.clamp(0, MAX_PRELOAD_TRACKS) as usize
@@ -270,7 +277,7 @@ impl Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            current_server: String::new(), servers: vec![], volume: 1.0, accent: default_accent(), appearance: dark(), motion: standard(), startup_animation_enabled: true, language: crate::i18n::normalize_language_setting("").to_string(), stream_quality: lossless(), max_bitrate: normalize_stream_quality("lossless").1, shuffle: false, repeat: off(), fade_ms: 50, crossfade: false, crossfade_sec: 3, preload_tracks: preload_tracks(), output_sample_rate: 0, last_queue: vec![], last_track: 0, replay_gain: false, scrobble_enabled: true, scrobble_threshold: 0.5, beta_karaoke_lyrics: true, translate_lyrics: false, lyrics_offset: 0.0, download_quality: high(), offline_mode: false, cache_enabled: true, cache_max_size_mb: 2048, beta_features_enabled: false, debug_overlay_enabled: false, external_service_url: ext_url(), external_service_port: 5030, slskd_username: slskd(), lastfm_username: String::new(), listenbrainz_username: String::new(), wrapped_show_on_home: false, radar_enabled: true, home_title_style: server_style(), home_custom_title: String::new(), show_stats_on_home: true, home_section_order: home_order(), selected_music_folder_ids: vec![], cover_size: large(), mix_preferences: MixPreferences::default(), lyrics_server_enabled: false, lyrics_server_address: String::new(), lyrics_server_user: String::new(), discord_enabled: true, discord_rpc_enabled: true, discord_client_id: String::new(), eq_preset: eq_default(), eq_custom_bands: eq_bands(), window_width: 1440, window_height: 900, window_mode: windowed(), window_x: None, window_y: None, zoom_factor: 1.0, mac_titlebar: false, pitch_algorithm: repitch(),
+            current_server: String::new(), servers: vec![], volume: 1.0, accent: default_accent(), appearance: dark(), motion: standard(), startup_animation_enabled: true, language: crate::i18n::normalize_language_setting("").to_string(), stream_quality: lossless(), max_bitrate: normalize_stream_quality("lossless").1, shuffle: false, repeat: off(), fade_ms: 50, crossfade: false, crossfade_sec: 3, preload_tracks: preload_tracks(), output_sample_rate: 0, output_buffer_ms: output_buffer(), last_queue: vec![], last_track: 0, replay_gain: false, scrobble_enabled: true, scrobble_threshold: 0.5, beta_karaoke_lyrics: true, translate_lyrics: false, lyrics_offset: 0.0, download_quality: high(), offline_mode: false, cache_enabled: true, cache_max_size_mb: 2048, beta_features_enabled: false, debug_overlay_enabled: false, external_service_url: ext_url(), external_service_port: 5030, slskd_username: slskd(), lastfm_username: String::new(), listenbrainz_username: String::new(), wrapped_show_on_home: false, radar_enabled: true, home_title_style: server_style(), home_custom_title: String::new(), show_stats_on_home: true, home_section_order: home_order(), selected_music_folder_ids: vec![], cover_size: large(), mix_preferences: MixPreferences::default(), lyrics_server_enabled: false, lyrics_server_address: String::new(), lyrics_server_user: String::new(), discord_enabled: true, discord_rpc_enabled: true, discord_client_id: String::new(), eq_preset: eq_default(), eq_custom_bands: eq_bands(), window_width: 1440, window_height: 900, window_mode: windowed(), window_x: None, window_y: None, zoom_factor: 1.0, mac_titlebar: false, pitch_algorithm: repitch(),
         }
     }
 }
