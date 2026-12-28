@@ -13,9 +13,9 @@
   <a href="https://github.com/adrbn/aura"><img src="https://img.shields.io/badge/Aura-unofficial%20port-121212" alt="Unofficial port of Aura" /></a>
   <a href="https://github.com/noanGit/aurora-rs/releases/latest"><img src="https://img.shields.io/badge/status-beta-FFB020" alt="Beta" /></a>
   <a href="https://github.com/noanGit/aurora-rs/releases/latest"><img src="https://img.shields.io/badge/Platform-Linux%20%7C%20Windows-0078D4" alt="Platform: Linux and Windows" /></a>
-  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.85%2B-000000?logo=rust&logoColor=white" alt="Rust 1.85+" /></a>
-  <a href="https://github.com/emilk/egui"><img src="https://img.shields.io/badge/UI-egui%200.32-FF2E54" alt="egui 0.32" /></a>
-  <a href="https://wgpu.rs/"><img src="https://img.shields.io/badge/Renderer-wgpu%2025-7B61FF" alt="wgpu 25" /></a>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.92%2B-000000?logo=rust&logoColor=white" alt="Rust 1.92+" /></a>
+  <a href="https://github.com/emilk/egui"><img src="https://img.shields.io/badge/UI-egui%200.34-FF2E54" alt="egui 0.34" /></a>
+  <a href="https://wgpu.rs/"><img src="https://img.shields.io/badge/Renderer-wgpu%2029-7B61FF" alt="wgpu 29" /></a>
   <a href="https://www.navidrome.org/"><img src="https://img.shields.io/badge/Server-Navidrome%20%2F%20Subsonic-1B9AAA" alt="Navidrome / Subsonic" /></a>
   <a href="https://github.com/noanGit/aurora-rs/releases/latest"><img src="https://img.shields.io/github/v/release/noanGit/aurora-rs?label=release&color=FF2E54" alt="Latest release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue" alt="License: GPL-3.0" /></a>
@@ -122,7 +122,7 @@ Local data uses `~/.config/aurora`, `~/.local/share/aurora` and `~/.cache/aurora
 
 ### Prerequisites
 
-* Rust **1.85+** (edition 2024)
+* Rust **1.92+** (edition 2024)
 * A working audio output (PipeWire / PulseAudio / ALSA on Linux, WASAPI on Windows)
 * A Vulkan-capable GPU and driver on Linux and Windows (Aurora uses Vulkan only, never Direct3D/DX12)
 * On Linux: the usual X11 / Wayland libraries and audio development packages for the Rust crates
@@ -152,9 +152,9 @@ The executable is written to `target/x86_64-pc-windows-gnu/release/aurora.exe`.
 
 ## Architecture & Tech Stack
 
-* **Language:** Rust 1.85+ (edition 2024)
-* **UI:** egui 0.32 + eframe, custom Aurora dark/light themes, Vavin Condensed headings, embedded PNG icons and rounded cover cache
-* **Rendering:** wgpu 25 — Vulkan only on Linux and Windows (never Direct3D/DX12); FIFO vsync present mode
+* **Language:** Rust 1.92+ (edition 2024)
+* **UI:** egui 0.34 + eframe, custom Aurora dark/light themes, Vavin Condensed headings, embedded PNG icons and rounded cover cache
+* **Rendering:** wgpu 29 — Vulkan only on Linux and Windows (never Direct3D/DX12); FIFO vsync present mode
 * **Audio:** rodio + CPAL, MP3 / FLAC / WAV decoding, varispeed pitch, fades, crossfade and a 5-band peaking equalizer
 * **Backend:** Subsonic / OpenSubsonic REST 1.16.1 with blocking `reqwest` + rustls, resumable HTTP Range downloads, local API/cover/audio caches
 * **Metadata & extras:** LRCLIB lyrics, Deezer public catalogue for Radar and artwork, GitHub Releases API for self-updates

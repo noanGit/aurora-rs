@@ -36,15 +36,17 @@ pub fn bold_family() -> FontFamily { FontFamily::Name(Arc::from("bold")) }
 
 /// Identity key for the current egui font atlas. Cached galleys embed glyph
 /// UVs from the atlas, so they must be rebuilt whenever egui recreates fonts
-/// (theme/coverage change, added font, DPI change, atlas growth/full reset).
-/// We hold a clone of the atlas Arc in context data so a newly allocated atlas
-/// can never reuse the same address and be mistaken for the old one.
+/// (theme/coverage change, added font, full atlas). egui drops its galley cache
+/// at the same moment, so a small probe galley then gets a new address. We keep
+/// a clone of it in context data so that address can't be reused.
 pub fn font_cache_key(ctx: &egui::Context) -> u64 {
     use std::any::Any;
     use std::sync::Arc;
-    let atlas = ctx.fonts(|f| f.texture_atlas());
-    let ptr = Arc::as_ptr(&atlas) as usize;
-    let retained: Arc<dyn Any + Send + Sync> = atlas;
+    let probe = ctx.fonts_mut(|f| {
+        f.layout_no_wrap("A".to_owned(), egui::FontId::proportional(14.0), Color32::WHITE)
+    });
+    let ptr = Arc::as_ptr(&probe) as usize;
+    let retained: Arc<dyn Any + Send + Sync> = probe;
     let id = egui::Id::new("aura_font_atlas_epoch");
     ctx.data_mut(|d| {
         if let Some((old_ptr, epoch, keep)) =
@@ -234,18 +236,21 @@ pub fn apply_style(ctx: &egui::Context, theme: &Theme) {
     visuals.selection.bg_fill = with_alpha(theme.accent, 0x66);
     visuals.selection.stroke = Stroke::new(1.0, theme.accent);
     // Linear coverage in both modes. egui's sharper dark-mode curve (2c-c^2)
-    // hardens glyph edges, which looks jagged on unhinted text at 1x scale.
-    visuals.text_alpha_from_coverage = egui::epaint::AlphaFromCoverage::Linear;
+    // hardens glyph edges, which looks jagged at 1x scale.
+    visuals.text_options.alpha_from_coverage = egui::epaint::AlphaFromCoverage::Linear;
     visuals.window_corner_radius = CornerRadius::same(12);
     visuals.window_stroke = Stroke::new(1.0, theme.glass_edge);
     ctx.set_visuals(visuals);
-    let mut style = (*ctx.style()).clone();
+    let mut style = (*ctx.global_style()).clone();
     style.spacing.item_spacing = Vec2::new(8.0, 8.0);
     style.spacing.button_padding = Vec2::new(8.0, 5.0);
     style.spacing.scroll.bar_width = 8.0;
     style.spacing.scroll.floating = true;
+    // egui fades scroll edges toward a flat panel colour, which would show as
+    // bands over the aurora background.
+    style.spacing.scroll.fade.strength = 0.0;
     style.animation_time = 0.18;
-    ctx.set_style(style);
+    ctx.set_global_style(style);
     // Double the default mouse-wheel scroll step (egui default is 40 px/line).
     ctx.options_mut(|o| o.input_options.line_scroll_speed = 80.0);
     // Snap text origins to physical pixels; unsnapped fractional origins are
@@ -688,7 +693,7 @@ fn grid_mesh(rect: Rect, dark: bool) -> Mesh {
 
 fn draw_grid(ui: &egui::Ui, rect: Rect) {
     if rect.width() <= 0.0 || rect.height() <= 0.0 { return; }
-    let dark = ui.ctx().style().visuals.dark_mode;
+    let dark = ui.ctx().global_style().visuals.dark_mode;
     let key = GridMeshKey {
         min_x: rect.min.x.to_bits(),
         min_y: rect.min.y.to_bits(),

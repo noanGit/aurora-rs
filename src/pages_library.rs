@@ -282,7 +282,7 @@ pub fn draw_library_page(app: &mut App, ui: &mut Ui, rect: Rect) -> bool {
         return false;
     }
     let th = app.theme();
-    let vh = ui.ctx().screen_rect().height().max(rect.height());
+    let vh = ui.ctx().content_rect().height().max(rect.height());
     let sc = (vh / 900.0).clamp(0.66, 1.0);
     let is_detail = matches!(route, Route::Detail(..));
     sub_ui(ui, rect, |ui| match route {
@@ -1128,11 +1128,10 @@ fn draw_pager(
         };
         let te = egui::TextEdit::singleline(pager_edit)
             .id(edit_id)
-            .frame(false)
+            .frame(egui::Frame::NONE)
             .font(widgets::font(13.0))
             .text_color(th.text)
-            .hint_text(hint)
-            .hint_text_font(widgets::font(13.0))
+            .hint_text(hint.font(widgets::font(13.0)))
             .horizontal_align(Align::Center)
             .vertical_align(Align::Center)
             .desired_width(edit_rect.width())
@@ -2034,10 +2033,11 @@ fn home_wrapped_card(app: &mut App, ui: &mut Ui, th: &Theme, rect: Rect) -> bool
     theme::fill_rrect(&painter, rect, 14.0, theme::card_fill(th, ht));
     let cover = 64.0;
     let cover_rect = Rect::from_min_size(
-        pos2(rect.left() + 14.0, rect.center().y - cover * 0.5),
+        // Whole pixels, so the resampled icon is not filtered a second time.
+        pos2((rect.left() + 14.0).round(), (rect.center().y - cover * 0.5).round()),
         Vec2::splat(cover),
     );
-    if let Some(tex) = app.images.embedded(ui.ctx(), "appicon/aurora_256.png") {
+    if let Some(tex) = app.images.embedded(ui.ctx(), "appicon/aurora_256.png", cover) {
         // Clip the app icon to the tile shape with the featherable rounded-rect
         // primitive instead of drawing a dark square shadow behind the PNG's
         // transparent rounded corners (those corners showed up as grey horns

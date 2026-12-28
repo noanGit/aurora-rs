@@ -1049,7 +1049,7 @@ fn text_field(
         Color32::from_rgb(0x7C, 0x7C, 0x84)
     };
     let font = widgets::font(14.0);
-    let row_h = ui.fonts(|f| f.row_height(&font)).max(16.0);
+    let row_h = ui.fonts_mut(|f| f.row_height(&font)).max(16.0);
     let inner = Rect::from_min_size(
         Pos2::new(rect.left() + 10.0, rect.center().y - row_h / 2.0),
         Vec2::new((rect.width() - 20.0).max(8.0), row_h),
@@ -1058,10 +1058,9 @@ fn text_field(
         ui.add(
             egui::TextEdit::singleline(value)
                 .id(id)
-                .frame(false)
+                .frame(egui::Frame::NONE)
                 .password(password)
-                .hint_text(egui::RichText::new(hint).color(hint_col))
-                .hint_text_font(font.clone())
+                .hint_text(egui::RichText::new(hint).color(hint_col).font(font.clone()))
                 .font(font)
                 .text_color(fg)
                 .margin(egui::Margin::ZERO)

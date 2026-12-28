@@ -289,7 +289,7 @@ pub fn layout_colored_row(
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
     append_colored_words(&mut job, text, font, base, lit, progress, cursor);
-    ctx.fonts(|f| f.layout_job(job))
+    ctx.fonts_mut(|f| f.layout_job(job))
 }
 
 #[cfg(test)]

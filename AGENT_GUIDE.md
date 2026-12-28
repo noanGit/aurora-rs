@@ -1,6 +1,6 @@
 # Aurora development guide
 
-Aurora. Based on Aura. This is an unofficial Rust + egui 0.32 + wgpu (Vulkan) port of the
+Aurora. Based on Aura. This is an unofficial Rust + egui 0.34 + wgpu (Vulkan) port of the
 official Aura project: https://github.com/adrbn/aura
 
 ## Architecture

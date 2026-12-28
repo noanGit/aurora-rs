@@ -728,14 +728,26 @@ impl ImageCache {
         self.icons.insert(key, handle);
         Some(id)
     }
-    pub fn embedded(&mut self, ctx: &egui::Context, name: &str) -> Option<TextureId> {
-        let key = format!("embedded:{}", name);
+    /// Embedded PNG, resampled to the physical pixel size it is drawn at.
+    /// Textures have no mipmaps, so shrinking a large one on the GPU aliases.
+    pub fn embedded(&mut self, ctx: &egui::Context, name: &str, size: f32) -> Option<TextureId> {
+        let px = ((size * ctx.pixels_per_point()).round() as u32).max(1);
+        let key = format!("embedded:{}:{}", name, px);
         if let Some(t) = self.icons.get(&key) { return Some(t.id()); }
         let bytes = crate::assets::asset_bytes(name)?;
-        let img = image::load_from_memory(bytes).ok()?;
-        let rgba = img.to_rgba8();
-        let (w, h) = rgba.dimensions();
-        let image = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
+        let mut rgba = image::load_from_memory(bytes).ok()?.to_rgba8();
+        // Resample with premultiplied alpha so transparent pixels don't bleed
+        // their colour into the edges.
+        for p in rgba.pixels_mut() {
+            let a = p[3] as u16;
+            for c in 0..3 { p[c] = ((p[c] as u16 * a + 127) / 255) as u8; }
+        }
+        let mut scaled = image::imageops::resize(&rgba, px, px, image::imageops::FilterType::Lanczos3);
+        // Lanczos can overshoot; colour must not exceed alpha.
+        for p in scaled.pixels_mut() {
+            for c in 0..3 { p[c] = p[c].min(p[3]); }
+        }
+        let image = ColorImage::from_rgba_premultiplied([px as usize; 2], scaled.as_raw());
         let handle = ctx.load_texture(key.clone(), image, TextureOptions::LINEAR);
         let id = handle.id();
         self.icons.insert(key, handle);

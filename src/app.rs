@@ -4664,7 +4664,7 @@ impl App {
                 let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
                 let suggestions_open = !self.ui.suggestions.is_empty() && !self.ui.suggest_hidden;
                 if !fullscreen
-                    && !ctx.wants_keyboard_input()
+                    && !ctx.egui_wants_keyboard_input()
                     && !suggestions_open
                     && !self.ui.tuner_open
                     && !self.ui.update_modal_open
@@ -4674,7 +4674,7 @@ impl App {
                 }
             }
         }
-        let space = ctx.input(|i| i.key_pressed(egui::Key::Space)) && !ctx.wants_keyboard_input();
+        let space = ctx.input(|i| i.key_pressed(egui::Key::Space)) && !ctx.egui_wants_keyboard_input();
         if space { self.toggle_play(); }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Comma)) { self.open_settings(); }
 
@@ -4682,7 +4682,7 @@ impl App {
         // sidebar arrows. egui-winit maps winit's Back/Forward buttons to
         // PointerButton::Extra1/Extra2. Use the per-frame press edge so a held
         // button only triggers once, and leave text fields/menus untouched.
-        if !ctx.wants_keyboard_input() && self.ui.menu.is_none() && !ctx.is_popup_open() {
+        if !ctx.egui_wants_keyboard_input() && self.ui.menu.is_none() && !ctx.any_popup_open() {
             let (back, forward) = ctx.input(|i| {
                 (
                     i.pointer.button_pressed(egui::PointerButton::Extra1),
@@ -4860,10 +4860,7 @@ impl App {
             });
             let blocked_scroll = if sidebar_overlay {
                 Some(ui.ctx().input_mut(|i| {
-                    (
-                        std::mem::take(&mut i.smooth_scroll_delta),
-                        std::mem::take(&mut i.raw_scroll_delta),
-                    )
+                    std::mem::take(&mut i.smooth_scroll_delta)
                 }))
             } else {
                 None
@@ -4903,11 +4900,10 @@ impl App {
                     Rect::from_min_size(screen.min, Vec2::new(theme::SIDEBAR_W.min(w * 0.75), content_h))
                 });
                 ui.painter().rect_filled(content_rect, 0.0, Color32::from_black_alpha(128));
-                if let Some((smooth, raw)) = blocked_scroll {
+                if let Some(scroll) = blocked_scroll {
                     if sidebar_pointer {
                         ui.ctx().input_mut(|i| {
-                            i.smooth_scroll_delta = smooth;
-                            i.raw_scroll_delta = raw;
+                            i.smooth_scroll_delta = scroll;
                         });
                     }
                 }
@@ -4915,7 +4911,6 @@ impl App {
                 if blocked_scroll.is_some() {
                     ui.ctx().input_mut(|i| {
                         i.smooth_scroll_delta = Vec2::ZERO;
-                        i.raw_scroll_delta = Vec2::ZERO;
                     });
                 }
             }
@@ -5016,7 +5011,7 @@ impl App {
             theme::stroke_rrect(&painter, field_rect.shrink(0.5), 9.0, 1.0, theme.glass_edge);
             let mut val = ui.data_mut(|d| d.get_temp::<String>(id(key)).unwrap_or_default());
             widgets::in_rect(ui, field_rect.shrink2(Vec2::new(10.0, 7.0)), |ui| {
-                let te = egui::TextEdit::singleline(&mut val).frame(false).hint_text(hint).password(key == "welcome_pass").text_color(theme.text).font(widgets::font(15.0));
+                let te = egui::TextEdit::singleline(&mut val).frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 2))).hint_text(hint).password(key == "welcome_pass").text_color(theme.text).font(widgets::font(15.0));
                 let _ = ui.add_sized(ui.available_size(), te);
             });
             ui.data_mut(|d| d.insert_temp(id(key), val));
@@ -5128,7 +5123,7 @@ impl App {
         let size_rect = inner_rect.or_else(|| {
             // Wayland does not expose window positions in ViewportInfo,
             // but the viewport area is still known from screen_rect.
-            let rect = ctx.screen_rect();
+            let rect = ctx.content_rect();
             (rect.width().is_finite()
                 && rect.height().is_finite()
                 && rect.width() > 1.0
@@ -5163,18 +5158,25 @@ impl App {
     }
 }
 
-impl eframe::App for App {
-    fn on_exit(&mut self) { self.flush_config(); }
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        // On Windows a minimized eframe window keeps receiving paint/redraw
-        // work unless the app stops requesting it. Rendering full UI and
-        // replacing glow/backdrop textures while minimized leaked swapchain /
-        // texture memory and burned CPU, so keep only background state alive.
-        let viewport = ctx.input(|i| i.viewport().clone());
-        let minimized = viewport.minimized.unwrap_or(false)
+/// True when nothing would be drawn: minimized, fully covered, or zero-sized.
+/// Rendering the full UI then only burns CPU and churns textures.
+fn window_hidden(ctx: &egui::Context) -> bool {
+    ctx.input(|i| {
+        let viewport = i.viewport();
+        viewport.visible() == Some(false)
+            || viewport.minimized == Some(true)
             || viewport
                 .inner_rect
-                .is_some_and(|r| r.width() <= 0.0 || r.height() <= 0.0);
+                .is_some_and(|r| r.width() <= 0.0 || r.height() <= 0.0)
+    })
+}
+
+impl eframe::App for App {
+    fn on_exit(&mut self) { self.flush_config(); }
+    /// Background work: playback, backend messages, media controls. eframe runs
+    /// this before every `ui` call, and on its own while the window is hidden.
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let minimized = window_hidden(ctx);
         if self.debug_hud.is_some() {
             if minimized {
                 if let Some(hud) = self.debug_hud.as_mut() {
@@ -5222,14 +5224,20 @@ impl eframe::App for App {
         if ctx.input(|i| i.viewport().close_requested()) {
             self.flush_config();
         }
-        if minimized {
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &ui.ctx().clone();
+        // eframe skips this while the window is minimized or covered, but not
+        // when it is collapsed to zero size.
+        if window_hidden(ctx) {
             return;
         }
         if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
             let is_full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!is_full));
         }
-        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::from_rgb(0x12,0x12,0x12))).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::from_rgb(0x12,0x12,0x12))).show_inside(ui, |ui| {
             self.ui_update(ui);
         });
         if self.ui.route_fade.is_some() {

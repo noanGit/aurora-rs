@@ -128,7 +128,7 @@ fn paint_text_centered_wrapped(
     }
     let mut job = egui::text::LayoutJob::simple(text.to_string(), font_id, color, rect.width());
     job.halign = Align::Center;
-    let galley = ui.fonts(|f| f.layout_job(job));
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
     // With halign=Center the galley is laid out around x = 0.
     ui.painter()
         .with_clip_rect(clip)
@@ -635,7 +635,7 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     }
     let te = egui::TextEdit::singleline(&mut app.ui.search_query)
         .id(search_id)
-        .frame(false)
+        .frame(egui::Frame::NONE)
         .font(widgets::font(15.0))
         .text_color(theme.text)
         .hint_text(
@@ -1986,7 +1986,6 @@ pub fn draw_player_bar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                     }
                     // Keep the wheel from scrolling anything behind the bar.
                     ui.ctx().input_mut(|i| {
-                        i.raw_scroll_delta = Vec2::ZERO;
                         i.smooth_scroll_delta = Vec2::ZERO;
                     });
                 }
@@ -2509,14 +2508,14 @@ fn lyrics_view_layout(
             row_groups.push(Vec::new());
             base_galleys.push(None);
         } else {
-            let galley = ui.fonts(|f| {
+            let galley = ui.fonts_mut(|f| {
                 f.layout(txt.clone(), base_font.clone(), Color32::PLACEHOLDER, inner_w)
             });
             heights.push(galley.size().y.max(active_size));
             let groups = lyric_row_groups(&galley, txt)
                 .into_iter()
                 .map(|(text, height)| {
-                    let g = ui.fonts(|f| {
+                    let g = ui.fonts_mut(|f| {
                         f.layout_no_wrap(text.clone(), base_font.clone(), Color32::PLACEHOLDER)
                     });
                     LyricGroupCache { text, height, galley: g }
@@ -2531,7 +2530,7 @@ fn lyrics_view_layout(
                 .get(txt)
                 .filter(|v| !v.is_empty())
                 .map(|tr| {
-                    let g = ui.fonts(|f| {
+                    let g = ui.fonts_mut(|f| {
                         f.layout(tr.clone(), trans_font.clone(), Color32::PLACEHOLDER, inner_w)
                     });
                     LyricTranslationCache { galley: g }
@@ -2696,7 +2695,6 @@ pub fn draw_lyrics_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect, key:
         let scrolling = over
             && ui.input(|i| {
                 i.smooth_scroll_delta.y.abs() > 0.5
-                    || i.raw_scroll_delta.y.abs() > 0.5
                     || i.pointer.is_decidedly_dragging()
             });
         if scrolling {

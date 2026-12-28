@@ -77,7 +77,7 @@ fn cached_text_size(ui: &Ui, text: &str, font_id: &FontId) -> Vec2 {
     if let Some(v) = hit {
         return v;
     }
-    let size = ui.fonts(|f| f.layout_no_wrap(text.to_string(), font_id.clone(), Color32::WHITE).size());
+    let size = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font_id.clone(), Color32::WHITE).size());
     ui.ctx().data_mut(|d| {
         let cache = d.get_temp_mut_or_default::<TextMetricCache>(egui::Id::new("aura_text_metric_cache"));
         if cache.sizes.len() >= TEXT_CACHE_CAP {

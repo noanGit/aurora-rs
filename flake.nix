@@ -46,12 +46,11 @@
                 ./build.rs
                 ./src
                 ./assets
-                ./vendor
               ];
             };
 
-            # Registry dependencies are checked against checksums in Cargo.lock;
-            # egui-wgpu is patched in ./vendor via [patch.crates-io] in Cargo.toml.
+            # Every dependency comes from crates.io and is checked against the
+            # checksums in Cargo.lock.
             cargoLock.lockFile = ./Cargo.lock;
 
             nativeBuildInputs = with pkgs; [

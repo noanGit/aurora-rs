@@ -1102,7 +1102,6 @@ fn np_controls(
                     }
                     // Keep the wheel from moving anything behind the controls.
                     ui.ctx().input_mut(|i| {
-                        i.raw_scroll_delta = Vec2::ZERO;
                         i.smooth_scroll_delta = Vec2::ZERO;
                     });
                 }
@@ -1383,12 +1382,12 @@ fn np_lyrics_layout(
     let mut translations = Vec::with_capacity(n);
     for row in &rows {
         let txt = &row.text;
-        let g = ctx.fonts(|f| f.layout(txt.clone(), body_font.clone(), Color32::PLACEHOLDER, inner_w));
+        let g = ctx.fonts_mut(|f| f.layout(txt.clone(), body_font.clone(), Color32::PLACEHOLDER, inner_w));
         heights.push(g.size().y.max(line_size));
         let groups = np_lyric_rows(&g, txt)
             .into_iter()
             .map(|(text, height)| {
-                let galley = ctx.fonts(|f| {
+                let galley = ctx.fonts_mut(|f| {
                     f.layout_no_wrap(text.clone(), body_font.clone(), Color32::PLACEHOLDER)
                 });
                 NpLyricGroupCache { text, height, galley }
@@ -1402,7 +1401,7 @@ fn np_lyrics_layout(
                 .get(txt)
                 .filter(|v| !v.is_empty())
                 .map(|tr| {
-                    let galley = ctx.fonts(|f| {
+                    let galley = ctx.fonts_mut(|f| {
                         f.layout(tr.clone(), trans_font.clone(), Color32::PLACEHOLDER, inner_w)
                     });
                     NpLyricTranslationCache { galley }
@@ -1618,7 +1617,7 @@ fn np_lyrics(
     });
     let wheel = ctx.input(|i| {
         if pointer_in_sheet {
-            i.raw_scroll_delta.y
+            i.smooth_scroll_delta.y
         } else {
             0.0
         }
@@ -3408,7 +3407,7 @@ fn text_input(
     widgets::in_rect(ui, inner, |ui| {
         let te = egui::TextEdit::singleline(value)
             .id(widget_id)
-            .frame(false)
+            .frame(egui::Frame::NONE)
             .margin(egui::Margin::ZERO)
             .vertical_align(Align::Center)
             .hint_text(RichText::new(hint).color(theme.faint))
@@ -4147,7 +4146,7 @@ fn draw_share_row(
         Vec2::splat(icon_size),
     );
     let mut drew = false;
-    if let Some(tex) = app.images.embedded(ui.ctx(), plat.asset) {
+    if let Some(tex) = app.images.embedded(ui.ctx(), plat.asset, icon_size) {
         paint_texture_rect(&p, tex, icon_rect, Color32::from_white_alpha(icon_alpha));
         drew = true;
     }

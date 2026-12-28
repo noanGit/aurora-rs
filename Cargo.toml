@@ -5,8 +5,8 @@ edition = "2024"
 description = "Aurora. Based on Aura. An unofficial cross-platform Rust + egui port of Aura."
 
 [dependencies]
-eframe = { version = "0.32.3", default-features = false, features = ["wgpu", "default_fonts"] }
-egui = "0.32.3"
+eframe = { version = "0.34.3", default-features = false, features = ["wgpu", "default_fonts"] }
+egui = "0.34.3"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -16,21 +16,16 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 md5 = "0.7.0"
 sha2 = "0.10"
 rodio = { version = "0.23.0", default-features = false, features = ["playback", "mp3", "flac", "wav"] }
-wgpu = { version = "25.0.0", default-features = false, features = ["vulkan", "dx12", "wgsl"] }
+wgpu = { version = "29.0.0", default-features = false, features = ["vulkan", "dx12", "wgsl"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-eframe = { version = "0.32.3", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
+eframe = { version = "0.34.3", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
 x11rb = { version = "0.13", default-features = false, features = ["allow-unsafe-code", "dl-libxcb", "randr", "resource_manager"] }
 zbus = "5"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 raw-window-handle = "0.6"
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Performance", "Win32_System_Pipes", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
-
-[patch.crates-io]
-# Patched egui-wgpu 0.32.3: submit queued GPU uploads when surface frame
-# acquisition fails so pending uploads cannot accumulate without bound.
-egui-wgpu = { path = "vendor/egui-wgpu" }
 
 [profile.release]
 opt-level = 2

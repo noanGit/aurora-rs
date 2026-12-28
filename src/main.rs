@@ -83,14 +83,6 @@ fn main() -> eframe::Result {
         setup.instance_descriptor.backends = eframe::wgpu::Backends::VULKAN;
         setup.power_preference = eframe::wgpu::PowerPreference::HighPerformance;
     }
-    // egui-wgpu's default only skips the frame, so an outdated swapchain stays
-    // outdated and the app spins without ever presenting. Rebuild it instead.
-    wgpu_cfg.on_surface_error = Arc::new(|err| match err {
-        eframe::wgpu::SurfaceError::Outdated | eframe::wgpu::SurfaceError::Lost => {
-            eframe::egui_wgpu::SurfaceErrorAction::RecreateSurface
-        }
-        _ => eframe::egui_wgpu::SurfaceErrorAction::SkipFrame,
-    });
     let options = eframe::NativeOptions {
         viewport,
         renderer: eframe::Renderer::Wgpu,

@@ -343,7 +343,7 @@ impl SplashState {
         // ---- wordmark layout: icon on the left, Aurora on the right ----
         let min_dim = w.min(h);
         let aura_px = (min_dim * 0.115).clamp(44.0, 96.0);
-        let aura_galley = ui.fonts(|f| {
+        let aura_galley = ui.fonts_mut(|f| {
             f.layout_no_wrap(
                 APP_BRAND.to_string(),
                 widgets::heading_font(aura_px),
