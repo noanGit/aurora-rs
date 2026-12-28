@@ -26,6 +26,7 @@ enum ShelfData<'a> {
     Albums(&'a [Album]),
     Artists(&'a [Artist]),
     Songs(&'a [Song]),
+    Playlists(&'a [Playlist]),
 }
 
 impl ShelfData<'_> {
@@ -34,6 +35,7 @@ impl ShelfData<'_> {
             ShelfData::Albums(v) => v.len(),
             ShelfData::Artists(v) => v.len(),
             ShelfData::Songs(v) => v.len(),
+            ShelfData::Playlists(v) => v.len(),
         }
     }
 }
@@ -105,6 +107,7 @@ struct HomeSnapshot {
     random: Vec<Album>,
     fav_artists: Vec<Artist>,
     fav_songs: Vec<Song>,
+    playlists: Vec<Playlist>,
     order: Vec<String>,
     error: String,
 }
@@ -120,6 +123,19 @@ fn home_snapshot(ctx: &egui::Context, app: &App) -> Arc<HomeSnapshot> {
     for a in &app.starred.artists { hash_artist(&mut h, a); }
     app.starred.songs.len().hash(&mut h);
     for s in &app.starred.songs { hash_song(&mut h, s); }
+    app.playlists.len().hash(&mut h);
+    for p in &app.playlists {
+        p.id.hash(&mut h);
+        p.name.hash(&mut h);
+        p.song_count.hash(&mut h);
+        p.duration.hash(&mut h);
+        p.cover_art.hash(&mut h);
+        p.owner.hash(&mut h);
+        p.created.hash(&mut h);
+        p.changed.hash(&mut h);
+        p.comment.hash(&mut h);
+        p.public.hash(&mut h);
+    }
     app.cfg.home_section_order.hash(&mut h);
     let sig = h.finish();
     cached_snapshot(ctx, egui::Id::new("aura_home_snapshot"), sig, || HomeSnapshot {
@@ -129,6 +145,7 @@ fn home_snapshot(ctx: &egui::Context, app: &App) -> Arc<HomeSnapshot> {
         random: app.home.random.clone(),
         fav_artists: app.starred.artists.clone(),
         fav_songs: app.starred.songs.clone(),
+        playlists: app.playlists.clone(),
         order: app.cfg.home_section_order.clone(),
         error: app.home.error.clone(),
     })
@@ -300,16 +317,18 @@ pub fn draw_library_page(app: &mut App, ui: &mut Ui, rect: Rect) -> bool {
         Route::RecentlyPlayed => draw_album_collection_page(
             app, ui, rect, &th, sc, "Recently Played", "recently-played",
             app.home.recent.clone(), app.home.loading && !app.home.loaded,
+            app.home.error.clone(),
         ),
         Route::FrequentlyPlayed => draw_album_collection_page(
             app, ui, rect, &th, sc, "Frequently Played", "frequently-played",
             app.home.frequent.clone(), app.home.loading && !app.home.loaded,
+            app.home.error.clone(),
         ),
         Route::Random => draw_album_collection_page(
             app, ui, rect, &th, sc, "Random", "random",
             app.home.random.clone(), app.home.loading && !app.home.loaded,
+            app.home.error.clone(),
         ),
-        Route::AlbumArtists => draw_album_artists_page(app, ui, rect, &th, sc),
         Route::Genres => draw_genres_page(app, ui, rect, &th, sc),
         Route::Genre(name) => draw_genre_page(app, ui, rect, &th, sc, &name),
         Route::Settings | Route::Downloads => {}
@@ -2671,6 +2690,10 @@ fn draw_shelf(
                         let card_id = egui::Id::new(("song_shelf_card", key, i));
                         song_shelf_card_in(app, &mut child, th, rect, songs, i, cover, card_id);
                     }
+                    ShelfData::Playlists(playlists) => {
+                        let card_id = egui::Id::new(("playlist_shelf_card", key, i));
+                        playlist_card_in(app, &mut child, th, rect, &playlists[i], cover, card_id);
+                    }
                 }
                 let end = ctx.graphics_mut(|g| g.entry(layer).next_idx());
                 if end.0 > start.0 {
@@ -2713,6 +2736,10 @@ fn draw_shelf(
                     ShelfData::Songs(songs) => {
                         let card_id = egui::Id::new(("song_shelf_card", key, i));
                         song_shelf_card_in(app, &mut child, th, rect, songs, i, cover, card_id);
+                    }
+                    ShelfData::Playlists(playlists) => {
+                        let card_id = egui::Id::new(("playlist_shelf_card", key, i));
+                        playlist_card_in(app, &mut child, th, rect, &playlists[i], cover, card_id);
                     }
                 }
             }
@@ -2941,7 +2968,9 @@ fn draw_home(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
         let empty_home = snap.newest.is_empty()
             && snap.recent.is_empty()
             && snap.frequent.is_empty()
-            && snap.random.is_empty();
+            && snap.random.is_empty()
+            && snap.playlists.is_empty()
+            && home_mixes.is_empty();
         if !app.home.loaded || (app.home.loading && empty_home) {
             if !snap.error.is_empty() && !app.home.loading {
                 let retry = draw_error_banner(app, ui, th, pos2(x, y), w, &snap.error, "Try again");
@@ -3054,7 +3083,25 @@ fn draw_home(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
                 added += 1;
             }
         }
-        if !has_quick && added == 0 && !wrapped_on_home {
+        if !snap.playlists.is_empty() {
+            y += draw_shelf(
+                app,
+                ui,
+                th,
+                pos2(x, y),
+                w,
+                "Your Playlists",
+                "home:playlists",
+                &ShelfData::Playlists(&snap.playlists),
+            );
+            added += 1;
+        }
+        if !has_quick
+            && added == 0
+            && !wrapped_on_home
+            && home_mixes.is_empty()
+            && snap.playlists.is_empty()
+        {
             y += draw_empty_msg(
                 ui,
                 x,
@@ -4489,6 +4536,50 @@ fn search_album_rows(
     total_h
 }
 
+#[derive(Clone, Default)]
+struct GenresSnapshot {
+    genres: Vec<(String, i32)>,
+}
+
+fn genres_snapshot(ctx: &egui::Context, app: &App) -> Arc<GenresSnapshot> {
+    let mut h = DefaultHasher::new();
+    app.library_rev.hash(&mut h);
+    app.library_songs.len().hash(&mut h);
+    app.ui.available_genres.len().hash(&mut h);
+    for g in &app.ui.available_genres {
+        g.value.hash(&mut h);
+        g.song_count.hash(&mut h);
+    }
+    cached_snapshot(ctx, egui::Id::new("aura_genres_snapshot"), h.finish(), || {
+        GenresSnapshot { genres: genre_counts(app) }
+    })
+}
+
+#[derive(Clone, Default)]
+struct GenreSongsSnapshot {
+    songs: Vec<Song>,
+}
+
+fn genre_songs_snapshot(ctx: &egui::Context, app: &App, genre: &str) -> Arc<GenreSongsSnapshot> {
+    let mut h = DefaultHasher::new();
+    app.library_rev.hash(&mut h);
+    app.library_songs.len().hash(&mut h);
+    genre.hash(&mut h);
+    cached_snapshot(
+        ctx,
+        egui::Id::new(("aura_genre_songs_snapshot", genre.to_string())),
+        h.finish(),
+        || GenreSongsSnapshot {
+            songs: app
+                .library_songs
+                .iter()
+                .filter(|s| s.genre.trim().eq_ignore_ascii_case(genre.trim()))
+                .cloned()
+                .collect(),
+        },
+    )
+}
+
 fn draw_album_collection_page(
     app: &mut App,
     ui: &mut Ui,
@@ -4499,6 +4590,7 @@ fn draw_album_collection_page(
     key: &str,
     albums: Vec<Album>,
     loading: bool,
+    error: String,
 ) {
     let scroll_key = format!("collection:{}", key);
     page_scroll_core(ui, app, rect, 92.0 * sc, &scroll_key, |app, ui, origin, w| {
@@ -4510,83 +4602,19 @@ fn draw_album_collection_page(
         if loading {
             return (y - origin.y) + draw_empty_msg(ui, x, y, w, "Loading albums...", th);
         }
+        if !error.is_empty() {
+            let retry = draw_error_banner(app, ui, th, pos2(x, y), w, &error, "Try again");
+            if retry {
+                app.load_home();
+            }
+            return (y - origin.y) + 66.0;
+        }
         if albums.is_empty() {
             return (y - origin.y) + draw_empty_msg(ui, x, y, w, "No albums found yet.", th);
         }
         y += album_grid_at(app, ui, th, pos2(x, y), w, &albums);
         y - origin.y
     });
-}
-
-fn draw_album_artists_page(
-    app: &mut App,
-    ui: &mut Ui,
-    rect: Rect,
-    th: &Theme,
-    sc: f32,
-) {
-    let mut derived: Vec<Artist> = Vec::new();
-    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for album in &app.library_albums {
-        let mut seen_for_album: Vec<String> = Vec::new();
-        for r in app.artist_refs_for_album(album) {
-            let name = r.name.trim();
-            if name.is_empty() {
-                continue;
-            }
-            let key = name.to_lowercase();
-            if seen_for_album.iter().any(|k| k == &key) {
-                continue;
-            }
-            seen_for_album.push(key.clone());
-            match derived.iter_mut().find(|a| a.name.trim().to_lowercase() == key) {
-                Some(a) => {
-                    if a.id.is_empty() && !r.id.is_empty() {
-                        a.id = r.id.clone();
-                    }
-                }
-                None => {
-                    let mut artist = Artist { id: r.id.clone(), name: name.to_string(), ..Default::default() };
-                    if artist.id.is_empty() {
-                        if let Some(found) = app.library_artists.iter().find(|a| a.name.trim().eq_ignore_ascii_case(name)) {
-                            artist.id = found.id.clone();
-                            artist.cover_art = found.cover_art.clone();
-                        }
-                    } else if let Some(found) = app.library_artists.iter().find(|a| a.id == artist.id) {
-                        artist.cover_art = found.cover_art.clone();
-                        artist.starred = found.starred.clone();
-                        artist.play_count = found.play_count;
-                    }
-                    derived.push(artist);
-                }
-            }
-            *counts.entry(key).or_insert(0) += 1;
-        }
-    }
-    for a in &mut derived {
-        a.album_count = *counts.get(&a.name.trim().to_lowercase()).unwrap_or(&0) as i32;
-    }
-    derived.sort_by(|a, b| cmp_text_folded(&a.name, &b.name));
-    page_scroll_core(ui, app, rect, 92.0 * sc, "album-artists", |app, ui, origin, w| {
-        let x = origin.x;
-        let mut y = origin.y;
-        let subtitle = if derived.is_empty() { String::new() } else { artists_label(derived.len()) };
-        y += draw_page_header(ui, x, y, w, "Album Artists", &subtitle, th);
-        y += 12.0;
-        if derived.is_empty() {
-            return (y - origin.y) + draw_empty_msg(ui, x, y, w, "No artists found.", th);
-        }
-        y += artist_grid_at(app, ui, th, pos2(x, y), w, &derived);
-        y - origin.y
-    });
-}
-
-fn artists_label(n: usize) -> String {
-    if n == 1 {
-        format!("1 {}", i18n::t("Artist"))
-    } else {
-        format!("{} {}", n, i18n::t("Artists"))
-    }
 }
 
 fn genre_counts(app: &App) -> Vec<(String, i32)> {
@@ -4624,13 +4652,18 @@ fn draw_genres_page(
     th: &Theme,
     sc: f32,
 ) {
-    let genres = genre_counts(app);
+    let loading = app.prefetch_started && !app.songs_loaded && app.library_songs.is_empty();
+    let snap = genres_snapshot(ui.ctx(), app);
+    let genres = &snap.genres;
     let mut clicked_genre: Option<String> = None;
     page_scroll_core(ui, app, rect, 92.0 * sc, "genres", |app, ui, origin, w| {
         let x = origin.x;
         let mut y = origin.y;
         y += draw_page_header(ui, x, y, w, "Genres", "", th);
         y += 12.0;
+        if loading {
+            return (y - origin.y) + draw_empty_msg(ui, x, y, w, "Loading songs...", th);
+        }
         if genres.is_empty() {
             return (y - origin.y)
                 + draw_empty_msg(
@@ -4701,13 +4734,10 @@ fn draw_genre_page(
     sc: f32,
     genre: &str,
 ) {
+    let loading = app.prefetch_started && !app.songs_loaded && app.library_songs.is_empty();
+    let snap = genre_songs_snapshot(ui.ctx(), app, genre);
+    let songs = &snap.songs;
     let key = format!("genre:{}", genre);
-    let songs: Vec<Song> = app
-        .library_songs
-        .iter()
-        .filter(|s| s.genre.trim().eq_ignore_ascii_case(genre.trim()))
-        .cloned()
-        .collect();
     let title = genre.to_string();
     page_scroll_core(ui, app, rect, 92.0 * sc, &key, |app, ui, origin, w| {
         let x = origin.x;
@@ -4722,10 +4752,15 @@ fn draw_genre_page(
             Align::Min,
         );
         y += title_h + 4.0;
-        let subtitle = songs_label(songs.len());
-        y += flow_text_wrap(ui, x, y, &subtitle, 12.0, false, th.text_dim, w) as f32
-            * body_line_h(12.0);
+        let subtitle = if loading { String::new() } else { songs_label(songs.len()) };
+        if !subtitle.is_empty() {
+            y += flow_text_wrap(ui, x, y, &subtitle, 12.0, false, th.text_dim, w) as f32
+                * body_line_h(12.0);
+        }
         y += 12.0;
+        if loading {
+            return (y - origin.y) + draw_empty_msg(ui, x, y, w, "Loading songs...", th);
+        }
         if songs.is_empty() {
             return (y - origin.y) + draw_empty_msg(ui, x, y, w, "No songs found.", th);
         }
@@ -4735,7 +4770,7 @@ fn draw_genre_page(
             th,
             pos2(x, y),
             w,
-            &songs,
+            songs,
             false,
             false,
             false,

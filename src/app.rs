@@ -2117,7 +2117,7 @@ impl App {
             Route::Radar => { self.maybe_auto_refresh_radar(); }
             Route::Wrapped => { self.recompute_wrapped(); }
             Route::RecentlyPlayed | Route::FrequentlyPlayed | Route::Random => {
-                if !self.home.loaded || self.home.recent.is_empty() {
+                if !self.home.loaded && !self.home.loading {
                     self.load_home();
                 }
             }
@@ -5166,7 +5166,7 @@ impl App {
             // Overlay lives in the top-right corner without shifting layout.
             self.debug_hud_rect = Some(screen);
         }
-        let bar_h = if screen.height() < 620.0 { 94.0 } else { theme::PLAYER_H }.min(screen.height() * 0.25);
+        let bar_h = theme::player_bar_height(screen.height());
         let content_h = (screen.height() - bar_h).max(1.0);
         let narrow = w < 1000.0;
         if !self.ui.sidebar_initialized { self.ui.sidebar_initialized = true; self.ui.narrow = narrow; self.ui.sidebar_open = !narrow; }

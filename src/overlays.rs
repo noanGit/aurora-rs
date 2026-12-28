@@ -2892,12 +2892,7 @@ fn server_menu_overlay(
     let ph = ph.min(max_h);
 
     // Anchor above the sidebar server pill.
-    let bar_h = if screen.height() < 620.0 {
-        94.0_f32
-    } else {
-        PLAYER_H
-    }
-    .min(screen.height() * 0.25);
+    let bar_h = theme::player_bar_height(screen.height());
     let content_h = screen.height() - bar_h;
     let narrow = screen.width() < 1000.0;
     let sb_w = if narrow {
@@ -2905,10 +2900,10 @@ fn server_menu_overlay(
     } else {
         theme::SIDEBAR_W
     };
-    let pill_min = Pos2::new(screen.min.x + 8.0, screen.min.y + content_h - 46.0 + 2.0);
+    let pill_min = Pos2::new(screen.min.x + 8.0, screen.min.y + content_h - 48.0 + 3.0);
     let pill_max = Pos2::new(
-        screen.min.x + sb_w - 12.0 - 26.0 - 4.0,
-        screen.min.y + content_h - 2.0,
+        screen.min.x + sb_w - 12.0 - 24.0 - 4.0,
+        screen.min.y + content_h - 3.0,
     );
     let mut x = pill_min.x;
     if x + pw > screen.max.x - 8.0 {
@@ -4864,24 +4859,19 @@ fn pitch_semitone_label(semitones: i32) -> String {
 
 fn player_bar_tuner_button(screen: Rect) -> Rect {
     let w = screen.width();
-    let bar_h = if screen.height() < 620.0 {
-        94.0_f32
-    } else {
-        PLAYER_H
-    }
-    .min(screen.height() * 0.25);
+    let bar_h = theme::player_bar_height(screen.height());
     let bar_top = screen.max.y - bar_h;
-    let pad = 22.0_f32;
-    let volume_w = 122.0_f32;
+    let pad = 20.0_f32;
+    let volume_w = 112.0_f32;
     let right_btn = 30.0_f32;
-    let right_gap = 6.0_f32;
+    let right_gap = 8.0_f32;
     let right_icons_w = 4.0 * right_btn + 3.0 * right_gap;
     let right_with_volume_w = right_icons_w + 12.0 + volume_w;
-    let compact = w < 940.0;
+    let compact = w < 900.0;
     let (right_w, show_icons) = if compact {
         (volume_w, false)
     } else {
-        let flank = if w >= 1180.0 { 336.0_f32 } else { 220.0_f32 };
+        let flank = if w >= 1120.0 { 320.0_f32 } else { 235.0_f32 };
         (flank.max(right_with_volume_w), true)
     };
     let right_x = screen.min.x + w - pad - right_w;

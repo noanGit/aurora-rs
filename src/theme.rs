@@ -6,6 +6,11 @@ use crate::model::Config;
 pub const SIDEBAR_W: f32 = 212.0;
 pub const PLAYER_H: f32 = 92.0;
 
+pub fn player_bar_height(screen_h: f32) -> f32 {
+    let base = if screen_h < 620.0 { 88.0 } else { PLAYER_H };
+    base.min(screen_h * 0.25)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
     pub dark: bool,

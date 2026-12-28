@@ -443,7 +443,7 @@ fn apply_suggestion(app: &mut App, suggestion: &SearchSuggestion) {
 // Sidebar
 // ---------------------------------------------------------------------------
 
-const NAV_ITEMS: [(&str, &str, Option<Route>, bool); 16] = [
+const NAV_ITEMS: [(&str, &str, Option<Route>, bool); 15] = [
     ("Home", "home", Some(Route::Home), false),
     ("Made For You", "sparkle", Some(Route::Made), false),
     ("Radar", "radar", Some(Route::Radar), false),
@@ -457,7 +457,6 @@ const NAV_ITEMS: [(&str, &str, Option<Route>, bool); 16] = [
     ("Playlists", "playlist", Some(Route::Playlists), false),
     ("Albums", "disc", Some(Route::Albums), false),
     ("Artists", "person", Some(Route::Artists), false),
-    ("Album Artists", "person", Some(Route::AlbumArtists), false),
     ("Genres", "guitar", Some(Route::Genres), false),
     ("Downloads", "download", Some(Route::Downloads), false),
 ];
@@ -494,14 +493,8 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             theme::shadow_rrect(&painter, rect, 0.0, 12.0, 170);
             painter.rect_filled(rect, 0.0, theme.base);
             vertical_gradient(&painter, rect, theme.glass_top, theme.glass_bot);
-        } else if theme.dark {
-            let top = Color32::from_rgba_unmultiplied(0x1A, 0x19, 0x1F, 0xE8);
-            let bottom = Color32::from_rgba_unmultiplied(0x13, 0x12, 0x16, 0xF2);
-            vertical_gradient(&painter, rect, top, bottom);
         } else {
-            let top = Color32::from_rgba_unmultiplied(0xF8, 0xF8, 0xFA, 0xF4);
-            let bottom = Color32::from_rgba_unmultiplied(0xEF, 0xEF, 0xF2, 0xF4);
-            vertical_gradient(&painter, rect, top, bottom);
+            painter.rect_filled(rect, 0.0, theme::surface_alpha(&theme, 0x16));
         }
         painter.rect_filled(
             Rect::from_min_max(
@@ -550,7 +543,7 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     }
 
     // Navigation.
-    let nav_y = brand_top + d1.y + 22.0;
+    let nav_y = brand_top + d1.y + 11.0;
     let server_row_h = 48.0_f32;
     let nav_h = (rect.bottom() - nav_y - server_row_h - 2.0).max(60.0);
     let nav_area = Rect::from_min_max(
@@ -865,9 +858,23 @@ pub fn draw_top_search(app: &mut App, ui: &mut Ui, rect: Rect) {
     if rect.width() < 120.0 || rect.height() < 60.0 {
         return;
     }
-    let search_w = 440.0_f32.min((rect.width() - 32.0).max(100.0));
+    let has_back = matches!(
+        app.displayed_route(),
+        Route::Detail(..) | Route::Genre(_)
+    );
+    let default_w = 440.0_f32.min((rect.width() - 32.0).max(100.0));
+    let default_x = rect.center().x - default_w / 2.0;
+    let back_edge = if has_back {
+        rect.left() + 20.0 + 34.0 + 10.0
+    } else {
+        rect.left() + 16.0
+    };
+    let search_x = default_x.max(back_edge);
+    let max_right = rect.right() - 16.0;
+    let search_w = default_w
+        .min((max_right - search_x).max(100.0))
+        .max(100.0);
     let search_h = 36.0_f32;
-    let search_x = rect.center().x - search_w / 2.0;
     let search_y = rect.top() + 16.0;
     let search_rect = Rect::from_min_size(Pos2::new(search_x, search_y), Vec2::new(search_w, search_h));
     let search_id = Id::new("aura_top_search_edit");
@@ -1328,6 +1335,7 @@ pub fn draw_top_search(app: &mut App, ui: &mut Ui, rect: Rect) {
 pub fn draw_topbar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
     let theme = app.theme();
     if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
+        app.ui.sidebar_open = false;
         app.ui.search_edit_requested = true;
     }
     stable_scope(ui, rect, "aura_topbar", |ui| {
@@ -1375,7 +1383,11 @@ pub fn draw_topbar(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             app.ui.sidebar_open = !app.ui.sidebar_open;
         }
 
-        let title = i18n::t(app.route.title());
+        let title_text = match &app.route {
+            Route::Genre(name) => name.clone(),
+            _ => i18n::t(app.route.title()).to_string(),
+        };
+        let title = title_text.as_str();
         let title_rect = Rect::from_min_max(
             Pos2::new(rect.left() + 50.0, rect.top()),
             Pos2::new((rect.right() - 220.0).max(rect.left() + 60.0), rect.bottom()),
