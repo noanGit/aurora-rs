@@ -687,8 +687,9 @@ impl ImageCache {
     }
 
     /// White icon at the physical pixel size it is drawn at (`size` points),
-    /// to be tinted when painting.
-    pub fn icon(&mut self, ctx: &egui::Context, name: &str, size: f32) -> Option<TextureId> {
+    /// to be tinted when painting. It is moved right and down by `shift` half
+    /// pixels, each of which makes the texture one pixel wider or taller.
+    pub fn icon(&mut self, ctx: &egui::Context, name: &str, size: f32, shift: [u32; 2]) -> Option<TextureId> {
         let canonical = match name {
             "go-home-symbolic" => "home", "starred-symbolic" => "sparkle", "network-wireless-symbolic" => "radar",
             "view-grid-symbolic" => "grid", "folder-music-symbolic" => "note", "view-list-symbolic" => "playlist",
@@ -702,34 +703,52 @@ impl ImageCache {
             "audio-volume-high-symbolic" => "volume", "view-fullscreen-symbolic" => "fullscreen", "window-close-symbolic" => "close",
             "system-search-symbolic" => "search", other => other,
         };
-        self.embedded(ctx, &format!("icons/{canonical}.png"), size)
-            .or_else(|| self.embedded(ctx, "icons/disc.png", size))
+        self.resampled(ctx, &format!("icons/{canonical}.png"), size, shift)
+            .or_else(|| self.resampled(ctx, "icons/disc.png", size, shift))
     }
     /// Embedded PNG, resampled to the physical pixel size it is drawn at.
     /// Textures have no mipmaps, so shrinking a large one on the GPU aliases.
     pub fn embedded(&mut self, ctx: &egui::Context, name: &str, size: f32) -> Option<TextureId> {
+        self.resampled(ctx, name, size, [0, 0])
+    }
+    fn resampled(&mut self, ctx: &egui::Context, name: &str, size: f32, shift: [u32; 2]) -> Option<TextureId> {
         let px = ((size * ctx.pixels_per_point()).round() as u32).max(1);
-        let key = format!("embedded:{}:{}", name, px);
+        let key = format!("embedded:{}:{}:{:?}", name, px, shift);
         if let Some(t) = self.icons.get(&key) { return Some(t.id()); }
         let bytes = crate::assets::asset_bytes(name)?;
-        let mut rgba = image::load_from_memory(bytes).ok()?.to_rgba8();
-        // Resample with premultiplied alpha so transparent pixels don't bleed
-        // their colour into the edges.
-        for p in rgba.pixels_mut() {
-            let a = p[3] as u16;
-            for c in 0..3 { p[c] = ((p[c] as u16 * a + 127) / 255) as u8; }
-        }
-        let mut scaled = image::imageops::resize(&rgba, px, px, image::imageops::FilterType::Lanczos3);
-        // Lanczos can overshoot; colour must not exceed alpha.
-        for p in scaled.pixels_mut() {
-            for c in 0..3 { p[c] = p[c].min(p[3]); }
-        }
-        let image = ColorImage::from_rgba_premultiplied([px as usize; 2], scaled.as_raw());
+        let scaled = resample(image::load_from_memory(bytes).ok()?.to_rgba8(), px, shift);
+        let (w, h) = scaled.dimensions();
+        let image = ColorImage::from_rgba_premultiplied([w as usize, h as usize], scaled.as_raw());
         let handle = ctx.load_texture(key.clone(), image, TextureOptions::LINEAR);
         let id = handle.id();
         self.icons.insert(key, handle);
         Some(id)
     }
+}
+
+/// Scale an image to `px` square, moved right and down by `shift` half pixels.
+/// The result has premultiplied alpha.
+fn resample(mut rgba: image::RgbaImage, px: u32, shift: [u32; 2]) -> image::RgbaImage {
+    // Resample with premultiplied alpha so transparent pixels don't bleed
+    // their colour into the edges.
+    for p in rgba.pixels_mut() {
+        let a = p[3] as u16;
+        for c in 0..3 { p[c] = ((p[c] as u16 * a + 127) / 255) as u8; }
+    }
+    if shift != [0, 0] {
+        // Half a target pixel of padding on both sides.
+        let pad = |side: u32, shift: u32| ((side * shift) as f32 / (2 * px) as f32).round() as u32;
+        let (x, y) = (pad(rgba.width(), shift[0]), pad(rgba.height(), shift[1]));
+        let mut padded = image::RgbaImage::new(rgba.width() + 2 * x, rgba.height() + 2 * y);
+        image::imageops::replace(&mut padded, &rgba, x as i64, y as i64);
+        rgba = padded;
+    }
+    let mut scaled = image::imageops::resize(&rgba, px + shift[0], px + shift[1], FilterType::Lanczos3);
+    // Lanczos can overshoot; colour must not exceed alpha.
+    for p in scaled.pixels_mut() {
+        for c in 0..3 { p[c] = p[c].min(p[3]); }
+    }
+    scaled
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -810,11 +829,36 @@ mod tests {
             let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
             cache.icons.clear();
             for name in ["heart", "heart-filled", "refresh", "open-menu-symbolic", "no such icon"] {
-                assert!(cache.icon(&ctx, name, 16.0).is_some(), "{name}");
+                assert!(cache.icon(&ctx, name, 16.0, [0, 0]).is_some(), "{name}");
             }
             assert!(cache.icons.values().all(|t| t.size() == [px, px]), "zoom {zoom}");
         }
         let _ = std::fs::remove_dir_all(&cache.paths.cover_dir);
+    }
+
+    #[test]
+    fn half_pixel_shifts_move_an_icon_by_half_a_pixel() {
+        // A centered square, so its middle is easy to find.
+        let master = image::RgbaImage::from_fn(256, 256, |x, y| {
+            let inside = (64..192).contains(&x) && (64..192).contains(&y);
+            image::Rgba([255, 255, 255, if inside { 255 } else { 0 }])
+        });
+        for px in [13u32, 16, 21, 24, 80] {
+            for shift in [[0, 0], [1, 0], [0, 1], [1, 1]] {
+                let img = resample(master.clone(), px, shift);
+                assert_eq!(img.dimensions(), (px + shift[0], px + shift[1]));
+                let (mut sum, mut x, mut y) = (0.0, 0.0, 0.0);
+                for (i, j, p) in img.enumerate_pixels() {
+                    let a = p[3] as f64;
+                    sum += a;
+                    x += a * (i as f64 + 0.5);
+                    y += a * (j as f64 + 0.5);
+                }
+                let middle = |shift: u32| (px + shift) as f64 / 2.0;
+                assert!((x / sum - middle(shift[0])).abs() < 0.02, "{px} {shift:?}");
+                assert!((y / sum - middle(shift[1])).abs() < 0.02, "{px} {shift:?}");
+            }
+        }
     }
 
     fn cover_cache(name: &str, sizes: &[i32]) -> ImageCache {

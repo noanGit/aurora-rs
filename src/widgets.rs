@@ -252,20 +252,33 @@ pub fn initials(title: &str) -> String {
     if out.is_empty() { "?".into() } else { out }
 }
 
+/// Where to draw a `px` pixel wide icon around `center` (in pixels): the first
+/// whole pixel, and whether to move the icon half a pixel further.
+fn icon_start(center: f32, px: f32) -> (f32, u32) {
+    let halves = ((center - px / 2.0) * 2.0).round();
+    let shift = halves.rem_euclid(2.0);
+    ((halves - shift) / 2.0, shift as u32)
+}
+
 pub fn paint_icon(ui: &mut Ui, images: &mut ImageCache, rect: Rect, name: &str, color: IconColor) {
     let ppp = ui.ctx().pixels_per_point();
-    let Some(tex) = images.icon(ui.ctx(), name, rect.width()) else { return };
-    // Whole physical pixels, or the filtering would blur the icon.
-    let size = Vec2::splat(rect.width().round_to_pixels(ppp));
-    let rect = Rect::from_min_size((rect.center() - size / 2.0).round_to_pixels(ppp), size);
+    // The texture covers whole pixels, or the filtering would blur it. An icon
+    // that belongs between two pixels gets a texture made for that.
+    let px = (rect.width() * ppp).round().max(1.0);
+    let (x, shift_x) = icon_start(rect.center().x * ppp, px);
+    let (y, shift_y) = icon_start(rect.center().y * ppp, px);
+    let Some(tex) = images.icon(ui.ctx(), name, rect.width(), [shift_x, shift_y]) else { return };
+    let size = Vec2::new(px + shift_x as f32, px + shift_y as f32);
+    let rect = Rect::from_min_size(Pos2::new(x, y) / ppp, size / ppp);
     let mut mesh = egui::Mesh::with_texture(tex);
     mesh.add_rect_with_uv(rect, Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)), color.tint());
     ui.painter().add(egui::Shape::mesh(mesh));
 }
 
 pub fn paint_icon_centered(ui: &mut Ui, images: &mut ImageCache, center_rect: Rect, name: &str, size: f32, color: IconColor) {
-    let r = Rect::from_center_size(center_rect.center(), Vec2::splat(size));
-    paint_icon(ui, images, r, name, color);
+    // The middle of the button as it is drawn, which egui does on whole pixels.
+    let center = snap_to_pixels(ui.ctx(), center_rect).center();
+    paint_icon(ui, images, Rect::from_center_size(center, Vec2::splat(size)), name, color);
 }
 
 pub fn paint_icon_centered_alpha(ui: &mut Ui, images: &mut ImageCache, center_rect: Rect, name: &str, size: f32, color: Color32, alpha: f32) {
@@ -449,6 +462,20 @@ pub fn response_clicked(ui: &mut egui::Ui, rect: Rect) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icons_are_centered_to_the_half_pixel() {
+        for px in [13.0_f32, 16.0, 21.0] {
+            for button in [26.0_f32, 41.0, 42.0] {
+                for start in [-7.0_f32, 0.0, 100.0] {
+                    let (first, shift) = icon_start(start + button / 2.0, px);
+                    assert_eq!(first.fract(), 0.0);
+                    let before = first + shift as f32 / 2.0 - start;
+                    assert_eq!(before, button - before - px, "{px} in {button}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn line_centers_match_where_egui_draws_them() {
