@@ -2572,8 +2572,13 @@ fn draw_shelf(
     state.target = state.target.clamp(0.0, max_scroll);
     state.anim_from = state.anim_from.clamp(0.0, max_scroll);
     let page = if scrollable && max_scroll > 0.0 && total_pages > 1 {
-        (((state.target / max_scroll) * (total_pages - 1) as f32).round() as usize)
-            .min(total_pages - 1)
+        if state.target <= 0.5 {
+            0
+        } else if state.target >= max_scroll - 0.5 {
+            total_pages - 1
+        } else {
+            ((state.target / page_stride.max(1.0)).round() as usize).min(total_pages - 1)
+        }
     } else {
         0
     };
@@ -2603,10 +2608,25 @@ fn draw_shelf(
             app.refresh_home();
         }
         ShelfAction::Prev => {
-            new_target = (state.target - page_stride).max(0.0);
+            if page > 0 {
+                new_target = ((page - 1) as f32 * page_stride).min(max_scroll);
+            }
         }
         ShelfAction::Next => {
-            new_target = (state.target + page_stride).min(max_scroll);
+            let next_page = if !scrollable {
+                0
+            } else if state.target >= max_scroll - 0.5 {
+                page
+            } else if state.target <= 0.5 {
+                1
+            } else {
+                page + 1
+            };
+            if next_page > page && next_page < total_pages {
+                new_target = (next_page as f32 * page_stride).min(max_scroll);
+            } else if next_page >= total_pages {
+                new_target = max_scroll;
+            }
         }
         ShelfAction::None => {}
     }
