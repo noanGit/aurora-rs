@@ -1235,9 +1235,9 @@ fn draw_sidebar_inner(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
             }
         }
         if let Some(sug) = clicked_suggestion {
-            let search_query = app.ui.search_query.trim().to_string();
-            if !search_query.is_empty() {
-                app.record_search_history(&search_query);
+            let picked = sug.text.trim();
+            if !picked.is_empty() {
+                app.record_search_history(picked);
             }
             app.ui.suggest_hidden = true;
             app.ui.suggestions.clear();
