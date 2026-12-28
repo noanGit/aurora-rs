@@ -205,7 +205,7 @@ fn paint_cover_alpha(
     radius: f32,
     opacity: f32,
 ) {
-    let rect = widgets::snap_to_pixels(ctx, rect);
+    let rect = widgets::snap_cover_rect(ctx, rect);
     let op = opacity.clamp(0.0, 1.0);
     let mut drew = false;
     if !cover_id.is_empty() {

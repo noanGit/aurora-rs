@@ -206,6 +206,25 @@ pub fn snap_to_pixels(ctx: &egui::Context, rect: Rect) -> Rect {
     rect.round_to_pixels(ctx.pixels_per_point())
 }
 
+/// Snap a cover rect to whole pixels without letting its size change with its
+/// position. Rounding both corners separately makes a fractional-size cover
+/// alternate between two heights while scrolling, which shimmers.
+pub fn snap_cover_rect(ctx: &egui::Context, rect: Rect) -> Rect {
+    snap_cover_rect_at(rect, ctx.pixels_per_point().max(1.0))
+}
+
+pub(crate) fn snap_cover_rect_at(rect: Rect, ppp: f32) -> Rect {
+    // Tiny epsilon keeps a size that lands exactly on a half pixel from
+    // flipping between two integers due to f32 rounding of max - min.
+    const EPS: f32 = 1.0e-4;
+    let min_px = Pos2::new((rect.min.x * ppp).round(), (rect.min.y * ppp).round());
+    let size_px = Vec2::new(
+        (rect.width() * ppp + EPS).round().max(1.0),
+        (rect.height() * ppp + EPS).round().max(1.0),
+    );
+    Rect::from_min_size(Pos2::new(min_px.x / ppp, min_px.y / ppp), size_px / ppp)
+}
+
 pub fn paint_cover(ui: &mut Ui, images: &mut ImageCache, rect: Rect, title: &str, key: &str, cover_id: &str, radius: f32, hover: f32) {
     let painter = ui.painter().clone();
     // Hover shading is opt-in for interactive covers/cards/rows; decorative
@@ -213,7 +232,7 @@ pub fn paint_cover(ui: &mut Ui, images: &mut ImageCache, rect: Rect, title: &str
     let hovered = hover > 0.001;
     let hover_id = egui::Id::new(("cover_hover", key, cover_id, rect.min.x.to_bits(), rect.min.y.to_bits(), rect.width().to_bits(), rect.height().to_bits()));
     let anim = theme::animate_hover(ui.ctx(), hover_id, hovered);
-    let rect = snap_to_pixels(ui.ctx(), rect);
+    let rect = snap_cover_rect(ui.ctx(), rect);
     if let Some(tex) = images.cover(ui.ctx(), cover_id, rect.width()) {
         let corner = CornerRadius::same(radius.clamp(0.0, 255.0) as u8);
         let shape = egui::epaint::RectShape::filled(rect, corner, Color32::WHITE)
@@ -243,7 +262,7 @@ pub fn paint_cover_url(ui: &mut Ui, images: &mut ImageCache, rect: Rect, url: &s
     let hovered = hover > 0.001;
     let hover_id = egui::Id::new(("cover_url_hover", key, rect.min.x.to_bits(), rect.min.y.to_bits(), rect.width().to_bits(), rect.height().to_bits()));
     let anim = theme::animate_hover(ui.ctx(), hover_id, hovered);
-    let rect = snap_to_pixels(ui.ctx(), rect);
+    let rect = snap_cover_rect(ui.ctx(), rect);
     if let Some(tex) = images.remote(ui.ctx(), url, rect.width()) {
         let corner = CornerRadius::same(radius.clamp(0.0, 255.0) as u8);
         let shape = egui::epaint::RectShape::filled(rect, corner, Color32::WHITE)
@@ -495,6 +514,31 @@ mod tests {
                     assert_eq!(first.fract(), 0.0);
                     let before = first + shift as f32 / 2.0 - start;
                     assert_eq!(before, button - before - px, "{px} in {button}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn snapped_cover_size_stays_stable_while_scrolling() {
+        for ppp in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            for size in [27.0_f32, 168.0, 202.0] {
+                let mut expected = None;
+                for step in 0..120 {
+                    let y = 10.0 + step as f32 * 0.07;
+                    let rect = Rect::from_min_size(Pos2::new(37.3, y), Vec2::splat(size));
+                    let snapped = snap_cover_rect_at(rect, ppp);
+                    let px = [
+                        snapped.min.x * ppp,
+                        snapped.min.y * ppp,
+                        snapped.width() * ppp,
+                        snapped.height() * ppp,
+                    ];
+                    for value in px {
+                        assert!((value - value.round()).abs() < 0.01, "{value} at ppp {ppp}");
+                    }
+                    let physical_size = (px[2].round() as i32, px[3].round() as i32);
+                    assert_eq!(*expected.get_or_insert(physical_size), physical_size, "size {size} at ppp {ppp}");
                 }
             }
         }

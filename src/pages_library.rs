@@ -1727,10 +1727,11 @@ fn album_grid_at(
     let total_h = rows as f32 * card_h + rows.saturating_sub(1) as f32 * gap;
     let area = Rect::from_min_size(origin, vec2(w, total_h.max(1.0)));
     abs_ui(ui, area, |ui| {
-        // Only paint cards intersecting the scroll viewport. Large artist
-        // pages can contain hundreds of albums; requesting all off-screen
-        // covers every frame thrashes the bounded texture cache (flicker).
-        let clip = ui.clip_rect().expand2(vec2(0.0, 40.0));
+        // Only paint cards intersecting the scroll viewport, with one extra
+        // row above and below so covers are decoded before they scroll in.
+        // Large artist pages can contain hundreds of albums; requesting all
+        // off-screen covers every frame thrashes the bounded cache (flicker).
+        let clip = ui.clip_rect().expand2(vec2(0.0, card_h));
         for (i, al) in albums.iter().enumerate() {
             let x = (i % cols) as f32 * (cover + gap);
             let y = (i / cols) as f32 * (card_h + gap);
@@ -1837,10 +1838,14 @@ fn artist_grid_at(
     let total_h = rows as f32 * card_h + rows.saturating_sub(1) as f32 * gap;
     let area = Rect::from_min_size(origin, vec2(w, total_h.max(1.0)));
     abs_ui(ui, area, |ui| {
+        let clip = ui.clip_rect().expand2(vec2(0.0, card_h));
         for (i, ar) in artists.iter().enumerate() {
             let x = (i % cols) as f32 * (cover + gap);
             let y = (i / cols) as f32 * (card_h + gap);
             let rect = Rect::from_min_size(pos2(origin.x + x, origin.y + y), vec2(cover, card_h));
+            if !rect.intersects(clip) {
+                continue;
+            }
             artist_card_in(app, ui, th, rect, ar, cover, card_h);
         }
     });
@@ -1965,10 +1970,14 @@ fn playlist_grid_at(
     let total_h = rows as f32 * card_h + rows.saturating_sub(1) as f32 * gap;
     let area = Rect::from_min_size(origin, vec2(w, total_h.max(1.0)));
     abs_ui(ui, area, |ui| {
+        let clip = ui.clip_rect().expand2(vec2(0.0, card_h));
         for (i, pl) in playlists.iter().enumerate() {
             let x = (i % cols) as f32 * (cover + gap);
             let y = (i / cols) as f32 * (card_h + gap);
             let rect = Rect::from_min_size(pos2(origin.x + x, origin.y + y), vec2(cover, card_h));
+            if !rect.intersects(clip) {
+                continue;
+            }
             playlist_card_in(app, ui, th, rect, pl, cover);
         }
     });
@@ -3444,7 +3453,7 @@ fn song_table_block(
         // work this prevents hundreds of off-screen cover requests from
         // evicting the covers currently visible on large artist pages.
         let rows_top = origin.y + 38.0;
-        let clip = ui.clip_rect().expand2(vec2(0.0, row_h));
+        let clip = ui.clip_rect().expand2(vec2(0.0, row_h * 3.0));
         let first = (((clip.top() - rows_top) / row_h).floor() as i64)
             .clamp(0, songs.len() as i64) as usize;
         let end = (((clip.bottom() - rows_top) / row_h).ceil() as i64)
@@ -4048,9 +4057,13 @@ fn search_album_rows(
     let total_h = albums.len() as f32 * row_h;
     let area = Rect::from_min_size(origin, vec2(w, total_h.max(1.0)));
     abs_ui(ui, area, |ui| {
+        let clip = ui.clip_rect().expand2(vec2(0.0, row_h * 2.0));
         for (i, al) in albums.iter().enumerate() {
             let rect =
                 Rect::from_min_size(pos2(origin.x, origin.y + i as f32 * row_h), vec2(w, row_h));
+            if !rect.intersects(clip) {
+                continue;
+            }
             let parent = ui.allocate_rect(rect, Sense::click());
             let hovered = pointer_in(ui, rect);
             let ht = theme::animate_hover(ui.ctx(), parent.id, hovered);
@@ -5382,7 +5395,7 @@ fn paint_mix_cell(
     if rect.width() <= 0.0 || rect.height() <= 0.0 {
         return;
     }
-    let rect = widgets::snap_to_pixels(ui.ctx(), rect);
+    let rect = widgets::snap_cover_rect(ui.ctx(), rect);
     let max_r = rect.width().min(rect.height()) * 0.5;
     let rad = [
         radii[0].clamp(0.0, max_r),

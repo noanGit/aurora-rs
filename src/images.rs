@@ -153,6 +153,10 @@ impl<K: Eq + std::hash::Hash + Clone, V> LruMap<K, V> {
         self.map.keys()
     }
 
+    fn contains_key(&self, key: &K) -> bool {
+        self.map.contains_key(key)
+    }
+
     fn clear(&mut self) {
         self.map.clear();
         self.cost = 0;
@@ -171,8 +175,10 @@ fn nearest_size(sizes: impl Iterator<Item = i32>, wanted: i32) -> Option<i32> {
 }
 
 enum ImgMsg {
-    /// `fallback` marks a stand-in smaller than what was asked for.
-    Loaded { epoch: u64, key: CoverKey, px: i32, image: ColorImage, fallback: bool },
+    Loaded { epoch: u64, key: CoverKey, px: i32, image: ColorImage },
+    /// A quick, smaller rendition shown while the full size is still loading.
+    /// It does not finish the pending request, so the larger size can replace it.
+    Interim { epoch: u64, key: CoverKey, px: i32, image: ColorImage },
     Failed { epoch: u64, key: CoverKey },
 }
 
@@ -381,10 +387,26 @@ fn decode_file_message(
             let rgba = prepare_cover_texture(img, display_px);
             let (w, h) = rgba.dimensions();
             let image = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
-            ImgMsg::Loaded { epoch, key, px: display_px, image, fallback: false }
+            ImgMsg::Loaded { epoch, key, px: display_px, image }
         }
         None => ImgMsg::Failed { epoch, key },
     }
+}
+
+fn decode_interim_message(
+    path: &Path,
+    display_px: i32,
+    key: CoverKey,
+) -> Option<(CoverKey, i32, ColorImage)> {
+    let bytes = std::fs::read(path).ok()?;
+    let img = image::load_from_memory(&bytes).ok()?;
+    let rgba = prepare_cover_texture(img, display_px);
+    let (w, h) = rgba.dimensions();
+    Some((
+        key,
+        display_px,
+        ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw()),
+    ))
 }
 
 fn download_cover(
@@ -407,23 +429,39 @@ fn download_cover(
     Some(path)
 }
 
-fn process_job(job: ImgJob, http: &Option<Arc<reqwest::blocking::Client>>) -> ImgMsg {
+fn process_job(
+    job: ImgJob,
+    http: &Option<Arc<reqwest::blocking::Client>>,
+    tx: &Sender<ImgMsg>,
+) -> ImgMsg {
     match job {
-        ImgJob::Cover { epoch, key, cover_id, disk_size, display_px, dir, client, .. } => {
-            let source = cover_on_disk(&dir, &cover_id, disk_size)
-                .or_else(|| download_cover(&dir, &cover_id, disk_size, client.as_deref(), http.as_deref()));
+        ImgJob::Cover { epoch, key, cover_id, disk_size, display_px, dir, client, ctx } => {
+            // A file at least as large as the drawn size already gives a 1:1
+            // or better texture. Use it directly instead of downloading a
+            // higher-resolution rendition for every cover just to resample it
+            // down to the same display size.
+            let exact_local = dir.join(cover_file_name(&cover_id, display_px));
+            if let Some(path) = cover_on_disk(&dir, &cover_id, display_px)
+                .or_else(|| is_non_empty_file(&exact_local).then_some(exact_local))
+            {
+                return decode_file_message(&path, display_px, key, epoch);
+            }
+            // Nothing large enough locally. If a smaller rendition exists,
+            // show it immediately as a stand-in while the full one is fetched.
+            if let Some((path, size)) = smaller_cover_on_disk(&dir, &cover_id, disk_size) {
+                let px = display_px.min(size);
+                if let Some((key, px, image)) = decode_interim_message(&path, px, key.clone()) {
+                    let _ = tx.send(ImgMsg::Interim { epoch, key, px, image });
+                    ctx.request_repaint();
+                }
+            }
+            let source = download_cover(&dir, &cover_id, disk_size, client.as_deref(), http.as_deref());
             if let Some(path) = source {
                 return decode_file_message(&path, display_px, key, epoch);
             }
-            // Offline, or the server failed: a smaller copy beats a placeholder.
-            let Some((path, size)) = smaller_cover_on_disk(&dir, &cover_id, disk_size) else {
-                return ImgMsg::Failed { epoch, key };
-            };
-            let mut msg = decode_file_message(&path, display_px.min(size), key, epoch);
-            if let ImgMsg::Loaded { px, fallback, .. } = &mut msg {
-                *fallback = *px < display_px;
-            }
-            msg
+            // The interim (if any) remains cached as a stand-in while the
+            // failed state backs off before trying the download again.
+            ImgMsg::Failed { epoch, key }
         }
         ImgJob::Remote { epoch, key, url, display_px, path, dir, http: job_http, .. } => {
             if !is_non_empty_file(&path) {
@@ -453,7 +491,7 @@ fn worker_loop(queue: Arc<JobQueue>, tx: Sender<ImgMsg>, http: Option<Arc<reqwes
         };
         // A malformed image or unexpected panic in one job must not kill a
         // worker and permanently wedge the shared queue.
-        let msg = match catch_unwind(AssertUnwindSafe(|| process_job(job, &http))) {
+        let msg = match catch_unwind(AssertUnwindSafe(|| process_job(job, &http, &tx))) {
             Ok(msg) => msg,
             Err(_) => ImgMsg::Failed { epoch, key },
         };
@@ -572,16 +610,29 @@ impl ImageCache {
     pub fn poll(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                ImgMsg::Loaded { epoch, key, px, image, fallback } => {
+                ImgMsg::Loaded { epoch, key, px, image } => {
                     if epoch != self.epoch {
                         continue;
                     }
-                    if fallback {
-                        // Show it, but try for the real size again later.
-                        record_failed(&mut self.failed, &mut self.pending, key.clone(), Instant::now());
-                    } else {
-                        self.pending.remove(&key);
-                        self.failed.remove(&key);
+                    self.pending.remove(&key);
+                    self.failed.remove(&key);
+                    // Never replace a texture that is already loaded for this
+                    // exact size: swapping its handle while it is on screen can
+                    // flash or flicker.
+                    if self.covers.contains_key(&(key.clone(), px)) {
+                        continue;
+                    }
+                    let name = format!("{}:{}", key, px);
+                    let bytes = image.pixels.len() * std::mem::size_of::<Color32>();
+                    let handle = ctx.load_texture(name, image, TextureOptions::LINEAR);
+                    self.covers.insert((key, px), handle, bytes);
+                }
+                ImgMsg::Interim { epoch, key, px, image } => {
+                    if epoch != self.epoch {
+                        continue;
+                    }
+                    if self.covers.contains_key(&(key.clone(), px)) {
+                        continue;
                     }
                     let name = format!("{}:{}", key, px);
                     let bytes = image.pixels.len() * std::mem::size_of::<Color32>();
@@ -901,11 +952,30 @@ mod tests {
     }
 
     #[test]
+    fn adequate_local_cover_is_used_without_downloading_a_larger_one() {
+        let ctx = egui::Context::default();
+        let mut cache = cover_cache("adequate", &[168]);
+        assert_eq!(settle(&mut cache, &ctx, 148.0), Some(148));
+        // The local 168px file is enough for a 148px cover; no network retry
+        // or larger download should be needed.
+        assert!(cache.pending.is_empty() && cache.failed.is_empty());
+        let _ = std::fs::remove_dir_all(&cache.paths.cover_dir);
+
+        let mut exact = cover_cache("exact-local", &[148]);
+        assert_eq!(settle(&mut exact, &ctx, 148.0), Some(148));
+        assert!(exact.pending.is_empty() && exact.failed.is_empty());
+        let _ = std::fs::remove_dir_all(&exact.paths.cover_dir);
+    }
+
+    #[test]
     fn offline_covers_fall_back_to_a_smaller_file() {
         let ctx = egui::Context::default();
         let mut cache = cover_cache("offline", &[72]);
         assert_eq!(settle(&mut cache, &ctx, 340.0), Some(72));
-        // Backing off, so it is not decoded again on every frame.
+        // The smaller file is a stand-in, not a fake exact-size texture; the
+        // real size is still retried after backing off.
+        assert!(cache.covers.contains_key(&("cover:c".to_string(), 72)));
+        assert!(!cache.covers.contains_key(&("cover:c".to_string(), 340)));
         assert!(cache.pending.is_empty() && cache.failed.contains_key("cover:c"));
         let _ = std::fs::remove_dir_all(&cache.paths.cover_dir);
     }
