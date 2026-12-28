@@ -22,6 +22,7 @@ mod overlays;
 mod pages_library;
 mod platform;
 mod pages_special;
+mod song_links;
 mod splash;
 mod state;
 mod theme;

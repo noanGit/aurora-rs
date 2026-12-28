@@ -409,6 +409,7 @@ pub enum BackendMsg {
     DetailPlaylist { generation: u64, id: String, result: Result<PlaylistWithSongs, String> },
     PlayAlbumLoaded { id: String, result: Result<AlbumWithSongs, String>, shuffle: bool },
     PlayArtistLoaded { generation: u64, name: String, result: Result<Vec<Song>, String> },
+    ShareLinksLoaded { key: String, links: crate::song_links::ResolvedLinks },
     LyricsDone { seq: u64, track_key: String, result: Result<LyricsDocument, String> },
     LyricsTranslationDone {
         track_key: String,
@@ -525,6 +526,9 @@ pub struct App {
     pub mixes_loading: bool,
     pub mixes_nonce: u64,
     pub mixes_job_seq: u64,
+    pub share_links_cache: HashMap<String, crate::song_links::ResolvedLinks>,
+    pub share_links_loading: HashSet<String>,
+    pub pending_copy_share_key: Option<String>,
     pub wrapped: WrappedState,
     pub radar_releases: Vec<RadarRelease>,
     pub radar_loaded: bool,

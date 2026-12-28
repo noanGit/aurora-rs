@@ -1155,7 +1155,7 @@ impl App {
             search: SearchState::default(), search_seq: 0,
             fav_overrides: HashMap::new(), album_fav_overrides: HashMap::new(), artist_fav_overrides: HashMap::new(), starred_song_ids: HashSet::new(), starred_album_ids: HashSet::new(), starred_artist_ids: HashSet::new(), ratings: HashMap::new(),
             queue: vec![], queue_original: None, queue_pos: 0, shuffle: false, repeat: "off".into(), current_song: None, playing: false, track_loaded: false, playback_fail_streak: 0,
-            position_ms: 0, duration_ms: 0, pitch_semitones: 0, pitch_algorithm, lyrics: LyricsState::default(), lyrics_loading_seq: 0, downloads: vec![], download_raw: HashMap::new(), download_cancel: HashMap::new(), mixes: vec![], mixes_ready: false, mixes_loading: false, mixes_nonce: 0, mixes_job_seq: 0,
+            position_ms: 0, duration_ms: 0, pitch_semitones: 0, pitch_algorithm, lyrics: LyricsState::default(), lyrics_loading_seq: 0, downloads: vec![], download_raw: HashMap::new(), download_cancel: HashMap::new(), mixes: vec![], mixes_ready: false, mixes_loading: false, mixes_nonce: 0, mixes_job_seq: 0, share_links_cache: HashMap::new(), share_links_loading: HashSet::new(), pending_copy_share_key: None,
             wrapped: WrappedState::default(), radar_releases: vec![], radar_loaded: false, radar_loading: false, radar_auto_requested: false, radar_error: String::new(), radar_refresh_seq: 0, radar_refresh_cancel: None, radar_in_library: HashSet::new(), radar_hidden: HashSet::new(), radar_unfollowed: Vec::new(), lyrics_server_testing: false, lyrics_server_test_seq: 0, lyrics_server_check_ok: false, lyrics_server_check_error: String::new(), lastfm_ping_seq: 0, gemini_ping_seq: 0, radar_track_lists: HashMap::new(), radar_track_loading: HashSet::new(), radar_track_errors: HashMap::new(), radar_store_seq: 0, startup_loaded: false, history_records: vec![], play_history_path: paths.data_dir.join("play-history.json"),
             images, audio, ui, tx, rx, connect_started: false, initial_connect_done: false,
             connect_generation: 0, connect_attempt: 0, reconnect_at: None, connect_started_at: None,
@@ -3829,6 +3829,46 @@ impl App {
         }
     }
 
+    pub fn request_share_links(&mut self, ctx: &egui::Context, title: &str, artist: &str) {
+        let key = crate::song_links::cache_key(title, artist);
+        if self.share_links_cache.contains_key(&key) || !self.share_links_loading.insert(key.clone()) {
+            return;
+        }
+        let title = title.to_string();
+        let artist = artist.to_string();
+        let loading_key = key.clone();
+        let tx = self.tx.clone();
+        let repaint_ctx = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("aurora-share-links".into())
+            .spawn(move || {
+                let links = crate::song_links::fetch_links(&title, &artist);
+                let _ = tx.send(BackendMsg::ShareLinksLoaded { key, links });
+                repaint_ctx.request_repaint();
+            });
+        if spawned.is_err() {
+            self.share_links_loading.remove(&loading_key);
+        }
+    }
+    pub fn request_copy_song_link(&mut self, ctx: &egui::Context, title: &str, artist: &str) {
+        if title.trim().is_empty() && artist.trim().is_empty() {
+            self.set_note_error(i18n::t("No link found for this song"));
+            return;
+        }
+        let key = crate::song_links::cache_key(title, artist);
+        if let Some(links) = self.share_links_cache.get(&key) {
+            if let Some(url) = links.page_url.as_ref() {
+                ctx.copy_text(url.clone());
+                self.set_note_success(i18n::t("Link copied"));
+            } else {
+                self.set_note_error(i18n::t("No link found for this song"));
+            }
+            return;
+        }
+        self.pending_copy_share_key = Some(key);
+        self.request_share_links(ctx, title, artist);
+    }
+
     pub fn regenerate_mixes(&mut self) {
         self.mixes_nonce = self.mixes_nonce.wrapping_add(1);
         self.mixes_ready = false;
@@ -4255,6 +4295,25 @@ impl App {
                         self.mixes = mixes;
                         self.mixes_ready = true;
                         self.mixes_loading = false;
+                    }
+                }
+                BackendMsg::ShareLinksLoaded { key, links } => {
+                    self.share_links_loading.remove(&key);
+                    while self.share_links_cache.len() >= 64 {
+                        let Some(oldest) = self.share_links_cache.keys().find(|k| *k != &key).cloned() else {
+                            break;
+                        };
+                        self.share_links_cache.remove(&oldest);
+                    }
+                    self.share_links_cache.insert(key.clone(), links.clone());
+                    if self.pending_copy_share_key.as_deref() == Some(key.as_str()) {
+                        self.pending_copy_share_key = None;
+                        if let Some(url) = links.page_url.as_ref() {
+                            ctx.copy_text(url.clone());
+                            self.set_note_success(i18n::t("Link copied"));
+                        } else {
+                            self.set_note_error(i18n::t("No link found for this song"));
+                        }
                     }
                 }
                 BackendMsg::SearchDone { seq, generation, query, result } => {

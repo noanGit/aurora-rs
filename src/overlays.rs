@@ -2535,32 +2535,22 @@ fn instant_mix_artist(app: &mut App, artist: &Artist) {
     }
 }
 
-fn song_share_query(song: &Song) -> String {
-    let title = song.title.trim();
+fn song_share_artist(song: &Song) -> String {
     let artist = song.artist.trim();
-    format!("{} {}", title, artist).trim().to_string()
-}
-
-fn universal_share_url(query: &str) -> String {
-    build_share_platforms(query)
-        .last()
-        .map(|p| p.url.clone())
-        .unwrap_or_default()
+    if !artist.is_empty() {
+        return artist.to_string();
+    }
+    song.artists_refs()
+        .iter()
+        .map(|a| a.name.trim())
+        .filter(|name| !name.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 fn copy_song_link(app: &mut App, song: &Song, ctx: &egui::Context) {
-    let query = song_share_query(song);
-    if query.is_empty() {
-        app.set_note_error(i18n::t("No link found for this song"));
-        return;
-    }
-    let url = universal_share_url(&query);
-    if url.is_empty() {
-        app.set_note_error(i18n::t("No link found for this song"));
-    } else {
-        ctx.copy_text(url);
-        app.set_note_success(i18n::t("Link copied"));
-    }
+    let artist = song_share_artist(song);
+    app.request_copy_song_link(ctx, song.title.trim(), &artist);
 }
 
 fn show_in_folder(app: &mut App, path: &str) {
@@ -3911,60 +3901,48 @@ struct SharePlatform {
     name: &'static str,
     asset: &'static str,
     url: String,
+    is_search: bool,
 }
 
-fn percent_encode(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.as_bytes() {
-        match *b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(*b as char)
-            }
-            b' ' => out.push('+'),
-            other => out.push_str(&format!("%{:02X}", other)),
-        }
-    }
-    out
-}
-
+/// Search links for album/artist sharing (and the fallback rows for tracks).
 fn build_share_platforms(query: &str) -> Vec<SharePlatform> {
-    let q = percent_encode(query.trim());
+    let q = crate::song_links::encode_query(query.trim());
+    let row = |key, name, asset, url| SharePlatform {
+        key,
+        name,
+        asset,
+        url,
+        is_search: true,
+    };
     vec![
-        SharePlatform {
-            key: "spotify",
-            name: "Spotify",
-            asset: "share/spotify.png",
-            url: format!("https://open.spotify.com/search/{}", q),
-        },
-        SharePlatform {
-            key: "apple",
-            name: "Apple Music",
-            asset: "share/applemusic.png",
-            url: format!("https://music.apple.com/search?term={}", q),
-        },
-        SharePlatform {
-            key: "youtube",
-            name: "YouTube Music",
-            asset: "share/youtubemusic.png",
-            url: format!("https://music.youtube.com/search?q={}", q),
-        },
-        SharePlatform {
-            key: "deezer",
-            name: "Deezer",
-            asset: "share/deezer.png",
-            url: format!("https://www.deezer.com/search/{}", q),
-        },
-        SharePlatform {
-            key: "yandex",
-            name: "Yandex Music",
-            asset: "share/yandexmusic.png",
-            url: format!("https://music.yandex.ru/search?text={}", q),
-        },
+        row("spotify", "Spotify", "share/spotify.png", format!("https://open.spotify.com/search/{}", q)),
+        row("apple", "Apple Music", "share/applemusic.png", format!("https://music.apple.com/search?term={}", q)),
+        row("youtube", "YouTube Music", "share/youtubemusic.png", format!("https://music.youtube.com/search?q={}", q)),
+        row("deezer", "Deezer", "share/deezer.png", format!("https://www.deezer.com/search/{}", q)),
+        row("yandex", "Yandex Music", "share/yandexmusic.png", format!("https://music.yandex.com/search?text={}", q)),
+    ]
+}
+
+fn build_track_platforms(links: &crate::song_links::ResolvedLinks) -> Vec<SharePlatform> {
+    let row = |key, name, asset, link: Option<&crate::song_links::PlatformLink>, is_search: bool| {
+        let (url, search) = match link {
+            Some(link) => (link.url.clone(), link.is_search),
+            None => (String::new(), is_search),
+        };
+        SharePlatform { key, name, asset, url, is_search: search }
+    };
+    vec![
+        row("spotify", "Spotify", "share/spotify.png", links.spotify.as_ref(), true),
+        row("apple", "Apple Music", "share/applemusic.png", links.apple_music.as_ref(), false),
+        row("youtube", "YouTube Music", "share/youtubemusic.png", links.youtube_music.as_ref(), true),
+        row("deezer", "Deezer", "share/deezer.png", links.deezer.as_ref(), false),
+        row("yandex", "Yandex Music", "share/yandexmusic.png", links.yandex.as_ref(), true),
         SharePlatform {
             key: "universal",
             name: "Universal Link",
             asset: "share/universal.png",
-            url: format!("https://song.link/?q={}", q),
+            url: links.page_url.clone().unwrap_or_default(),
+            is_search: false,
         },
     ]
 }
@@ -4136,30 +4114,40 @@ fn draw_share_row(
         );
         return;
     }
-    widgets::paint_text(
-        ui,
+    let name_rect = if plat.is_search {
         Rect::from_min_max(
             Pos2::new(text_left, row_rect.min.y + 8.0),
             Pos2::new(text_right, row_rect.min.y + 31.0),
-        ),
+        )
+    } else {
+        Rect::from_min_max(
+            Pos2::new(text_left, row_rect.min.y),
+            Pos2::new(text_right, row_rect.max.y),
+        )
+    };
+    widgets::paint_text(
+        ui,
+        name_rect,
         i18n::t(plat.name),
         widgets::font(14.0),
         name_col,
         Align2::LEFT_CENTER,
         true,
     );
-    widgets::paint_text(
-        ui,
-        Rect::from_min_max(
-            Pos2::new(text_left, row_rect.min.y + 29.0),
-            Pos2::new(text_right, row_rect.min.y + 49.0),
-        ),
-        i18n::t("Opens a search"),
-        widgets::font(11.0),
-        sub_col,
-        Align2::LEFT_CENTER,
-        true,
-    );
+    if plat.is_search {
+        widgets::paint_text(
+            ui,
+            Rect::from_min_max(
+                Pos2::new(text_left, row_rect.min.y + 29.0),
+                Pos2::new(text_right, row_rect.min.y + 49.0),
+            ),
+            i18n::t("Opens a search"),
+            widgets::font(11.0),
+            sub_col,
+            Align2::LEFT_CENTER,
+            true,
+        );
+    }
     let copy_ht = theme::animate_hover(ui.ctx(), copy_resp.id, copy_resp.hovered());
     if copy_ht > 0.001 {
         theme::fill_rrect(
@@ -4189,46 +4177,60 @@ fn share_modal(
     screen: Rect,
     target: &MenuTarget,
 ) {
-    let (title, subtitle, query, include_universal, target_key) = match target {
-        MenuTarget::ShareTrack(song) => {
-            let t = if song.title.trim().is_empty() {
-                i18n::t("Unknown title").to_string()
-            } else {
-                song.title.clone()
-            };
-            let a = song.artist.clone();
-            let q = format!("{} {}", t, a).trim().to_string();
-            (t, a, q, true, format!("song:{}", song.id))
-        }
-        MenuTarget::ShareAlbum(album) => {
-            let t = if album.name.trim().is_empty() {
-                i18n::t("Unknown album").to_string()
-            } else {
-                album.name.clone()
-            };
-            let a = album.artist.clone();
-            let q = format!("{} {}", t, a).trim().to_string();
-            (t, a, q, false, format!("album:{}", album.id))
-        }
-        MenuTarget::ShareArtist(artist) => {
-            let t = if artist.name.trim().is_empty() {
-                i18n::t("Unknown artist").to_string()
-            } else {
-                artist.name.clone()
-            };
-            let q = t.clone();
-            (t, String::new(), q, false, format!("artist:{}", artist.id))
-        }
-        _ => (
-            i18n::t("Unknown").to_string(),
-            String::new(),
-            String::new(),
-            false,
-            "unknown".to_string(),
-        ),
-    };
-    let _ = (title, subtitle);
-    let platforms = build_share_platforms(&query);
+    let (title, artist, query, include_universal, target_key, track_lookup) =
+        match target {
+            MenuTarget::ShareTrack(song) => {
+                let raw_title = song.title.trim().to_string();
+                let artist = song_share_artist(song);
+                let t = if raw_title.is_empty() {
+                    i18n::t("Unknown title").to_string()
+                } else {
+                    raw_title.clone()
+                };
+                (
+                    t,
+                    artist.clone(),
+                    String::new(),
+                    true,
+                    format!("song:{}", song.id),
+                    Some((raw_title, artist)),
+                )
+            }
+            MenuTarget::ShareAlbum(album) => {
+                let t = if album.name.trim().is_empty() {
+                    i18n::t("Unknown album").to_string()
+                } else {
+                    album.name.clone()
+                };
+                let a = album.artist.clone();
+                let q = format!("{} {}", t, a).trim().to_string();
+                (t, a, q, false, format!("album:{}", album.id), None)
+            }
+            MenuTarget::ShareArtist(artist) => {
+                let t = if artist.name.trim().is_empty() {
+                    i18n::t("Unknown artist").to_string()
+                } else {
+                    artist.name.clone()
+                };
+                let q = t.clone();
+                (t, String::new(), q, false, format!("artist:{}", artist.id), None)
+            }
+            _ => (
+                i18n::t("Unknown").to_string(),
+                String::new(),
+                String::new(),
+                false,
+                "unknown".to_string(),
+                None,
+            ),
+        };
+    let _ = (title, artist);
+    if let Some((lookup_title, lookup_artist)) = track_lookup.as_ref() {
+        app.request_share_links(ctx, lookup_title, lookup_artist);
+    }
+    let cached_key = track_lookup
+        .as_ref()
+        .map(|(lookup_title, lookup_artist)| crate::song_links::cache_key(lookup_title, lookup_artist));
     let ph = if include_universal { 540.0 } else { 450.0 };
 
     modal_shell(
@@ -4276,69 +4278,85 @@ fn share_modal(
                     Pos2::new(panel.min.x, body_top),
                     Pos2::new(panel.max.x, body_bottom),
                 );
-                let scroll_id = match target_key.split(':').next().unwrap_or("x") {
-                    "song" => "aura_share_scroll_track",
-                    "album" => "aura_share_scroll_album",
-                    _ => "aura_share_scroll_artist",
+                let platforms = if let Some(key) = cached_key.as_ref() {
+                    app.share_links_cache.get(key).map(build_track_platforms)
+                } else {
+                    Some(build_share_platforms(&query))
                 };
-                widgets::in_rect(ui, body_rect, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt(scroll_id)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.set_max_width((ui.available_width() - 20.0).max(160.0));
-                            let cw = ui.available_width().max(160.0);
-                            let mut pad_x = 16.0_f32;
-                            let mut row_w = cw - 2.0 * pad_x;
-                            if row_w < 120.0 {
-                                row_w = cw;
-                                pad_x = 0.0;
-                            }
-                            let row_h = 56.0_f32;
-                            let gap = 8.0_f32;
-                            let divider_h = 17.0_f32;
-                            ui.add_space(4.0);
-                            let total = if include_universal { 6 } else { 5 };
-                            for (pi, plat) in platforms.iter().take(total).enumerate() {
-                                if pi == 5 && include_universal {
-                                    ui.add_space(gap);
-                                    let (slot, _) = ui.allocate_exact_size(
-                                        Vec2::new(cw, divider_h),
-                                        Sense::hover(),
-                                    );
-                                    ui.painter().rect_filled(
-                                        Rect::from_min_max(
-                                            Pos2::new(slot.min.x + pad_x + 4.0, slot.min.y),
-                                            Pos2::new(
-                                                slot.min.x + cw - pad_x - 4.0,
-                                                slot.min.y + 1.0,
-                                            ),
-                                        ),
-                                        0.0,
-                                        theme::surface_alpha(theme, 0x18),
-                                    );
-                                } else if pi > 0 {
-                                    ui.add_space(gap);
+                if let Some(platforms) = platforms {
+                    let scroll_id = match target_key.split(':').next().unwrap_or("x") {
+                        "song" => "aura_share_scroll_track",
+                        "album" => "aura_share_scroll_album",
+                        _ => "aura_share_scroll_artist",
+                    };
+                    widgets::in_rect(ui, body_rect, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt(scroll_id)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.set_max_width((ui.available_width() - 20.0).max(160.0));
+                                let cw = ui.available_width().max(160.0);
+                                let mut pad_x = 16.0_f32;
+                                let mut row_w = cw - 2.0 * pad_x;
+                                if row_w < 120.0 {
+                                    row_w = cw;
+                                    pad_x = 0.0;
                                 }
-                                let (slot, _) =
-                                    ui.allocate_exact_size(Vec2::new(cw, row_h), Sense::hover());
-                                let row_rect = Rect::from_min_size(
-                                    Pos2::new(slot.min.x + pad_x, slot.min.y),
-                                    Vec2::new(row_w, row_h),
-                                );
-                                draw_share_row(
-                                    ui,
-                                    app,
-                                    theme,
-                                    row_rect,
-                                    plat,
-                                    &mut copied_now,
-                                    copied_id,
-                                );
-                            }
-                            ui.add_space(if include_universal { 6.0 } else { gap + 6.0 });
-                        });
-                });
+                                let row_h = 56.0_f32;
+                                let gap = 8.0_f32;
+                                let divider_h = 17.0_f32;
+                                ui.add_space(4.0);
+                                for (pi, plat) in platforms.iter().enumerate() {
+                                    if pi == 5 && include_universal {
+                                        ui.add_space(gap);
+                                        let (slot, _) = ui.allocate_exact_size(
+                                            Vec2::new(cw, divider_h),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            Rect::from_min_max(
+                                                Pos2::new(slot.min.x + pad_x + 4.0, slot.min.y),
+                                                Pos2::new(
+                                                    slot.min.x + cw - pad_x - 4.0,
+                                                    slot.min.y + 1.0,
+                                                ),
+                                            ),
+                                            0.0,
+                                            theme::surface_alpha(theme, 0x18),
+                                        );
+                                    } else if pi > 0 {
+                                        ui.add_space(gap);
+                                    }
+                                    let (slot, _) = ui
+                                        .allocate_exact_size(Vec2::new(cw, row_h), Sense::hover());
+                                    let row_rect = Rect::from_min_size(
+                                        Pos2::new(slot.min.x + pad_x, slot.min.y),
+                                        Vec2::new(row_w, row_h),
+                                    );
+                                    draw_share_row(
+                                        ui,
+                                        app,
+                                        theme,
+                                        row_rect,
+                                        plat,
+                                        &mut copied_now,
+                                        copied_id,
+                                    );
+                                }
+                                ui.add_space(if include_universal { 6.0 } else { gap + 6.0 });
+                            });
+                    });
+                } else {
+                    widgets::paint_text(
+                        ui,
+                        body_rect,
+                        i18n::t("Finding links..."),
+                        widgets::font(14.0),
+                        theme.text_dim,
+                        Align2::CENTER_CENTER,
+                        false,
+                    );
+                }
             }
 
             let done_w = 88.0_f32.min((panel.width() - 2.0 * pad).max(40.0));
@@ -5495,17 +5513,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn universal_share_link_uses_the_working_songlink_search_url() {
-        let platforms = build_share_platforms("Rick Astley - Never Gonna Give You Up");
-        let universal = platforms
-            .iter()
-            .find(|p| p.key == "universal")
-            .expect("universal platform");
-        assert_eq!(
-            universal.url,
-            "https://song.link/?q=Rick+Astley+-+Never+Gonna+Give+You+Up"
-        );
-        assert!(!universal.url.contains("/search?"));
-        assert_eq!(percent_encode("a b&c"), "a+b%26c");
+    fn share_rows_reflect_resolved_and_missing_platforms() {
+        let search = build_share_platforms("whitek3d Игрушка");
+        assert_eq!(search.len(), 5);
+        assert!(search.iter().all(|p| p.is_search && !p.url.is_empty()));
+
+        let links = crate::song_links::ResolvedLinks {
+            page_url: Some("https://song.link/d/4481452572".into()),
+            spotify: Some(crate::song_links::PlatformLink {
+                url: "https://open.spotify.com/search/x".into(),
+                is_search: true,
+            }),
+            apple_music: None,
+            youtube_music: Some(crate::song_links::PlatformLink {
+                url: "https://music.youtube.com/search?q=x".into(),
+                is_search: true,
+            }),
+            deezer: Some(crate::song_links::PlatformLink {
+                url: "https://www.deezer.com/track/4481452572".into(),
+                is_search: false,
+            }),
+            yandex: Some(crate::song_links::PlatformLink {
+                url: "https://music.yandex.com/search?text=x".into(),
+                is_search: true,
+            }),
+        };
+        let rows = build_track_platforms(&links);
+        let apple = rows.iter().find(|p| p.key == "apple").unwrap();
+        assert!(apple.url.is_empty());
+        let deezer = rows.iter().find(|p| p.key == "deezer").unwrap();
+        assert_eq!(deezer.url, "https://www.deezer.com/track/4481452572");
+        assert!(!deezer.is_search);
+        let universal = rows.iter().find(|p| p.key == "universal").unwrap();
+        assert_eq!(universal.url, "https://song.link/d/4481452572");
+        assert!(!universal.is_search);
     }
 }
