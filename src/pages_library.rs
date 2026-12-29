@@ -1384,7 +1384,7 @@ fn paged_scroll(
     let left = rect.left() + 28.0;
     let right = (rect.right() - 28.0).max(left + 80.0);
     let w = (right - left).max(80.0);
-    let content_bottom = (rect.bottom() - 40.0).max(content_top + 1.0);
+    let content_bottom = rect.bottom().max(content_top + 1.0);
     // Extend the ScrollArea's outer rect to the viewport edge so egui's
     // floating scroll bar sits flush right; content width stays `w`.
     let scroll_rect = Rect::from_min_max(
@@ -2222,6 +2222,12 @@ fn quick_pick_card_in(
     );
     let refs = app.artist_refs_for_album(al);
     let artist_click = artist_line(ui, th, artist_rect, &refs, 11.0);
+    if hovered && !al.id.is_empty() {
+        if cover_play_overlay(app, ui, th, cover_rect, 1.0, &al.id) {
+            app.play_album_id(&al.id);
+            return;
+        }
+    }
     if let Some(a) = artist_click {
         app.open_artist(Artist {
             id: a.id,
@@ -3567,7 +3573,7 @@ fn draw_song_row_at(
                 3.0,
                 row_hover_t,
                 row_id,
-                true,
+                false,
             );
         }
     } else {
@@ -4302,28 +4308,28 @@ fn draw_playlists(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
             let x = origin.x;
             let mut y = origin.y;
             let header_h = draw_page_header(ui, x, y, w, "Playlists", "", th);
-            let action_rect = if w >= 164.0 + 300.0 {
-                Rect::from_min_size(pos2(x + w - 164.0, y + 22.0), vec2(164.0, 38.0))
+            let action_d = 38.0_f32;
+            let action_rect = if w >= action_d + 300.0 {
+                Rect::from_min_size(pos2(x + w - action_d, y + 22.0), Vec2::splat(action_d))
             } else {
-                Rect::from_min_size(pos2(x, y + header_h + 8.0), vec2(164.0f32.min(w), 38.0))
+                Rect::from_min_size(pos2(x, y + header_h + 8.0), Vec2::splat(action_d))
             };
             let clicked = abs_ui(ui, action_rect, |ui| {
-                go_button(
+                detail_round_button(
                     app,
                     ui,
                     th,
                     action_rect,
-                    "New Playlist",
-                    None,
+                    "plus",
                     false,
-                    14.0,
+                    "New Playlist",
                     false,
                 )
             });
-            let total_header = if w >= 164.0 + 300.0 {
-                header_h.max(22.0 + 38.0)
+            let total_header = if w >= action_d + 300.0 {
+                header_h.max(22.0 + action_d)
             } else {
-                header_h + 8.0 + 38.0
+                header_h + 8.0 + action_d
             };
             y += total_header;
             if clicked {
@@ -4524,7 +4530,7 @@ fn search_album_rows(
                 8.0,
                 if hovered { 1.0 } else { 0.0 },
                 parent.id,
-                true,
+                false,
             );
             let btn_size = 32.0f32.min((row_h - 14.0).max(22.0));
             let btn_rect = Rect::from_center_size(
@@ -6232,21 +6238,58 @@ fn page_header_action(
     if label.is_empty() {
         return (head_h, false);
     }
-    let aw = action_w.min(w).max(1.0);
-    let (rect, total) = if w >= aw + 300.0 {
+    let _ = (action_w, icon_size, text_size);
+    let d = action_h.max(1.0).min(w).min(38.0);
+    let (rect, total) = if w >= d + 300.0 {
         (
-            Rect::from_min_size(pos2(x + w - aw, y + 22.0), vec2(aw, action_h)),
-            head_h.max(22.0 + action_h),
+            Rect::from_min_size(pos2(x + w - d, y + 22.0), Vec2::splat(d)),
+            head_h.max(22.0 + d),
         )
     } else {
         (
-            Rect::from_min_size(pos2(x, y + head_h + 8.0), vec2(aw, action_h)),
-            head_h + 8.0 + action_h,
+            Rect::from_min_size(pos2(x, y + head_h + 8.0), Vec2::splat(d)),
+            head_h + 8.0 + d,
         )
     };
-    let clicked = styled_button(
-        app, ui, th, rect, key, label, icon, icon_size, false, false, disabled, text_size,
-    );
+    let clicked = abs_ui(ui, rect, |ui| {
+        let resp = ui.interact(
+            rect,
+            ui.make_persistent_id(("page_header_round", key)),
+            if disabled { Sense::hover() } else { Sense::click() },
+        );
+        let hovered = !disabled && (resp.hovered() || pointer_in(ui, rect));
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let ht = if disabled {
+            0.0
+        } else {
+            theme::animate_hover(ui.ctx(), resp.id, hovered)
+        };
+        let radius = rect.height() / 2.0;
+        let mut glass = ui.painter().clone();
+        if disabled {
+            glass.multiply_opacity(0.5);
+        }
+        theme::glass_control(&glass, rect, radius, th);
+        if ht > 0.001 {
+            let alpha = (18.0 * ht).round() as u8;
+            theme::fill_rrect(ui.painter(), rect, radius, theme::surface_alpha(th, alpha));
+        }
+        let tint = if disabled { th.faint } else { th.text };
+        widgets::paint_icon_centered(
+            ui,
+            &mut app.images,
+            rect,
+            icon.unwrap_or("repeat"),
+            17.0,
+            IconColor::Custom(tint),
+        );
+        if resp.hovered() && !label.is_empty() {
+            resp.clone().on_hover_text(label);
+        }
+        resp.clicked() && !disabled
+    });
     (total, clicked)
 }
 
@@ -7907,7 +7950,7 @@ fn wrapped_top_artists_panel(
             18.0,
             if hovered { 1.0 } else { 0.0 },
             resp.id,
-            true,
+            false,
         );
         let time_w = 56.0;
         let plays_w = 88.0;
@@ -8043,7 +8086,7 @@ fn wrapped_top_albums_panel(
             5.0,
             if hovered { 1.0 } else { 0.0 },
             resp.id,
-            true,
+            false,
         );
         let time_w = 56.0;
         let plays_w = 88.0;

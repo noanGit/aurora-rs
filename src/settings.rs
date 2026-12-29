@@ -912,7 +912,10 @@ pub(super) fn draw_popup_menu(
         });
         max_w = max_w.max(w);
     }
-    let panel_w = (max_w + 44.0).max(trigger.width()).max(110.0);
+    let panel_w = (max_w + 64.0)
+        .max(trigger.width())
+        .max(110.0)
+        .min((screen.width() - 16.0).max(110.0));
     let desired_h = pad * 2.0 + labels.len() as f32 * row_h;
     let space_below = (screen.bottom() - trigger.bottom() - 8.0).max(0.0);
     let space_above = (trigger.top() - screen.top() - 8.0).max(0.0);
@@ -2043,7 +2046,7 @@ pub(crate) fn draw_settings(app: &mut App, ui: &mut Ui, rect: Rect) {
         Rect::from_min_max(Pos2::new(body.left() + nav_w + 1.0, body.top()), body.max);
     let pane_rect = Rect::from_min_max(
         Pos2::new(content_rect.left() + 32.0, header_top + 10.0),
-        Pos2::new(content_rect.right() - 32.0, content_rect.bottom() - 32.0),
+        Pos2::new(content_rect.right() - 32.0, content_rect.bottom()),
     );
     if pane_rect.width() < 80.0 || pane_rect.height() < 40.0 {
         return;

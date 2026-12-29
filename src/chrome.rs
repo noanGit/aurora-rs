@@ -2606,7 +2606,7 @@ pub fn draw_queue_view(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) {
                         6.0,
                         if resp.hovered() { 1.0 } else { 0.0 },
                         resp.id,
-                        true,
+                        false,
                     );
 
                     let tx = row_rect.left() + 4.0 + thumb + 11.0;

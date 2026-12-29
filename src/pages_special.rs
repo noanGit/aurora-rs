@@ -34,16 +34,16 @@ pub fn draw_special_page(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect) -> 
 // ---------------------------------------------------------------------------
 
 
-/// Inner page inset matching the Go `pageInset` (top 92, sides 34, bottom 40).
+/// Inner page inset matching the Go `pageInset` top and sides. The bottom
+/// edge reaches the player bar so the list isn't clipped above a blank strip.
 fn page_inset_rect(rect: Rect) -> Rect {
-    // Go: pageInsetTop -> Top 92*uiScale, Left/Right 34, Bottom 40.
+    // Go: pageInsetTop -> Top 92*uiScale, Left/Right 34.
     let scale = (rect.height() / 792.0).clamp(0.66, 1.0);
     let top = 92.0 * scale;
-    let bottom = 40.0;
     let side = 34.0;
     Rect::from_min_max(
         Pos2::new(rect.left() + side, rect.top() + top),
-        Pos2::new(rect.right() - side, rect.bottom() - bottom),
+        Pos2::new(rect.right() - side, rect.bottom()),
     )
 }
 
@@ -589,7 +589,7 @@ fn draw_downloaded_table(app: &mut App, ui: &mut egui::Ui, theme: &Theme, songs:
                 3.0,
                 row_ht,
                 rid,
-                true,
+                false,
             );
         }
 
