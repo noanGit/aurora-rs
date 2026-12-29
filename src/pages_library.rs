@@ -2935,6 +2935,12 @@ fn home_mixes_shelf(
         child.spacing_mut().item_spacing = Vec2::ZERO;
         let first = ((state.offset / step).floor() as isize - 1).max(0) as usize;
         let last = (((state.offset + w) / step).ceil() as usize + 1).min(total);
+        // Match the other Home shelves: fade the right edge while more cards
+        // remain, instead of cutting the last partially visible card off hard.
+        let left_fade = false;
+        let right_fade = scrollable && state.offset < max_scroll - 0.5;
+        let fade_w = (cover * 0.30).clamp(36.0, 72.0).min(w * 0.45);
+        let stripe_w = (3.0 / ui.ctx().pixels_per_point().max(1.0)).max(1.0);
         for i in first..last {
             let x = row_rect.left() + i as f32 * step - state.offset;
             if x + cover < row_rect.left() - 1.0 || x > row_rect.right() + 1.0 {
@@ -2942,62 +2948,109 @@ fn home_mixes_shelf(
             }
             let mix = &mixes[i];
             let rect = Rect::from_min_size(pos2(x, row_rect.top()), vec2(cover, card_h));
-            let parent = child.interact(
-                rect,
-                egui::Id::new(("home_mix_card", &mix.id)),
-                Sense::click(),
-            );
-            let hovered = pointer_in(&child, rect);
-            let hover_t = theme::animate_hover(child.ctx(), parent.id, hovered);
-            if hovered {
-                child.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            let cover_rect = Rect::from_min_size(rect.min, Vec2::splat(cover));
-            theme::shadow_rrect(child.painter(), cover_rect, 8.0, 5.0, if hovered { 110 } else { 70 });
-            mix_art(app, &mut child, th, cover_rect, mix, 8.0, if hovered { 1.0 } else { 0.0 });
-            let mut played = false;
-            if hover_t > 0.01 && !mix.songs.is_empty() {
-                let bs = cover_play_button_size(cover);
-                let icon = play_icon_size(bs);
-                played = circle_play(app, &mut child, th, cover_rect.center(), bs, icon, hover_t, &mix.id);
-            }
-            let title = mix_display_title(mix);
-            draw_row_text(
-                &child,
-                Rect::from_min_size(pos2(rect.left(), rect.top() + cover + 9.0), vec2(cover, 17.0)),
-                &title,
-                12.0,
-                th.text,
-                Align::Min,
-                false,
-                true,
-            );
-            let subtitle = mix_display_subtitle(mix);
-            if !subtitle.is_empty() {
-                draw_row_text(
-                    &child,
-                    Rect::from_min_size(
-                        pos2(rect.left(), rect.top() + cover + 26.0),
-                        vec2(cover, 16.0),
-                    ),
-                    &subtitle,
-                    11.0,
-                    th.text_dim,
-                    Align::Min,
-                    false,
-                    true,
-                );
-            }
-            if played {
-                app.play_list(&mix.songs, 0, false);
-            } else if parent.clicked() && !mix.id.is_empty() {
-                app.ui.selected_mix_id = mix.id.clone();
-                app.ui.scroll_to_top = true;
-                app.select_route(Route::Made);
+            let crosses_fade = right_fade && x + cover > row_rect.right() - fade_w - 12.0;
+            if crosses_fade {
+                let ctx = child.ctx().clone();
+                let layer = child.layer_id();
+                let start = ctx.graphics_mut(|g| g.entry(layer).next_idx());
+                home_mix_shelf_card(app, &mut child, th, rect, cover, mix);
+                let end = ctx.graphics_mut(|g| g.entry(layer).next_idx());
+                if end.0 > start.0 {
+                    let recorded: Vec<egui::epaint::ClippedShape> = ctx.graphics_mut(|g| {
+                        let list = g.entry(layer);
+                        let entries: Vec<egui::epaint::ClippedShape> = list
+                            .all_entries()
+                            .skip(start.0)
+                            .take(end.0 - start.0)
+                            .cloned()
+                            .collect();
+                        for idx in start.0..end.0 {
+                            list.reset_shape(egui::layers::ShapeIdx(idx));
+                        }
+                        entries
+                    });
+                    let painter = child.painter().clone();
+                    for cs in &recorded {
+                        emit_masked_shelf_shape(
+                            &painter,
+                            cs,
+                            row_rect,
+                            fade_w,
+                            left_fade,
+                            right_fade,
+                            stripe_w,
+                        );
+                    }
+                }
+            } else {
+                home_mix_shelf_card(app, &mut child, th, rect, cover, mix);
             }
         }
     }
     header_h + card_h + 26.0
+}
+
+fn home_mix_shelf_card(
+    app: &mut App,
+    child: &mut Ui,
+    th: &Theme,
+    rect: Rect,
+    cover: f32,
+    mix: &Mix,
+) {
+    let parent = child.interact(
+        rect,
+        egui::Id::new(("home_mix_card", &mix.id)),
+        Sense::click(),
+    );
+    let hovered = pointer_in(child, rect);
+    let hover_t = theme::animate_hover(child.ctx(), parent.id, hovered);
+    if hovered {
+        child.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let cover_rect = Rect::from_min_size(rect.min, Vec2::splat(cover));
+    theme::shadow_rrect(child.painter(), cover_rect, 8.0, 5.0, if hovered { 110 } else { 70 });
+    mix_art(app, child, th, cover_rect, mix, 8.0, if hovered { 1.0 } else { 0.0 });
+    let mut played = false;
+    if hover_t > 0.01 && !mix.songs.is_empty() {
+        let bs = cover_play_button_size(cover);
+        let icon = play_icon_size(bs);
+        played = circle_play(app, child, th, cover_rect.center(), bs, icon, hover_t, &mix.id);
+    }
+    let title = mix_display_title(mix);
+    draw_row_text(
+        child,
+        Rect::from_min_size(pos2(rect.left(), rect.top() + cover + 9.0), vec2(cover, 17.0)),
+        &title,
+        12.0,
+        th.text,
+        Align::Min,
+        false,
+        true,
+    );
+    let subtitle = mix_display_subtitle(mix);
+    if !subtitle.is_empty() {
+        draw_row_text(
+            child,
+            Rect::from_min_size(
+                pos2(rect.left(), rect.top() + cover + 26.0),
+                vec2(cover, 16.0),
+            ),
+            &subtitle,
+            11.0,
+            th.text_dim,
+            Align::Min,
+            false,
+            true,
+        );
+    }
+    if played {
+        app.play_list(&mix.songs, 0, false);
+    } else if parent.clicked() && !mix.id.is_empty() {
+        app.ui.selected_mix_id = mix.id.clone();
+        app.ui.scroll_to_top = true;
+        app.select_route(Route::Made);
+    }
 }
 
 fn draw_home(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
