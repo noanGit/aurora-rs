@@ -421,6 +421,7 @@ pub enum BackendMsg {
         result: Result<HashMap<String, String>, String>,
     },
     PlaylistMutation { generation: u64, note: StatusNote, id: Option<String> },
+    PlaylistCoverDone { generation: u64, id: String, cover_id: String, removed: bool, result: Result<(), String> },
     FavoriteDone { generation: u64, kind: String, id: String, starred: bool, result: Result<(), String> },
     PingDone { server_id: String, generation: u64, result: Result<(), String> },
     PingTestDone { server_id: String, result: Result<(), String> },

@@ -790,6 +790,106 @@ impl SubsonicClient {
         self.mutation("deletePlaylist", &params).map(|_| ())
     }
 
+    fn navidrome_login_token(&self) -> Result<String, String> {
+        let base = self.server.base_url();
+        if base.trim().is_empty()
+            || self.server.username.trim().is_empty()
+            || self.server.password.trim().is_empty()
+        {
+            return Err("Navidrome sign-in is required to change the cover".into());
+        }
+        let mut req = self
+            .http
+            .post(format!("{}/auth/login", base.trim_end_matches('/')))
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .json(&serde_json::json!({
+                "username": self.server.username,
+                "password": self.server.password,
+            }));
+        for (k, v) in &self.server.headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        let resp = req.send().map_err(|e| e.to_string())?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("HTTP {}", status.as_u16()));
+        }
+        let value: Value = resp.json().map_err(|e| e.to_string())?;
+        value
+            .get("token")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| "Navidrome auth returned no token".to_string())
+    }
+
+    fn navidrome_api_request(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        token: &str,
+    ) -> reqwest::blocking::RequestBuilder {
+        let mut req = self
+            .http
+            .request(method, url)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("X-ND-Authorization", format!("Bearer {token}"));
+        for (k, v) in &self.server.headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        req
+    }
+
+    pub fn upload_playlist_cover(&self, id: &str, jpeg: &[u8]) -> Result<(), String> {
+        let base = self.server.base_url();
+        let token = self.navidrome_login_token()?;
+        let url = format!("{}/api/playlist/{}/image", base.trim_end_matches('/'), id);
+        let boundary = format!("----Aurora{}", random_hex(16));
+        let mut body = Vec::with_capacity(jpeg.len() + 256);
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"cover.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(jpeg);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let resp = self
+            .navidrome_api_request(reqwest::Method::POST, &url, &token)
+            .header(
+                "Content-Type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(body)
+            .send()
+            .map_err(|e| e.to_string())?;
+        let status = resp.status();
+        if status.is_success() {
+            Ok(())
+        } else {
+            let text = resp.text().unwrap_or_default();
+            Err(format!("HTTP {} {}", status.as_u16(), text.chars().take(160).collect::<String>()))
+        }
+    }
+
+    pub fn remove_playlist_cover(&self, id: &str) -> Result<(), String> {
+        let base = self.server.base_url();
+        let token = self.navidrome_login_token()?;
+        let url = format!("{}/api/playlist/{}/image", base.trim_end_matches('/'), id);
+        let resp = self
+            .navidrome_api_request(reqwest::Method::DELETE, &url, &token)
+            .send()
+            .map_err(|e| e.to_string())?;
+        let status = resp.status();
+        if status.is_success() {
+            Ok(())
+        } else {
+            let text = resp.text().unwrap_or_default();
+            Err(format!("HTTP {} {}", status.as_u16(), text.chars().take(160).collect::<String>()))
+        }
+    }
+
     pub fn get_genres(&self) -> Result<Vec<GenreEntry>, String> {
         let resp = self.get_json("getGenres", &[])?;
         let Some(genres) = resp.get("genres") else {

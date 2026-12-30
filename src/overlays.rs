@@ -3163,6 +3163,7 @@ enum BtnStyle {
     Flat,
     Secondary,
     Active,
+    Destructive,
 }
 
 /// Mirrors the Go `button` widget: 8px radius, 10% accent hover mix for
@@ -3220,6 +3221,20 @@ fn modal_button(
                 if pressed { theme::lerp_color(base, theme::surface_alpha(theme, 0x24), 0.5) } else { base }
             };
             (bg, if enabled { theme.text } else { theme.faint })
+        }
+        BtnStyle::Destructive => {
+            let red = Color32::from_rgb(0xFF, 0x5A, 0x66);
+            let base = theme::surface_alpha(theme, 0x16);
+            let bg = if !enabled {
+                theme::surface_alpha(theme, 0x08)
+            } else if pressed {
+                theme::with_alpha(red, 0x30)
+            } else if hover_t > 0.001 {
+                theme::lerp_color(base, theme::with_alpha(red, 0x22), hover_t)
+            } else {
+                base
+            };
+            (bg, if enabled { red } else { theme.faint })
         }
     };
     let painter = ui.painter();
@@ -4613,7 +4628,7 @@ fn playlist_name_modal(
             current,
             comment,
             public,
-            "Rename Playlist",
+            "Edit Playlist",
             "Save",
             "aura_modal_rename_playlist",
             Id::new("aura_plrename_name"),
@@ -4727,6 +4742,332 @@ fn playlist_name_modal(
                     );
                 }
                 app.ui.menu = None;
+            }
+            dismiss
+        },
+    );
+}
+
+fn paint_modal_switch(
+    ui: &Ui,
+    rect: Rect,
+    anim_id: Id,
+    on: bool,
+    theme: &Theme,
+) {
+    let r = widgets::snap_to_pixels(ui.ctx(), rect);
+    let t = theme::animate_hover(ui.ctx(), anim_id, on);
+    let track = theme::lerp_color(theme::surface_alpha(theme, 0x26), theme.accent, t);
+    let p = ui.painter().clone();
+    theme::fill_rrect(&p, r, r.height() * 0.5, track);
+    let inset = r.height() * 0.5;
+    let x0 = r.left() + inset;
+    let x1 = r.right() - inset;
+    let knob = Pos2::new(x0 + (x1 - x0) * t, r.center().y);
+    widgets::paint_knob(
+        &p,
+        knob,
+        inset - 2.5,
+        Color32::from_rgb(0xF7, 0xF5, 0xFA),
+        Stroke::NONE,
+    );
+}
+
+fn playlist_edit_modal(
+    app: &mut App,
+    ctx: &egui::Context,
+    theme: &Theme,
+    screen: Rect,
+    id: &str,
+    current_name: &str,
+) {
+    let from_detail = app
+        .detail
+        .playlist
+        .as_ref()
+        .filter(|pw| pw.playlist.id == id)
+        .map(|pw| {
+            (
+                pw.playlist.name.clone(),
+                pw.playlist.comment.clone(),
+                pw.playlist.public,
+                pw.playlist.cover_art.clone(),
+            )
+        });
+    let from_list = app
+        .playlists
+        .iter()
+        .find(|p| p.id == id)
+        .map(|p| (p.name.clone(), p.comment.clone(), p.public, p.cover_art.clone()));
+    let (init_name, init_comment, init_public, cover_art) =
+        from_detail.or(from_list).unwrap_or_else(|| {
+            (current_name.to_string(), String::new(), false, String::new())
+        });
+    let sig = format!(
+        "edit:{}:{}:{}:{}:{}",
+        id, init_name, init_comment, init_public, cover_art
+    );
+    let id = id.to_string();
+    let id_for_delete = id.clone();
+    let delete_name = if init_name.trim().is_empty() {
+        i18n::t("Playlist").to_string()
+    } else {
+        init_name.clone()
+    };
+    modal_shell(
+        app,
+        ctx,
+        theme,
+        screen,
+        "aura_modal_edit_playlist",
+        580.0,
+        390.0,
+        move |app, ui, panel, theme| {
+            let pad = 24.0_f32;
+            let sig_id = Id::new("aura_pledit_sig");
+            let name_id = Id::new("aura_pledit_name");
+            let comment_id = Id::new("aura_pledit_comment");
+            let public_id = Id::new("aura_pledit_public");
+            if temp_get::<String>(ui, sig_id).as_deref() != Some(sig.as_str()) {
+                temp_set(ui, sig_id, sig.clone());
+                temp_set(ui, name_id, init_name.clone());
+                temp_set(ui, comment_id, init_comment.clone());
+                temp_set(ui, public_id, init_public);
+                ui.memory_mut(|m| m.request_focus(Id::new("aura_pledit_name_input")));
+            }
+            let mut dismiss = false;
+            paint_top_text(
+                ui,
+                Pos2::new(panel.min.x + pad, panel.min.y + pad),
+                "Edit Playlist",
+                widgets::heading_font(34.0),
+                theme.text,
+            );
+
+            let content_top = panel.min.y + pad + 50.0;
+            let cover_size = 132.0_f32;
+            let cover_rect = Rect::from_min_size(
+                Pos2::new(panel.min.x + pad, content_top),
+                Vec2::splat(cover_size),
+            );
+            let preview_id = if cover_art.is_empty() {
+                id.clone()
+            } else {
+                cover_art.clone()
+            };
+            let preview_title = if init_name.trim().is_empty() {
+                i18n::t("Playlist")
+            } else {
+                init_name.as_str()
+            };
+            widgets::paint_cover_salted(
+                ui,
+                &mut app.images,
+                cover_rect,
+                preview_title,
+                &id,
+                &preview_id,
+                12.0,
+                0.0,
+                Id::new("aura_pledit_cover_preview"),
+                false,
+            );
+
+            let cover_btn_w = 140.0_f32;
+            let cover_btn_h = 30.0_f32;
+            let change_rect = Rect::from_min_size(
+                Pos2::new(panel.min.x + pad, cover_rect.bottom() + 10.0),
+                Vec2::new(cover_btn_w, cover_btn_h),
+            );
+            if modal_button(
+                ui,
+                ui.id().with("aura_pledit_change_cover"),
+                change_rect,
+                "Change Cover",
+                BtnStyle::Secondary,
+                true,
+                12.0,
+                theme,
+            ) {
+                let picked = rfd::FileDialog::new()
+                    .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+                    .pick_file();
+                if let Some(path) = picked {
+                    app.set_playlist_cover(&id, path);
+                    dismiss = true;
+                }
+            }
+            let remove_rect = Rect::from_min_size(
+                Pos2::new(panel.min.x + pad, change_rect.bottom() + 6.0),
+                Vec2::new(cover_btn_w, cover_btn_h),
+            );
+            if modal_button(
+                ui,
+                ui.id().with("aura_pledit_remove_cover"),
+                remove_rect,
+                "Remove Cover",
+                BtnStyle::Flat,
+                !cover_art.is_empty(),
+                12.0,
+                theme,
+            ) {
+                app.remove_playlist_cover(&id);
+                dismiss = true;
+            }
+
+            let rx = cover_rect.right() + 24.0;
+            let rw = (panel.max.x - pad - rx).max(140.0);
+            let mut name = temp_get::<String>(ui, name_id).unwrap_or_default();
+            widgets::paint_text(
+                ui,
+                Rect::from_min_size(Pos2::new(rx, content_top), Vec2::new(rw, 16.0)),
+                i18n::t("Playlist name"),
+                widgets::font(12.0),
+                theme.text_dim,
+                Align2::LEFT_CENTER,
+                true,
+            );
+            let name_rect = Rect::from_min_size(
+                Pos2::new(rx, content_top + 20.0),
+                Vec2::new(rw, 38.0),
+            );
+            let name_resp = text_input(
+                ui,
+                name_rect,
+                Id::new("aura_pledit_name_input"),
+                &mut name,
+                "Playlist name",
+                theme,
+            );
+            temp_set(ui, name_id, name.clone());
+
+            let desc_y = content_top + 70.0;
+            widgets::paint_text(
+                ui,
+                Rect::from_min_size(Pos2::new(rx, desc_y), Vec2::new(rw, 16.0)),
+                i18n::t("Description"),
+                widgets::font(12.0),
+                theme.text_dim,
+                Align2::LEFT_CENTER,
+                true,
+            );
+            let mut comment = temp_get::<String>(ui, comment_id).unwrap_or_default();
+            let comment_rect = Rect::from_min_size(
+                Pos2::new(rx, desc_y + 20.0),
+                Vec2::new(rw, 38.0),
+            );
+            let comment_resp = text_input(
+                ui,
+                comment_rect,
+                Id::new("aura_pledit_comment_input"),
+                &mut comment,
+                "Description",
+                theme,
+            );
+            temp_set(ui, comment_id, comment.clone());
+
+            let mut public = temp_get::<bool>(ui, public_id).unwrap_or(init_public);
+            let public_row = Rect::from_min_size(
+                Pos2::new(rx, desc_y + 72.0),
+                Vec2::new(rw, 36.0),
+            );
+            let public_resp = ui.interact(
+                public_row,
+                ui.id().with("aura_pledit_public_row"),
+                Sense::click(),
+            );
+            if public_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            widgets::paint_text(
+                ui,
+                Rect::from_min_size(
+                    Pos2::new(rx + 2.0, public_row.top()),
+                    Vec2::new((rw - 48.0).max(40.0), public_row.height()),
+                ),
+                i18n::t("Public"),
+                widgets::font(14.0),
+                theme.text,
+                Align2::LEFT_CENTER,
+                true,
+            );
+            let sw_rect = Rect::from_min_size(
+                Pos2::new(public_row.right() - 38.0, public_row.center().y - 11.0),
+                Vec2::new(38.0, 22.0),
+            );
+            paint_modal_switch(ui, sw_rect, public_resp.id, public, theme);
+            if public_resp.clicked() {
+                public = !public;
+                temp_set(ui, public_id, public);
+            }
+
+            let btn_h = 36.0_f32;
+            let by = panel.max.y - pad - btn_h;
+            let delete_rect = Rect::from_min_size(
+                Pos2::new(panel.min.x + pad, by),
+                Vec2::new(168.0, btn_h),
+            );
+            if modal_button(
+                ui,
+                ui.id().with("aura_pledit_delete"),
+                delete_rect,
+                "Delete Playlist",
+                BtnStyle::Destructive,
+                true,
+                14.0,
+                theme,
+            ) {
+                let show_name = if name.trim().is_empty() {
+                    delete_name.clone()
+                } else {
+                    name.trim().to_string()
+                };
+                app.ui.menu = Some(MenuTarget::DeletePlaylist(
+                    id_for_delete.clone(),
+                    show_name,
+                ));
+                return false;
+            }
+
+            let save_w = 116.0_f32;
+            let cancel_w = 98.0_f32;
+            let gap = 10.0_f32;
+            let save_x = panel.max.x - pad - save_w;
+            let cancel_x = save_x - gap - cancel_w;
+            let cancel_rect =
+                Rect::from_min_size(Pos2::new(cancel_x, by), Vec2::new(cancel_w, btn_h));
+            let save_rect =
+                Rect::from_min_size(Pos2::new(save_x, by), Vec2::new(save_w, btn_h));
+            if modal_button(
+                ui,
+                ui.id().with("aura_pledit_cancel"),
+                cancel_rect,
+                "Cancel",
+                BtnStyle::Flat,
+                true,
+                15.0,
+                theme,
+            ) {
+                dismiss = true;
+            }
+            let trimmed = name.trim().to_string();
+            let enabled = !trimmed.is_empty();
+            let enter = (name_resp.lost_focus() || comment_resp.lost_focus())
+                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                && enabled;
+            let clicked = modal_button(
+                ui,
+                ui.id().with("aura_pledit_save"),
+                save_rect,
+                "Save",
+                BtnStyle::Accent,
+                enabled,
+                15.0,
+                theme,
+            );
+            if (clicked || enter) && enabled {
+                rename_playlist_call(app, &id, &trimmed, &comment, public);
+                dismiss = true;
             }
             dismiss
         },
@@ -5424,6 +5765,7 @@ pub fn draw_menus_and_modals(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect)
     }
     if !matches!(target, MenuTarget::RenamePlaylist(_, _)) {
         temp_set(ui, Id::new("aura_plrename_sig"), String::new());
+        temp_set(ui, Id::new("aura_pledit_sig"), String::new());
     }
     if !matches!(
         target,
@@ -5502,7 +5844,7 @@ pub fn draw_menus_and_modals(app: &mut App, ui: &mut egui::Ui, rect: egui::Rect)
             playlist_name_modal(app, &ctx, &theme, screen, None, song_id_opt);
         }
         MenuTarget::RenamePlaylist(id, current_name) => {
-            playlist_name_modal(app, &ctx, &theme, screen, Some((id, current_name)), None);
+            playlist_edit_modal(app, &ctx, &theme, screen, &id, &current_name);
         }
         MenuTarget::DeletePlaylist(id, name) => {
             delete_playlist_modal(app, &ctx, &theme, screen, &id, &name);

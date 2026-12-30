@@ -5365,6 +5365,76 @@ fn detail_play_pill(
     resp.clicked() && !disabled
 }
 
+#[allow(clippy::too_many_arguments)]
+fn detail_glass_pill(
+    app: &mut App,
+    ui: &mut Ui,
+    th: &Theme,
+    rect: Rect,
+    label: &str,
+    icon: Option<&str>,
+    disabled: bool,
+) -> bool {
+    let resp = ui.interact(
+        rect,
+        ui.make_persistent_id((
+            "detail_glass_pill",
+            rect.left() as i32,
+            rect.top() as i32,
+            label,
+        )),
+        if disabled { Sense::hover() } else { Sense::click() },
+    );
+    let hovered = !disabled && (resp.hovered() || pointer_in(ui, rect));
+    let ht = if disabled {
+        0.0
+    } else {
+        theme::animate_hover(ui.ctx(), resp.id, hovered)
+    };
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let radius = rect.height() / 2.0;
+    let mut glass = ui.painter().clone();
+    if disabled {
+        glass.multiply_opacity(0.5);
+    }
+    theme::glass_control(&glass, rect, radius, th);
+    if ht > 0.001 {
+        let alpha = (18.0 * ht).round() as u8;
+        theme::fill_rrect(ui.painter(), rect, radius, theme::surface_alpha(th, alpha));
+    }
+    let fg = if disabled { th.faint } else { th.text };
+    let shown = i18n::t(label);
+    let font = widgets::bold_font(14.0);
+    let tw = widgets::text_size(ui, shown, font.clone()).x;
+    let isz = if icon.is_some() { 14.0 } else { 0.0 };
+    let gap = if icon.is_some() { 7.0 } else { 0.0 };
+    let total = isz + gap + tw;
+    let sx = rect.center().x - total * 0.5;
+    if let Some(name) = icon {
+        widgets::paint_icon_centered(
+            ui,
+            &mut app.images,
+            Rect::from_center_size(pos2(sx + isz * 0.5, rect.center().y), Vec2::splat(isz)),
+            name,
+            isz,
+            IconColor::Custom(fg),
+        );
+    }
+    draw_row_text(
+        ui,
+        Rect::from_min_size(pos2(sx + isz + gap, rect.top()), vec2(tw + 1.0, rect.height())),
+        shown,
+        14.0,
+        fg,
+        Align::Min,
+        true,
+        false,
+    );
+    resp.clicked() && !disabled
+}
+
 fn detail_round_button(
     app: &mut App,
     ui: &mut Ui,
@@ -5821,7 +5891,12 @@ fn playlist_detail_view(
         &rest,
     );
     let empty_pl = pw.entries.is_empty();
-    let specs = [40.0_f32, 118.0_f32, 40.0_f32, 40.0_f32, 40.0_f32];
+    let edit_label = i18n::t("Edit Playlist");
+    let edit_w = widgets::text_size(ui, edit_label, widgets::bold_font(14.0)).x
+        + 14.0
+        + 7.0
+        + 36.0;
+    let specs = [40.0_f32, 118.0_f32, 40.0_f32, edit_w];
     let (positions, actions_h) =
         detail_actions_flow(hero.actions_x, hero.actions_y, hero.actions_w, &specs);
     let header_h = hero.header_h.max(hero.actions_y + actions_h - origin.y + 18.0);
@@ -5830,34 +5905,30 @@ fn playlist_detail_view(
     abs_ui(ui, actions_area, |ui| {
         let shuffle_rect = Rect::from_min_size(positions[0], Vec2::splat(40.0));
         if detail_round_button(app, ui, th, shuffle_rect, "shuffle", false, "Shuffle", empty_pl) {
-            clicked = Some(1);
+            clicked = Some(0);
         }
         let play_rect = Rect::from_min_size(positions[1], vec2(118.0, 40.0));
         if detail_play_pill(app, ui, th, play_rect, "Play", empty_pl) {
-            clicked = Some(0);
+            clicked = Some(1);
         }
         let dl_rect = Rect::from_min_size(positions[2], Vec2::splat(40.0));
         if detail_round_button(app, ui, th, dl_rect, "download", false, "Download", empty_pl) {
             clicked = Some(2);
         }
-        let rename_rect = Rect::from_min_size(positions[3], Vec2::splat(40.0));
-        if detail_round_button(app, ui, th, rename_rect, "note", false, "Rename", false) {
+        let edit_rect = Rect::from_min_size(positions[3], vec2(edit_w, 40.0));
+        if detail_glass_pill(app, ui, th, edit_rect, "Edit Playlist", Some("note"), false) {
             clicked = Some(3);
-        }
-        let del_rect = Rect::from_min_size(positions[4], Vec2::splat(40.0));
-        if detail_round_button(app, ui, th, del_rect, "close", false, "Delete", false) {
-            clicked = Some(4);
         }
     });
     match clicked {
         Some(0) => {
             if !pw.entries.is_empty() {
-                app.play_list(&pw.entries, 0, false);
+                app.play_list(&pw.entries, 0, true);
             }
         }
         Some(1) => {
             if !pw.entries.is_empty() {
-                app.play_list(&pw.entries, 0, true);
+                app.play_list(&pw.entries, 0, false);
             }
         }
         Some(2) => {
@@ -5867,13 +5938,6 @@ fn playlist_detail_view(
         }
         Some(3) => {
             app.open_playlist_rename(&pl.id, &pl.name);
-            app.ui.menu_pos = ui
-                .ctx()
-                .pointer_interact_pos()
-                .unwrap_or_else(|| pos2(x + 240.0, origin.y + 180.0));
-        }
-        Some(4) => {
-            app.open_playlist_delete(&pl.id, &pl.name);
             app.ui.menu_pos = ui
                 .ctx()
                 .pointer_interact_pos()

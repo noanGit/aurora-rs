@@ -162,6 +162,18 @@ impl<K: Eq + std::hash::Hash + Clone, V> LruMap<K, V> {
         self.cost = 0;
     }
 
+    fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
+        let mut removed_cost = 0usize;
+        self.map.retain(|key, entry| {
+            let keep_entry = keep(key);
+            if !keep_entry {
+                removed_cost += entry.cost;
+            }
+            keep_entry
+        });
+        self.cost = self.cost.saturating_sub(removed_cost);
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.map.len()
@@ -611,6 +623,25 @@ impl ImageCache {
         // Jobs already running/queued belong to the old cache epoch; ignore
         // their completions so they cannot repopulate a freshly cleared cache.
         self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    /// Drop one cover's cached textures and disk renditions without touching
+    /// the rest of the cover cache (used after replacing a playlist cover).
+    pub fn evict_cover(&mut self, cover_id: &str) {
+        if cover_id.is_empty() {
+            return;
+        }
+        let key = format!("cover:{}", cover_id);
+        self.covers.retain(|(k, _)| k != &key);
+        self.pending.remove(&key);
+        self.failed.remove(&key);
+        // Ignore any in-flight old rendition that could repopulate this key;
+        // other cover textures already in memory stay intact.
+        self.epoch = self.epoch.wrapping_add(1);
+        self.pending.clear();
+        for size in COVER_DISK_SIZES {
+            let _ = std::fs::remove_file(self.paths.cover_dir.join(cover_file_name(cover_id, size)));
+        }
     }
     pub fn poll(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {

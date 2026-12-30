@@ -3303,6 +3303,73 @@ impl App {
             let _ = tx.send(BackendMsg::PlaylistMutation { generation, note, id: Some(id) });
         });
     }
+    pub fn set_playlist_cover(&mut self, id: &str, path: std::path::PathBuf) {
+        let generation = self.connect_generation;
+        let Some(client) = self.playlist_client() else { return; };
+        let cover_id = self
+            .detail
+            .playlist
+            .as_ref()
+            .filter(|pw| pw.playlist.id == id)
+            .map(|pw| pw.playlist.cover_art.clone())
+            .or_else(|| self.playlists.iter().find(|p| p.id == id).map(|p| p.cover_art.clone()))
+            .unwrap_or_default();
+        let id = id.to_string();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<(), String> {
+                let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                let image = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
+                let (w, h) = (image.width().max(1), image.height().max(1));
+                let image = if w > 1024 || h > 1024 {
+                    let scale = 1024.0 / w.max(h) as f32;
+                    let nw = ((w as f32 * scale).round() as u32).max(1);
+                    let nh = ((h as f32 * scale).round() as u32).max(1);
+                    image.resize(nw, nh, image::imageops::FilterType::Lanczos3)
+                } else {
+                    image
+                };
+                let rgb = image.to_rgb8();
+                let mut jpeg = Vec::new();
+                let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90);
+                encoder
+                    .encode(rgb.as_raw(), rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8)
+                    .map_err(|e| e.to_string())?;
+                client.upload_playlist_cover(&id, &jpeg)
+            })();
+            let _ = tx.send(BackendMsg::PlaylistCoverDone {
+                generation,
+                id,
+                cover_id,
+                removed: false,
+                result,
+            });
+        });
+    }
+    pub fn remove_playlist_cover(&mut self, id: &str) {
+        let generation = self.connect_generation;
+        let Some(client) = self.playlist_client() else { return; };
+        let cover_id = self
+            .detail
+            .playlist
+            .as_ref()
+            .filter(|pw| pw.playlist.id == id)
+            .map(|pw| pw.playlist.cover_art.clone())
+            .or_else(|| self.playlists.iter().find(|p| p.id == id).map(|p| p.cover_art.clone()))
+            .unwrap_or_default();
+        let id = id.to_string();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = client.remove_playlist_cover(&id);
+            let _ = tx.send(BackendMsg::PlaylistCoverDone {
+                generation,
+                id,
+                cover_id,
+                removed: true,
+                result,
+            });
+        });
+    }
 
     // ---- Local listening history / Wrapped ----
     fn listen_threshold_secs(&self) -> f64 {
@@ -4198,6 +4265,30 @@ impl App {
                 BackendMsg::PlaylistMutation { generation, note, id } => {
                     if generation == self.connect_generation {
                         self.finish_playlist_mutation(note, id);
+                    }
+                }
+                BackendMsg::PlaylistCoverDone { generation, id, cover_id, removed, result } => {
+                    if generation == self.connect_generation {
+                        match result {
+                            Ok(()) => {
+                                self.images.evict_cover(&id);
+                                self.images.evict_cover(&cover_id);
+                                let message = if removed {
+                                    i18n::t("Cover art removed").to_string()
+                                } else {
+                                    i18n::t("Cover art updated").to_string()
+                                };
+                                self.finish_playlist_mutation(StatusNote::success(message), Some(id));
+                            }
+                            Err(_) => {
+                                let message = if removed {
+                                    i18n::t("Couldn't remove cover art").to_string()
+                                } else {
+                                    i18n::t("Couldn't update cover art").to_string()
+                                };
+                                self.set_note_error(message);
+                            }
+                        }
                     }
                 }
                 BackendMsg::FavoriteDone { generation, kind, id, starred, result } => {
