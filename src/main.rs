@@ -16,6 +16,7 @@ mod glass;
 mod i18n;
 mod i18n_data;
 mod images;
+mod library;
 mod lyrics;
 mod model;
 mod mpris;

@@ -1,0 +1,24 @@
+CREATE INDEX IF NOT EXISTS song_id ON songs(id);
+CREATE INDEX IF NOT EXISTS song_album ON songs(album_id);
+CREATE INDEX IF NOT EXISTS song_album_name ON songs(album);
+CREATE INDEX IF NOT EXISTS song_artist ON songs(artist_id);
+CREATE INDEX IF NOT EXISTS song_artist_name ON songs(artist COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS song_genre ON songs(genre COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS genres ON songs(genre_key);
+CREATE INDEX IF NOT EXISTS by_title ON songs(title_key);
+CREATE INDEX IF NOT EXISTS by_album ON songs(album_key);
+CREATE INDEX IF NOT EXISTS by_artist ON songs(artist_key);
+CREATE INDEX IF NOT EXISTS by_rating ON songs(rating);
+CREATE INDEX IF NOT EXISTS by_duration ON songs(duration);
+-- Cover suggestion scans without reading full song rows.
+CREATE INDEX IF NOT EXISTS suggestion_fields ON songs(pos, title, artist, album, id);
+CREATE INDEX IF NOT EXISTS credit_id ON credits(artist_id);
+CREATE INDEX IF NOT EXISTS credit_name ON credits(name COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS alias_id ON song_aliases(artist_id);
+CREATE INDEX IF NOT EXISTS alias_name ON song_aliases(name COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS album_id ON albums(id);
+CREATE INDEX IF NOT EXISTS album_name ON albums(name_key);
+CREATE INDEX IF NOT EXISTS artist_id ON artists(id);
+CREATE INDEX IF NOT EXISTS artist_name ON artists(name_key);
+CREATE INDEX IF NOT EXISTS album_artist ON albums(artist_id);
+CREATE INDEX IF NOT EXISTS album_credit_id ON album_credits(artist_id, album_pos);
