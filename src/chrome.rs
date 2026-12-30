@@ -3,7 +3,7 @@
 //! implementation (ui/gioapp/app.go, player.go, menus.go).
 
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use eframe::egui::{
@@ -12,6 +12,7 @@ use eframe::egui::{
 };
 
 use crate::i18n;
+use crate::library::Library;
 use crate::images::{IconColor, ImageCache};
 use crate::model::*;
 use crate::state::{
@@ -313,79 +314,102 @@ fn suggestion_match_score(primary: &str, extras: &[&str], query: &str) -> i32 {
     0
 }
 
-fn build_suggestions(app: &App, query: &str, limit: usize) -> Vec<SearchSuggestion> {
-    let needle = query.trim().to_lowercase();
-    if needle.is_empty() {
-        return Vec::new();
-    }
-    // (score, char_len, lowercase, candidate)
-    let mut cands: Vec<(i32, usize, String, SearchSuggestion)> = Vec::new();
-    let mut add = |primary: &str, extras: &[&str], kind: SuggestionKind, id: &str| {
-        let score = suggestion_match_score(primary, extras, &needle);
-        if score > 0 {
-            let lower = primary.trim().to_lowercase();
-            if lower.is_empty() {
+const SUGGESTION_LIMIT: usize = 5;
+
+#[derive(Default)]
+struct TopSuggestions {
+    // Ascending rank: highest score, shortest original text, then lowercase text.
+    rows: Vec<((i32, usize, String), SearchSuggestion)>,
+}
+
+impl TopSuggestions {
+    fn add(&mut self, query: &str, primary: &str, extras: &[&str], kind: SuggestionKind, id: &str) {
+        let score = suggestion_match_score(primary, extras, query);
+        if score <= 0 {
+            return;
+        }
+        let rank = (-score, primary.chars().count(), primary.trim().to_lowercase());
+        let pos = self.rows.partition_point(|(key, _)| key <= &rank);
+        if pos >= SUGGESTION_LIMIT {
+            return;
+        }
+        if let Some(old) = self.rows.iter().position(|(key, _)| key.2 == rank.2) {
+            // Keep the first occurrence on an exact tie, as in a stable sort.
+            if old < pos {
                 return;
             }
-            cands.push((
-                score,
-                primary.chars().count(),
-                lower,
-                SearchSuggestion {
-                    text: primary.to_string(),
-                    kind,
-                    id: id.to_string(),
-                },
-            ));
+            self.rows.remove(old);
+        } else if self.rows.len() == SUGGESTION_LIMIT {
+            self.rows.pop();
         }
+        let suggestion = SearchSuggestion {
+            text: primary.to_owned(),
+            kind,
+            id: id.to_owned(),
+        };
+        self.rows.insert(pos, (rank, suggestion));
+    }
+
+    fn finish(self) -> Vec<SearchSuggestion> {
+        self.rows.into_iter().map(|(_, s)| s).collect()
+    }
+}
+
+#[derive(Clone)]
+struct SuggestionJob {
+    query: String,
+    revision: u64,
+    library: Weak<Library>,
+    result: Arc<OnceLock<Vec<SearchSuggestion>>>,
+}
+
+fn update_suggestions(ui: &Ui, app: &mut App) {
+    let query = app.ui.search_query.trim();
+    if app.ui.suggest_hidden || query.is_empty() {
+        app.ui.suggestions.clear();
+        return;
+    }
+    let id = Id::new("aura_top_suggestion_job");
+    let library = Arc::downgrade(&app.library);
+    if let Some(job) = ui.data(|d| d.get_temp::<SuggestionJob>(id)) {
+        // Coalesce edits while one scan is running. Its repaint starts the latest query.
+        let Some(result) = job.result.get() else {
+            app.ui.suggestions.clear();
+            return;
+        };
+        if job.query == query && job.revision == app.library_rev && job.library.ptr_eq(&library) {
+            app.ui.suggestions.clone_from(result);
+            return;
+        }
+    }
+    app.ui.suggestions.clear();
+    let job = SuggestionJob {
+        query: query.to_owned(),
+        revision: app.library_rev,
+        library,
+        result: Arc::default(),
     };
-    for a in &app.library_artists {
-        add(&a.name, &[], SuggestionKind::Artist, &a.id);
-    }
-    for a in &app.library_albums {
-        add(&a.name, &[&a.artist], SuggestionKind::Album, &a.id);
-    }
-    for s in &app.library_songs {
-        add(
-            &s.title,
-            &[&s.artist, &s.album],
-            SuggestionKind::Song,
-            &s.id,
-        );
-    }
-    cands.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then(a.1.cmp(&b.1))
-            .then(a.2.cmp(&b.2))
+    ui.data_mut(|d| d.insert_temp(id, job.clone()));
+    let library = app.library.clone();
+    let ctx = ui.ctx().clone();
+    std::thread::spawn(move || {
+        let needle = job.query.to_lowercase();
+        let mut top = TopSuggestions::default();
+        library.visit_suggestions(|primary, extras, kind, id| {
+            top.add(&needle, primary, extras, kind, id);
+        });
+        let _ = job.result.set(top.finish());
+        ctx.request_repaint();
     });
-    let mut seen: Vec<String> = Vec::new();
-    let mut out = Vec::new();
-    for (_, _, lower, suggestion) in cands {
-        if lower.is_empty() || seen.iter().any(|s| s == &lower) {
-            continue;
-        }
-        seen.push(lower);
-        out.push(suggestion);
-        if out.len() >= limit {
-            break;
-        }
-    }
-    out
 }
 
 fn apply_suggestion(app: &mut App, suggestion: &SearchSuggestion) {
     match suggestion.kind {
         SuggestionKind::Artist => {
-            let artist = app
-                .library_artists
-                .iter()
-                .find(|a| !suggestion.id.is_empty() && a.id == suggestion.id)
-                .or_else(|| {
-                    app.library_artists.iter().find(|a| {
-                        a.name.trim().eq_ignore_ascii_case(suggestion.text.trim())
-                    })
-                })
-                .cloned();
+            let artist = (!suggestion.id.is_empty())
+                .then(|| app.library.artist(&suggestion.id))
+                .flatten()
+                .or_else(|| app.library.artist_named(suggestion.text.trim()));
             if let Some(mut a) = artist {
                 a.id = if a.id.is_empty() {
                     suggestion.id.clone()
@@ -400,16 +424,10 @@ fn apply_suggestion(app: &mut App, suggestion: &SearchSuggestion) {
             }
         }
         SuggestionKind::Album => {
-            let album = app
-                .library_albums
-                .iter()
-                .find(|a| !suggestion.id.is_empty() && a.id == suggestion.id)
-                .or_else(|| {
-                    app.library_albums.iter().find(|a| {
-                        a.name.trim().eq_ignore_ascii_case(suggestion.text.trim())
-                    })
-                })
-                .cloned();
+            let album = (!suggestion.id.is_empty())
+                .then(|| app.library.album(&suggestion.id))
+                .flatten()
+                .or_else(|| app.library.album_named(suggestion.text.trim(), ""));
             if let Some(mut a) = album {
                 a.id = if a.id.is_empty() {
                     suggestion.id.clone()
@@ -422,16 +440,10 @@ fn apply_suggestion(app: &mut App, suggestion: &SearchSuggestion) {
             }
         }
         SuggestionKind::Song => {
-            let song = app
-                .library_songs
-                .iter()
-                .find(|s| !suggestion.id.is_empty() && s.id == suggestion.id)
-                .or_else(|| {
-                    app.library_songs.iter().find(|s| {
-                        s.title.trim().eq_ignore_ascii_case(suggestion.text.trim())
-                    })
-                })
-                .cloned();
+            let song = (!suggestion.id.is_empty())
+                .then(|| app.library.song(&suggestion.id))
+                .flatten()
+                .or_else(|| app.library.song_named(suggestion.text.trim()));
             if let Some(s) = song {
                 app.play_list(&[s], 0, false);
             }
@@ -1027,7 +1039,7 @@ fn draw_top_search_inner(app: &mut App, ui: &mut Ui, rect: Rect) {
     }
     let focused = ui.memory(|m| m.has_focus(search_id));
     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-        if !app.ui.suggestions.is_empty() {
+        if focused || app.ui.search_open || !app.ui.suggestions.is_empty() {
             app.ui.suggest_hidden = true;
             app.ui.suggestions.clear();
         }
@@ -1090,7 +1102,6 @@ fn draw_top_search_inner(app: &mut App, ui: &mut Ui, rect: Rect) {
     if search_hit.clicked() {
         app.ui.search_open = true;
         app.ui.suggest_hidden = false;
-        app.ui.last_suggest_query.clear();
         ui.memory_mut(|m| m.request_focus(search_id));
     }
     let te = egui::TextEdit::singleline(&mut app.ui.search_query)
@@ -1111,7 +1122,6 @@ fn draw_top_search_inner(app: &mut App, ui: &mut Ui, rect: Rect) {
     if resp.gained_focus() {
         app.ui.search_open = true;
         app.ui.suggest_hidden = false;
-        app.ui.last_suggest_query.clear();
     }
     if app.ui.search_query.is_empty() {
         paint_text_row(
@@ -1160,7 +1170,6 @@ fn draw_top_search_inner(app: &mut App, ui: &mut Ui, rect: Rect) {
         if clear_resp.clicked() {
             app.ui.search_query.clear();
             app.ui.suggestions.clear();
-            app.ui.last_suggest_query.clear();
             app.ui.search_open = true;
             app.ui.suggest_hidden = false;
             ui.memory_mut(|m| m.request_focus(search_id));
@@ -1175,41 +1184,17 @@ fn draw_top_search_inner(app: &mut App, ui: &mut Ui, rect: Rect) {
     }
     if changed && !submitted {
         app.ui.suggest_hidden = false;
-        app.ui.last_suggest_query.clear();
         app.ui.suggestions.clear();
     }
     if submitted {
         let q = app.ui.search_query.clone();
         app.ui.suggest_hidden = true;
         app.ui.suggestions.clear();
-        app.ui.last_suggest_query.clear();
         app.start_search(&q);
         ui.memory_mut(|m| m.request_focus(search_id));
     }
 
-    if app.ui.suggest_hidden {
-        app.ui.suggestions.clear();
-    } else {
-        let q = app.ui.search_query.trim();
-        if q.is_empty() {
-            app.ui.suggestions.clear();
-            app.ui.last_suggest_query.clear();
-        } else {
-            let lib_sig = (
-                app.library_artists.len(),
-                app.library_albums.len(),
-                app.library_songs.len(),
-            );
-            let sig_id = Id::new("aura_top_suggest_library_sig");
-            let last_sig = ui.data(|d| d.get_temp::<(usize, usize, usize)>(sig_id));
-            if q != app.ui.last_suggest_query || last_sig != Some(lib_sig) {
-                let q = q.to_string();
-                app.ui.suggestions = build_suggestions(app, &q, 5);
-                app.ui.last_suggest_query = q;
-                ui.data_mut(|d| d.insert_temp(sig_id, lib_sig));
-            }
-        }
-    }
+    update_suggestions(ui, app);
 
     // Inline suggestion dropdown, anchored under the pill.
     let suggestions = app.ui.suggestions.clone();
@@ -1277,7 +1262,6 @@ fn draw_top_search_inner(app: &mut App, ui: &mut Ui, rect: Rect) {
             app.ui.suggest_hidden = true;
             app.ui.suggestions.clear();
             app.ui.search_query.clear();
-            app.ui.last_suggest_query.clear();
             app.ui.search_open = false;
             if ui.memory(|m| m.has_focus(search_id)) {
                 ui.memory_mut(|m| m.surrender_focus(search_id));
@@ -1415,7 +1399,6 @@ fn draw_top_search_inner(app: &mut App, ui: &mut Ui, rect: Rect) {
         } else if let Some(entry) = clicked_history {
             app.ui.suggest_hidden = true;
             app.ui.suggestions.clear();
-            app.ui.last_suggest_query.clear();
             app.start_search(&entry);
         }
     }
@@ -1663,7 +1646,7 @@ fn player_bar_info(ctx: &egui::Context, app: &App) -> Arc<PlayerBarInfo> {
     sig_mix(&mut sig, 7);
     sig_str(&mut sig, i18n::lang());
     sig_mix(&mut sig, app.library_rev as u64);
-    sig_mix(&mut sig, app.library_artists.len() as u64);
+    sig_mix(&mut sig, app.library.artist_count() as u64);
     if let Some(s) = app.current_song.as_ref() {
         sig_mix(&mut sig, 1);
         sig_str(&mut sig, &s.id);
@@ -3375,5 +3358,17 @@ mod tests {
         assert!(suggestion_match_score(album, &album_extras, "daft punk random access memories") > 0);
         assert!(suggestion_match_score(album, &album_extras, "random access memories daft punk") > 0);
         assert!(suggestion_match_score(album, &album_extras, "daft punk discovery") == 0);
+    }
+
+    #[test]
+    fn suggestions_keep_best_distinct_names_and_first_ties() {
+        let mut top = TopSuggestions::default();
+        for name in ["ac", "ab", "ad", "ae", "af", "aa", "A", "a"] {
+            top.add("a", name, &[], SuggestionKind::Artist, name);
+        }
+        top.add("a", " AB ", &[], SuggestionKind::Song, "duplicate");
+        let result = top.finish();
+        let ids: Vec<_> = result.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["A", "aa", "ab", "ac", "ad"]);
     }
 }

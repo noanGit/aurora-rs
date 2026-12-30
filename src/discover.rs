@@ -286,6 +286,7 @@ fn time_bucket(hour: u32) -> (&'static str, &'static str, &'static str, (f64, f6
     }
 }
 
+#[cfg(test)]
 pub fn generate(songs: &[Song], prefs: &MixPreferences, newest: &[Album], recent: &[Album], frequent: &[Album], seed: &str) -> Vec<Mix> {
     let candidates = songs.iter().enumerate().map(|(i, s)| Candidate::new(i as i64, s)).collect();
     generate_from_catalog(candidates, |pos| songs.get(pos as usize).cloned(), prefs, newest, recent, frequent, seed)

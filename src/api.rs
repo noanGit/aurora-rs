@@ -607,35 +607,6 @@ impl SubsonicClient {
         get_key_or_default(&resp, "album")
     }
 
-    pub fn get_artists(&self) -> Result<Vec<Artist>, String> {
-        let resp = self.get_json("getArtists", &[])?;
-        let Some(artists_val) = resp.get("artists") else {
-            return Ok(vec![]);
-        };
-        if artists_val.is_null() {
-            return Ok(vec![]);
-        }
-        if let Some(index) = artists_val.get("index") {
-            if index.is_null() {
-                return Ok(vec![]);
-            }
-            let mut out = Vec::new();
-            for idx in array_values(Some(index)) {
-                if let Some(inner) = idx.get("artist") {
-                    out.extend(parse_items::<Artist>(Some(inner))?);
-                }
-            }
-            return Ok(out);
-        }
-        if let Some(inner) = artists_val.get("artist") {
-            return parse_items::<Artist>(Some(inner));
-        }
-        if artists_val.is_array() {
-            return parse_items::<Artist>(Some(artists_val));
-        }
-        Ok(vec![])
-    }
-
     pub fn get_artist(&self, id: &str) -> Result<ArtistWithAlbums, String> {
         let params = vec![("id", id.to_string())];
         let resp = self.get_json_fresh("getArtist", &params)?;

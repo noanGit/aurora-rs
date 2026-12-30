@@ -2373,21 +2373,7 @@ fn rename_playlist_call(app: &mut App, id: &str, name: &str, comment: &str, publ
 }
 
 fn start_radio(app: &mut App, song: &Song) {
-    let mut picks: Vec<Song> = Vec::new();
-    for s in &app.library_songs {
-        if s.id == song.id || s.id.is_empty() {
-            continue;
-        }
-        let same_artist = !song.artist_id.is_empty() && s.artist_id == song.artist_id;
-        let same_name = !song.artist.is_empty() && s.artist.eq_ignore_ascii_case(&song.artist);
-        let same_genre = !song.genre.is_empty() && s.genre.eq_ignore_ascii_case(&song.genre);
-        if same_artist || same_name || same_genre {
-            picks.push(s.clone());
-        }
-        if picks.len() >= 24 {
-            break;
-        }
-    }
+    let picks = app.library.radio(song);
     app.play_song_now(song);
     for s in picks {
         app.add_to_queue(&s);
@@ -2400,27 +2386,7 @@ fn album_songs(app: &App, album: &Album) -> Vec<Song> {
             return d.songs.clone();
         }
     }
-    app.library_songs
-        .iter()
-        .filter(|s| !album.id.is_empty() && s.album_id == album.id)
-        .cloned()
-        .collect()
-}
-
-fn artist_songs(app: &App, artist: &Artist) -> Vec<Song> {
-    let mut out = Vec::new();
-    for s in &app.library_songs {
-        let by_id = !artist.id.is_empty() && s.artist_id == artist.id;
-        let by_name = !artist.name.is_empty() && s.artist.eq_ignore_ascii_case(&artist.name);
-        let by_refs = s.artists.iter().any(|a| {
-            (!artist.id.is_empty() && a.id == artist.id)
-                || (!artist.name.is_empty() && a.name.eq_ignore_ascii_case(&artist.name))
-        });
-        if by_id || by_name || by_refs {
-            out.push(s.clone());
-        }
-    }
-    out
+    app.library.album_songs(&album.id)
 }
 
 fn shuffle_album(app: &mut App, album: &Album) {
@@ -2428,7 +2394,7 @@ fn shuffle_album(app: &mut App, album: &Album) {
 }
 
 fn shuffle_artist(app: &mut App, artist: &Artist) {
-    let songs = artist_songs(app, artist);
+    let songs = app.library.artist_songs(artist);
     if songs.is_empty() {
         app.set_shuffle(true);
         app.play_artist(artist);
@@ -2477,12 +2443,7 @@ fn start_album_radio(app: &mut App, album: &Album) {
     let songs = album_songs(app, album);
     if let Some(seed) = songs.first() {
         start_radio(app, seed);
-    } else if let Some(seed) = app
-        .library_songs
-        .iter()
-        .find(|s| s.album_id == album.id || (!album.name.is_empty() && s.album == album.name))
-        .cloned()
-    {
+    } else if let Some(seed) = app.library.album_seed(album) {
         start_radio(app, &seed);
     }
 }
@@ -2520,7 +2481,7 @@ fn remove_album_downloads(app: &mut App, album: &Album) {
 }
 
 fn queue_artist(app: &mut App, artist: &Artist, next: bool) {
-    let songs = artist_songs(app, artist);
+    let songs = app.library.artist_songs(artist);
     if songs.is_empty() {
         if next && app.current_song.is_none() {
             app.play_artist(artist);
@@ -2531,7 +2492,7 @@ fn queue_artist(app: &mut App, artist: &Artist, next: bool) {
 }
 
 fn instant_mix_artist(app: &mut App, artist: &Artist) {
-    let songs = artist_songs(app, artist);
+    let songs = app.library.artist_songs(artist);
     if songs.is_empty() {
         app.play_artist(artist);
     } else {

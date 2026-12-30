@@ -1,9 +1,78 @@
 use super::*;
-use crate::model::ArtistRef;
+use crate::model::{ArtistRef, DetailKind, DetailState};
 use crate::state::{LibraryCache, SuggestionKind};
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use store::Store;
+
+#[test]
+fn detail_pages_use_catalog_order_and_only_refresh_missing_content() {
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let album = Album {
+        id: "al0".into(),
+        name: "Record".into(),
+        artist_id: "ar1".into(),
+        song_count: 3,
+        ..Default::default()
+    };
+    store
+        .artists(&[Artist {
+            id: "ar1".into(),
+            album_count: 1,
+            ..Default::default()
+        }])
+        .unwrap();
+    let tracks = [
+        Song {
+            disc_number: 2,
+            track: 1,
+            ..song(2)
+        },
+        Song {
+            disc_number: 1,
+            track: 2,
+            ..song(1)
+        },
+        Song {
+            disc_number: 1,
+            track: 1,
+            ..song(0)
+        },
+    ];
+    store.page(&[album], &tracks[..2], false).unwrap();
+    let view = store.view().unwrap();
+    let artist = DetailState::local(&view, &DetailKind::Artist, "ar1");
+    assert!(!artist.loading);
+    assert_eq!(artist.artist.unwrap().albums[0].name, "Record");
+
+    let mut partial = DetailState::local(&view, &DetailKind::Album, "al0");
+    assert!(partial.loading && !partial.waiting_for_content());
+    partial.finish(Err("offline".into())).unwrap();
+    assert!(!partial.error.is_empty() && !partial.loading);
+    assert_eq!(partial.album.as_ref().unwrap().songs.len(), 2);
+    let route = crate::model::Route::Detail(DetailKind::Album, "al0".into());
+    assert!(!partial.update_from_library(&view, &route));
+    assert!(!partial.loading);
+
+    store.page(&[], &tracks[2..], false).unwrap();
+    assert!(partial.update_from_library(&view, &route));
+    assert!(!partial.loading && partial.error.is_empty());
+    let album = partial.album.unwrap();
+    let ids: Vec<_> = album.songs.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, ["s0", "s1", "s2"]);
+}
+
+#[test]
+fn missing_details_wait_for_the_api_and_surface_failures() {
+    let library = Library::default();
+    for kind in [DetailKind::Album, DetailKind::Artist, DetailKind::Playlist] {
+        let mut state = DetailState::local(&library, &kind, "missing");
+        assert!(state.waiting_for_content());
+        assert!(state.finish(Err("not found".into())).is_err());
+        assert!(!state.loading && !state.error.is_empty());
+    }
+}
 
 #[test]
 fn radar_checks_titles_beyond_the_first_fifty_thousand_positions() {
@@ -651,4 +720,174 @@ fn empty_snapshot_and_clear_never_resurrect_legacy_songs() {
     clear(&fixture.path().with_extension("sqlite3")).unwrap();
     assert!(!fixture.open().complete().unwrap());
     assert_eq!(fixture.open().view().unwrap().song_count(), 0);
+}
+
+#[test]
+fn sync_keeps_cached_rows_until_all_live_pages_agree() {
+    use crate::api::SubsonicClient;
+    use crate::model::{Route, Server};
+    use crate::state::BackendMsg;
+    use serde_json::json;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let old = Album {
+        id: "al0".into(),
+        name: "Old".into(),
+        song_count: 2,
+        ..Default::default()
+    };
+    store.page(&[old], &[song(0), song(1)], false).unwrap();
+    store.finish().unwrap();
+    let mut detail = DetailState::local(&store.view().unwrap(), &DetailKind::Album, "al0");
+    drop(store);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = SubsonicClient::new(
+        Server {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            ..Default::default()
+        },
+        Some(fixture.root.clone()),
+    );
+    let server = std::thread::spawn(move || {
+        let artists = json!({"artists":{"index":[{"artist":[{"id":"ar0","name":"Singer"}]}]}});
+        let albums = json!({"albumList2":{"album":[{"id":"al0","name":"New","songCount":2,"artistId":"ar0"}]}});
+        let first = json!({"searchResult3":{"song":[{"id":"s0","title":"Fixed","albumId":"al0","playCount":27}]}});
+        let second =
+            json!({"searchResult3":{"song":[{"id":"s2","title":"Added","albumId":"al0"}]}});
+        let mut pages = Vec::new();
+        for truncated in [true, false] {
+            pages.push(("getArtists", artists.clone()));
+            pages.push(("getAlbumList2", albums.clone()));
+            pages.push(("offset=1", json!({"albumList2":{}})));
+            pages.push(("songOffset=0", first.clone()));
+            if !truncated {
+                pages.push(("songOffset=1", second.clone()));
+            }
+            pages.push(("search3", json!({"searchResult3":{}})));
+        }
+        pages.push((
+            "newest",
+            json!({"albumList2":{"album":[{"id":"al1","name":"Recent","songCount":1}]}}),
+        ));
+        pages.push((
+            "getAlbum?",
+            json!({"album":{"id":"al1","name":"Recent","songCount":1,
+            "song":[{"id":"s3","title":"Fresh","albumId":"al1"}]}}),
+        ));
+        pages.push(("offset=1", albums));
+        pages.push(("getArtists", artists));
+        for (request, mut body) in pages {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.contains(request), "expected {request}");
+            while {
+                line.clear();
+                reader.read_line(&mut line).unwrap() > 0 && line != "\r\n"
+            } {}
+            body["status"] = json!("ok");
+            let payload = json!({"subsonic-response":body}).to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            )
+            .unwrap();
+        }
+    });
+    let run = |full, initial| {
+        let (tx, rx) = mpsc::channel();
+        Prefetch {
+            client: &client,
+            tx: &tx,
+            seq: 1,
+            generation: 1,
+            active: Arc::downgrade(&fixture.session),
+        }
+        .run(&fixture.path(), "endpoint\0user".into(), full, initial);
+        rx.try_iter().collect::<Vec<_>>()
+    };
+    let failed = run(true, true);
+    assert!(matches!(
+        failed.as_slice(),
+        [
+            BackendMsg::LibraryPage { changed: false, .. },
+            BackendMsg::PrefetchSongsDone {
+                error: Some(_),
+                reconciled: false,
+                ..
+            }
+        ]
+    ));
+    let view = fixture.open().view().unwrap();
+    assert_eq!(view.album("al0").unwrap().name, "Old");
+    assert_eq!(view.song("s0").unwrap().title, "Track 0");
+    assert!(view.song("s1").is_some());
+
+    let success = run(true, false);
+    let [
+        BackendMsg::LibraryPage {
+            library,
+            changed: true,
+            ..
+        },
+        BackendMsg::PrefetchSongsDone {
+            reconciled: true, ..
+        },
+    ] = success.as_slice()
+    else {
+        panic!("expected a committed refresh")
+    };
+    assert_eq!(library.song_count(), 2);
+    assert_eq!(library.song("s0").unwrap().play_count, 27);
+    assert!(library.song("s1").is_none());
+    assert_eq!(library.song("s2").unwrap().title, "Added");
+    detail.reconcile(library, &Route::Detail(DetailKind::Album, "al0".into()));
+    let updated = detail.album.unwrap();
+    assert_eq!(updated.album.name, "New");
+    assert_eq!(updated.songs[0].title, "Fixed");
+    assert_eq!(library.artist_detail("ar0").unwrap().albums.len(), 1);
+
+    let delta = run(false, false);
+    assert!(matches!(
+        delta.as_slice(),
+        [
+            BackendMsg::LibraryPage { changed: true, .. },
+            BackendMsg::PrefetchSongsDone {
+                reconciled: false,
+                error: None,
+                db_error: None,
+                ..
+            }
+        ]
+    ));
+    let persisted = fixture.open().view().unwrap();
+    assert_eq!(persisted.song_count(), 3);
+    assert_eq!(persisted.album_songs("al1")[0].title, "Fresh");
+    server.join().unwrap();
+}
+
+#[test]
+fn quick_polls_do_not_postpone_full_sync_or_spin_on_failure() {
+    use std::time::{Duration, Instant};
+    let mut schedule = Schedule::default();
+    let start = Instant::now();
+    schedule.finished(start, true);
+    assert_eq!(schedule.due(start), Err(Duration::from_secs(300)));
+    for i in 1..12 {
+        let now = start + Duration::from_secs(300 * i);
+        assert_eq!(schedule.due(now), Ok(false));
+        schedule.finished(now, false);
+    }
+    let hour = start + Duration::from_secs(3600);
+    assert_eq!(schedule.due(hour), Ok(true));
+    schedule.finished(hour, false);
+    assert!(schedule.due(hour).is_err());
+    assert_eq!(schedule.due(hour + Duration::from_secs(300)), Ok(true));
 }

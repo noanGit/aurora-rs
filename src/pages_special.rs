@@ -399,8 +399,8 @@ fn dl_song_for_job(app: &App, job: &DownloadJob, meta_by_id: &HashMap<String, Dl
         job.song_id.as_str()
     };
     if !sid.is_empty() {
-        if let Some(s) = app.library_songs.iter().find(|s| s.id == sid) {
-            return s.clone();
+        if let Some(s) = app.library.song(sid) {
+            return s;
         }
     }
     let meta = dl_meta_for(meta_by_id, &job.id, &job.song_id);
@@ -1137,15 +1137,32 @@ fn draw_downloads(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
                     done_bytes = dirb;
                     total_bytes = dirb;
                 }
-                let mut downloaded_songs: Vec<Song> = Vec::new();
-                let mut active_jobs: Vec<DownloadJob> = Vec::new();
+                use std::hash::{DefaultHasher, Hash, Hasher};
+                let mut sig = DefaultHasher::new();
+                app.library_rev.hash(&mut sig);
+                let mut active_jobs = Vec::new();
+                let mut completed = Vec::with_capacity(completed_n);
                 for job in &jobs {
                     if job.status.eq_ignore_ascii_case("completed") {
-                        downloaded_songs.push(dl_song_for_job(app, job, &meta_by_id));
+                        completed.push(job);
+                        // Include the fallback fields used for songs absent from the library.
+                        (&job.id, &job.song_id, &job.title, &job.artist, &job.album, &job.cover_art)
+                            .hash(&mut sig);
+                        dl_meta_for(&meta_by_id, &job.id, &job.song_id)
+                            .map(|m| (m.duration, &m.suffix))
+                            .hash(&mut sig);
                     } else {
                         active_jobs.push(job.clone());
                     }
                 }
+                let downloaded_songs = crate::pages_library::cached_snapshot(
+                    ui.ctx(),
+                    egui::Id::new("aura_downloaded_songs_snapshot"),
+                    sig.finish(),
+                    || completed.into_iter()
+                        .map(|job| dl_song_for_job(app, job, &meta_by_id))
+                        .collect::<Vec<_>>(),
+                );
 
                 // Header: title (Vavin 80) + 6px subtitle spacer + Delete all action.
                 let title_font = widgets::heading_font(80.0);

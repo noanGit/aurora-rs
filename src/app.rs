@@ -1,3 +1,5 @@
+mod detail;
+
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -11,10 +13,11 @@ use crate::audio::{AudioEngine, AudioEvent, PreloadTrack};
 use crate::config::{apply_secret, load_secrets, save_config, save_secrets};
 use crate::i18n;
 use crate::images::ImageCache;
+use crate::library::Library;
 use crate::model::*;
 use crate::state::*;
 use crate::theme;
-use crate::{chrome, discover, overlays, pages_library, pages_special, widgets};
+use crate::{chrome, overlays, pages_library, pages_special, widgets};
 pub use crate::state::App;
 
 fn now_secs() -> f64 {
@@ -167,13 +170,6 @@ fn library_cache_key(server: &Server) -> String {
         server.base_url(),
         server.username.trim()
     )
-}
-
-#[derive(serde::Serialize)]
-struct LibraryCacheRef<'a> {
-    server_key: &'a str,
-    songs: &'a [Song],
-    albums: &'a [Album],
 }
 
 fn smooth01(t: f32) -> f32 { let t = t.clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) }
@@ -907,8 +903,7 @@ fn fetch_radar_artist(
 }
 
 fn fetch_radar_releases(
-    songs: &[Song],
-    albums: &[Album],
+    library: &Library,
     records: &[PlayRecord],
     hidden: &HashSet<String>,
     unfollowed: &[ArtistRef],
@@ -924,13 +919,13 @@ fn fetch_radar_releases(
     // Follow artists by play count from the library and local history.
     let mut weights: HashMap<String, i32> = HashMap::new();
     let mut names: HashMap<String, String> = HashMap::new();
-    for s in songs {
-        let name = if !s.artist.trim().is_empty() { s.artist.trim().to_string() } else { continue; };
-        let key = radar_fold_name(&name);
-        if key.is_empty() { continue; }
-        names.entry(key.clone()).or_insert(name);
-        *weights.entry(key).or_insert(0) += s.play_count.max(0) + 1;
-    }
+    library.visit_plays(|artist, plays| {
+        let name = artist.trim();
+        let key = radar_fold_name(name);
+        if key.is_empty() { return; }
+        names.entry(key.clone()).or_insert_with(|| name.to_owned());
+        *weights.entry(key).or_insert(0) += plays.max(0) + 1;
+    });
     for r in records {
         let name = r.artist.trim();
         if name.is_empty() { continue; }
@@ -1077,15 +1072,22 @@ fn fetch_radar_releases(
     });
     // Match known album titles in the local library.
     let mut in_library: HashSet<String> = HashSet::new();
-    let local_albums: Vec<(String, String)> = albums.iter().map(|a| (radar_fold_name(&a.name), radar_fold_name(&a.artist))).collect();
-    let local_songs: Vec<(String, String)> = songs.iter().take(50000).map(|s| (radar_fold_name(&s.album), radar_fold_name(&s.artist))).collect();
-    for r in &mut releases {
-        let rt = radar_fold_name(&r.title);
-        let ra = radar_fold_name(&r.artist_name);
-        let matches = local_albums.iter().any(|(t, a)| *t == rt && (a.is_empty() || ra.is_empty() || a.contains(&ra) || ra.contains(a)))
-            || local_songs.iter().any(|(t, a)| *t == rt && (a.contains(&ra) || ra.contains(a)));
-        if matches { in_library.insert(r.id.clone()); r.in_library = true; }
+    let mut titles = HashMap::<String, Vec<(usize, String)>>::new();
+    for (i, release) in releases.iter().enumerate() {
+        titles.entry(radar_fold_name(&release.title)).or_default()
+            .push((i, radar_fold_name(&release.artist_name)));
     }
+    library.visit_titles(|title, artist| {
+        if let Some(matches) = titles.get(&radar_fold_name(title)) {
+            let artist = radar_fold_name(artist);
+            for (i, name) in matches {
+                if artist.contains(name) || name.contains(&artist) {
+                    releases[*i].in_library = true;
+                    in_library.insert(releases[*i].id.clone());
+                }
+            }
+        }
+    });
     Ok((releases, in_library))
 }
 pub const SEARCH_HISTORY_LIMIT: usize = 5;
@@ -1170,9 +1172,9 @@ impl App {
         let mut app = Self {
             paths: paths.clone(), cfg, secrets: HashMap::new(), client: None, connected: false, connecting: false, connect_error: String::new(), note: String::new(), note_level: NoteLevel::Info, note_scope: NoteScope::General, logs: Vec::new(),
             route: Route::Home, section_route: "home".into(), history: vec![Route::Home], history_idx: 0,
-            detail: DetailState::default(), home: HomeState::default(), home_seq: 0,
-            library_albums: vec![], library_artists: vec![], library_songs: vec![], library_snapshot: None, library_rev: 0, ratings_rev: 0, sorted_library_cache: None, song_view_cache: HashMap::new(), starred: Starred2::default(),
-            albums_loaded: false, songs_loaded: false, artists_loaded: false, favorites_loaded: false, favorites_refresh_at: None, favorites_refresh_active: None, favorites_refresh_next: 0, favorites_rev: 0, prefetch_started: false, prefetch_seq: 0,
+            detail: DetailState::default(), detail_seq: 0, home: HomeState::default(), home_seq: 0,
+            library: Arc::default(), library_session: Arc::default(), library_rev: 0, ratings_rev: 0, song_view_cache: HashMap::new(), detail_tracks: None, starred: Starred2::default(),
+            albums_loaded: false, songs_loaded: false, artists_loaded: false, favorites_loaded: false, favorites_refresh_at: None, favorites_refresh_active: None, favorites_refresh_next: 0, favorites_rev: 0, prefetch_started: false, catalog_schedule: Default::default(), prefetch_seq: 0, clearing_cache: false,
             playlists: vec![], playlists_loaded: false, playlists_loading: false, playlists_error: String::new(),
             search: SearchState::default(), search_seq: 0,
             fav_overrides: HashMap::new(), album_fav_overrides: HashMap::new(), artist_fav_overrides: HashMap::new(), starred_song_ids: HashSet::new(), starred_album_ids: HashSet::new(), starred_artist_ids: HashSet::new(), ratings: HashMap::new(),
@@ -1376,18 +1378,17 @@ impl App {
     /// Drop everything that belongs to the connected server's library view,
     /// while keeping local state such as downloads, history and secrets.
     fn reset_server_data(&mut self) {
-        self.library_albums.clear(); self.library_artists.clear(); self.library_songs.clear();
-        self.library_snapshot = None;
+        self.library = Arc::default();
+        self.cancel_catalog_sync();
         self.library_rev = self.library_rev.wrapping_add(1);
         self.ratings_rev = self.ratings_rev.wrapping_add(1);
-        self.sorted_library_cache = None;
         self.song_view_cache.clear();
+        self.detail_tracks = None;
         self.starred = Starred2::default();
         self.starred_song_ids.clear(); self.starred_album_ids.clear(); self.starred_artist_ids.clear();
         self.fav_overrides.clear(); self.album_fav_overrides.clear(); self.artist_fav_overrides.clear(); self.ratings.clear();
         self.albums_loaded = false; self.songs_loaded = false; self.artists_loaded = false; self.favorites_loaded = false;
         self.cancel_favorites_refresh();
-        self.prefetch_started = false;
         self.home = HomeState::default();
         self.playlists.clear(); self.playlists_loaded = false; self.playlists_loading = false; self.playlists_error.clear();
         self.detail = DetailState::default();
@@ -1428,6 +1429,7 @@ impl App {
     }
 
     fn start_connect_attempt(&mut self, server: Server) {
+        self.cancel_catalog_sync();
         self.connect_generation = self.connect_generation.wrapping_add(1);
         let generation = self.connect_generation;
         let was_connected = self.connected;
@@ -1474,7 +1476,6 @@ impl App {
         self.load_radar_store();
         self.resume_waiting_downloads();
         self.load_home();
-        self.load_playlists();
         self.start_prefetch();
         self.maybe_auto_refresh_radar();
     }
@@ -1611,31 +1612,6 @@ impl App {
         }
     }
 
-    /// Returns a page slice of the library sorted by `sort`, caching the sorted
-    /// copy so repaints while sorted do not re-sort the entire library.
-    pub fn sorted_library_page(&mut self, sort: SongSort, start: usize, end: usize) -> Vec<Song> {
-        let cache_valid = self.sorted_library_cache.as_ref().is_some_and(|cache| {
-            cache.sort == sort
-                && cache.library_rev == self.library_rev
-                && cache.ratings_rev == self.ratings_rev
-        });
-        if !cache_valid {
-            let mut songs = self.library_songs.clone();
-            pages_library::sort_songs(&mut songs, sort, &self.ratings);
-            self.sorted_library_cache = Some(SortedLibraryCache {
-                sort,
-                library_rev: self.library_rev,
-                ratings_rev: self.ratings_rev,
-                songs,
-            });
-        }
-        let cache = self.sorted_library_cache.as_ref().unwrap();
-        let len = cache.songs.len();
-        let end = end.min(len);
-        let start = start.min(end);
-        cache.songs[start..end].to_vec()
-    }
-
     fn song_slice_signature(songs: &[Song]) -> u64 {
         let mut hash: u64 = 1469598103934665603;
         let mix = |hash: &mut u64, bytes: &[u8]| {
@@ -1689,10 +1665,14 @@ impl App {
         }
         self.set_note_info_scoped(i18n::t("Refreshing server..."), NoteScope::Servers);
         self.load_home();
-        self.start_prefetch_preserving_favorites();
+        self.start_prefetch();
     }
 
     pub fn load_home(&mut self) {
+        self.load_home_impl(false);
+    }
+
+    fn load_home_impl(&mut self, fresh: bool) {
         let Some(client) = self.client.clone() else {
             if self.offline_browsing || self.cfg.offline_mode {
                 self.home.loading = false;
@@ -1709,9 +1689,14 @@ impl App {
         self.home.loading = true; self.home.error.clear();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let newest = client.get_album_list2("newest", 12, 0);
-            let recent = client.get_album_list2("recent", 8, 0);
-            let frequent = client.get_album_list2("frequent", 8, 0);
+            let albums = |kind, size| if fresh {
+                client.get_album_list2_fresh(kind, size, 0)
+            } else {
+                client.get_album_list2(kind, size, 0)
+            };
+            let newest = albums("newest", 12);
+            let recent = albums("recent", 8);
+            let frequent = albums("frequent", 8);
             // Random must bypass the persistent API response cache, otherwise
             // pressing Refresh returns the same cached list.
             let random = client.get_album_list2_fresh("random", 12, 0);
@@ -1741,259 +1726,55 @@ impl App {
             .join(format!("library-{:x}.json", hash))
     }
 
-    fn save_library_cache(&self, snapshot: Arc<LibrarySnapshot>) {
-        if snapshot.server_key.is_empty() { return; }
-        // Save to the cache path of the server that produced the snapshot,
-        // never to whichever server happens to be selected right now.
-        let path = self.library_cache_path_for_key(&snapshot.server_key);
-        let _ = std::thread::Builder::new()
-            .name("aurora-library-cache".into())
-            .spawn(move || {
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let cache = LibraryCacheRef {
-                    server_key: &snapshot.server_key,
-                    songs: &snapshot.songs,
-                    albums: &snapshot.albums,
-                };
-                let Ok(bytes) = serde_json::to_vec(&cache) else { return; };
-                let tmp = path.with_extension("json.tmp");
-                if std::fs::write(&tmp, &bytes).is_ok() {
-                    let _ = std::fs::rename(&tmp, &path);
-                }
-            });
+    fn cancel_catalog_sync(&mut self) {
+        self.library_session = Arc::default();
+        self.prefetch_seq = self.prefetch_seq.wrapping_add(1);
+        self.prefetch_started = false;
+        self.catalog_schedule = Default::default();
     }
 
-    pub fn start_prefetch(&mut self) {
-        self.start_prefetch_impl(false);
+    fn start_prefetch(&mut self) {
+        if self.clearing_cache || self.cfg.offline_mode { return; }
+        self.load_playlists();
+        self.cancel_favorites_refresh();
+        self.favorites_refresh_at = Some(Instant::now());
+        self.start_catalog_sync(true, true);
     }
-    fn start_prefetch_preserving_favorites(&mut self) {
-        // A home refresh should not blank the Favorites shelves while the new
-        // favorite list is still loading; keep the old list until it arrives.
-        self.start_prefetch_impl(true);
+
+    fn poll_catalog_sync(&mut self, ctx: &egui::Context) {
+        if self.cfg.offline_mode {
+            if self.prefetch_started { self.cancel_catalog_sync(); }
+            return;
+        }
+        if !self.connected || self.clearing_cache { return; }
+        if self.prefetch_started {
+            ctx.request_repaint_after(Duration::from_millis(250));
+            return;
+        }
+        match self.catalog_schedule.due(Instant::now()) {
+            Err(wait) => ctx.request_repaint_after(wait),
+            Ok(full) => {
+                self.start_catalog_sync(full, false);
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+        }
     }
-    fn start_prefetch_impl(&mut self, preserve_favorites: bool) {
+
+    fn start_catalog_sync(&mut self, full: bool, initial: bool) {
         let Some(client) = self.client.clone() else { return; };
-        let server = client.server().clone();
-        self.prefetch_seq += 1;
+        // Refresh in place. Only server switches and explicit clears drop the view.
+        self.library_session = Arc::default();
+        self.prefetch_seq = self.prefetch_seq.wrapping_add(1);
+        self.prefetch_started = true;
         let seq = self.prefetch_seq;
         let generation = self.connect_generation;
-        self.prefetch_started = true;
-        self.albums_loaded = false; self.songs_loaded = false; self.artists_loaded = false;
-        if !preserve_favorites {
-            self.favorites_loaded = false;
-            self.starred = Starred2::default();
-            self.starred_song_ids.clear();
-            self.starred_album_ids.clear();
-            self.starred_artist_ids.clear();
-        }
-        self.library_albums.clear(); self.library_artists.clear(); self.library_songs.clear();
-        self.cancel_favorites_refresh();
-        self.library_snapshot = None;
-        // Keep the current mix shelf visible while a home refresh reloads the
-        // library; clearing it changes the page height and makes the list jump.
-        self.mixes_ready = false; self.mixes_loading = true;
-        if !preserve_favorites { self.mixes.clear(); }
-        self.mixes_job_seq = self.mixes_job_seq.wrapping_add(1);
-        self.library_rev = self.library_rev.wrapping_add(1);
-
-        let server_key = library_cache_key(&server);
+        let server_key = library_cache_key(client.server());
         let cache_path = self.library_cache_path_for_key(&server_key);
         let tx = self.tx.clone();
+        let active = Arc::downgrade(&self.library_session);
         std::thread::spawn(move || {
-            // Reuse the persisted library snapshot across restarts: the cached
-            // songs/albums are read and parsed off the UI thread, then sent to
-            // the UI immediately while the background sync only checks newly
-            // added albums for genuinely new tracks.
-            let mut incremental = false;
-            let mut known_album_counts: HashMap<String, i32> = HashMap::new();
-            let mut known_song_ids: HashSet<String> = HashSet::new();
-            let mut snapshot_songs: Vec<Song> = Vec::new();
-            let mut snapshot_albums: Vec<Album> = Vec::new();
-            let mut first_error: Option<String> = None;
-            if let Ok(bytes) = std::fs::read(&cache_path) {
-                match serde_json::from_slice::<LibraryCache>(&bytes) {
-                    Ok(cache) if cache.matches_server(&server_key) => {
-                        let LibraryCache { songs, albums, .. } = cache;
-                        if !songs.is_empty() {
-                            incremental = true;
-                            known_album_counts = albums
-                                .iter()
-                                .filter(|a| !a.id.is_empty())
-                                .map(|a| (a.id.clone(), a.song_count))
-                                .collect();
-                            known_song_ids = songs
-                                .iter()
-                                .filter(|s| !s.id.is_empty())
-                                .map(|s| s.id.clone())
-                                .collect();
-                            // Clone here on the worker: one copy streams to the UI,
-                            // one stays in the immutable snapshot for mix generation
-                            // and cache serialization.
-                            let _ = tx.send(BackendMsg::LibraryCacheLoaded {
-                                seq,
-                                generation,
-                                songs: songs.clone(),
-                                albums: albums.clone(),
-                            });
-                            snapshot_songs = songs;
-                            snapshot_albums = albums;
-                        }
-                    }
-                    _ => {
-                        // Legacy caches (no server binding) and caches from a
-                        // different server cannot be trusted; drop and rebuild.
-                        let _ = std::fs::remove_file(&cache_path);
-                    }
-                }
-            }
-            match client.get_starred2() {
-                Ok(starred) => { let _ = tx.send(BackendMsg::StarredLoaded { generation, starred }); }
-                Err(e) => {
-                    if first_error.is_none() { first_error = Some(e); }
-                    let _ = tx.send(BackendMsg::StarredLoaded { generation, starred: Starred2::default() });
-                }
-            }
-            match client.get_artists() {
-                Ok(artists) => { let _ = tx.send(BackendMsg::ArtistsLoaded { generation, artists }); }
-                Err(e) => { if first_error.is_none() { first_error = Some(e); } }
-            }
-            match client.get_playlists() {
-                Ok(playlists) => { let _ = tx.send(BackendMsg::PlaylistsLoaded { generation, result: Ok(playlists) }); }
-                Err(e) => {
-                    if first_error.is_none() { first_error = Some(e.clone()); }
-                    let _ = tx.send(BackendMsg::PlaylistsLoaded { generation, result: Err(e) });
-                }
-            }
-            if incremental {
-                let mut known_albums = known_album_counts;
-                let mut known_songs = known_song_ids;
-                let mut new_songs: Vec<Song> = Vec::new();
-                let mut updated_albums: Vec<Album> = Vec::new();
-                let mut offset = 0;
-                loop {
-                    let albums = match client.get_album_list2_fresh("newest", 500, offset) {
-                        Ok(v) if !v.is_empty() => v,
-                        Ok(_) => break,
-                        Err(e) => {
-                            if first_error.is_none() { first_error = Some(e); }
-                            break;
-                        }
-                    };
-                    let n = albums.len();
-                    let mut found_change = false;
-                    for album in albums {
-                        let cached_count = known_albums.get(&album.id).copied();
-                        if cached_count == Some(album.song_count) && !album.id.is_empty() {
-                            continue;
-                        }
-                        found_change = true;
-                        match client.get_album_fresh(&album.id) {
-                            Ok(aw) => {
-                                let mut meta = aw.album;
-                                if meta.id.is_empty() {
-                                    meta = album;
-                                }
-                                known_albums.insert(meta.id.clone(), meta.song_count);
-                                for song in aw.songs {
-                                    if song.id.is_empty() || known_songs.insert(song.id.clone()) {
-                                        new_songs.push(song);
-                                    }
-                                }
-                                updated_albums.push(meta);
-                            }
-                            Err(e) => { if first_error.is_none() { first_error = Some(e); } }
-                        }
-                    }
-                    if n < 500 || !found_change {
-                        break;
-                    }
-                    offset += 500;
-                }
-                if !new_songs.is_empty() || !updated_albums.is_empty() {
-                    // Mirror the same delta merge the UI will perform so the
-                    // worker-built snapshot matches library_songs/library_albums.
-                    for album in &updated_albums {
-                        if !album.id.is_empty() {
-                            if let Some(existing) = snapshot_albums.iter_mut().find(|a| a.id == album.id) {
-                                *existing = album.clone();
-                                continue;
-                            }
-                        }
-                        snapshot_albums.push(album.clone());
-                    }
-                    let mut known: HashSet<String> = snapshot_songs.iter().map(|s| s.id.clone()).filter(|id| !id.is_empty()).collect();
-                    for song in &new_songs {
-                        if song.id.is_empty() || known.insert(song.id.clone()) {
-                            snapshot_songs.push(song.clone());
-                        }
-                    }
-                    let _ = tx.send(BackendMsg::LibraryDelta {
-                        seq,
-                        generation,
-                        songs: new_songs,
-                        albums: updated_albums,
-                    });
-                }
-                let _ = tx.send(BackendMsg::PrefetchAlbumsDone { seq, generation });
-                let snapshot = Arc::new(LibrarySnapshot {
-                    server_key: server_key.clone(),
-                    songs: snapshot_songs,
-                    albums: snapshot_albums,
-                });
-                let _ = tx.send(BackendMsg::PrefetchSongsDone { seq, generation, complete: true, snapshot, error: first_error });
-            } else {
-                let mut albums_complete = true;
-                let mut offset = 0;
-                loop {
-                    match client.get_album_list2("alphabeticalByName", 500, offset) {
-                        Ok(mut albums) => {
-                            let n = albums.len();
-                            snapshot_albums.extend(albums.iter().cloned());
-                            let _ = tx.send(BackendMsg::AlbumsPage { seq, generation, albums: std::mem::take(&mut albums) });
-                            if n < 500 { break; }
-                            offset += 500;
-                        }
-                        Err(e) => {
-                            albums_complete = false;
-                            if first_error.is_none() { first_error = Some(e); }
-                            break;
-                        }
-                    }
-                }
-                let _ = tx.send(BackendMsg::PrefetchAlbumsDone { seq, generation });
-                let mut songs_complete = true;
-                let mut offset = 0;
-                loop {
-                    match client.search3_offset("", 0, 0, 500, 0, 0, offset) {
-                        Ok(mut res) => {
-                            let n = res.songs.len();
-                            snapshot_songs.extend(res.songs.iter().cloned());
-                            let _ = tx.send(BackendMsg::SongsPage { seq, generation, songs: std::mem::take(&mut res.songs) });
-                            if n < 500 { break; }
-                            offset += 500;
-                        }
-                        Err(e) => {
-                            songs_complete = false;
-                            if first_error.is_none() { first_error = Some(e); }
-                            break;
-                        }
-                    }
-                }
-                let snapshot = Arc::new(LibrarySnapshot {
-                    server_key: server_key.clone(),
-                    songs: snapshot_songs,
-                    albums: snapshot_albums,
-                });
-                let _ = tx.send(BackendMsg::PrefetchSongsDone {
-                    seq,
-                    generation,
-                    complete: albums_complete && songs_complete,
-                    snapshot,
-                    error: first_error,
-                });
-            }
+            crate::library::Prefetch { client: &client, tx: &tx, seq, generation, active }
+                .run(&cache_path, server_key, full, initial);
         });
     }
 
@@ -2035,19 +1816,6 @@ impl App {
         });
     }
 
-    fn load_detail(&mut self, kind: DetailKind, id: String) {
-        self.detail = DetailState { kind: Some(kind.clone()), id: id.clone(), loading: true, ..Default::default() };
-        let Some(client) = self.client.clone() else { return; };
-        let generation = self.connect_generation;
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            match kind {
-                DetailKind::Album => { let res = client.get_album(&id); let _ = tx.send(BackendMsg::DetailAlbum { generation, id, result: res }); }
-                DetailKind::Artist => { let res = client.get_artist(&id); let _ = tx.send(BackendMsg::DetailArtist { generation, id, result: res }); }
-                DetailKind::Playlist => { let res = client.get_playlist(&id); let _ = tx.send(BackendMsg::DetailPlaylist { generation, id, result: res }); }
-            }
-        });
-    }
     pub fn open_album(&mut self, album: Album) {
         let id = album.id.clone();
         if id.is_empty() { return; }
@@ -2069,25 +1837,7 @@ impl App {
         if album_name.is_empty() {
             return;
         }
-        let fold = |s: &str| s.trim().to_lowercase();
-        let target = fold(album_name);
-        let artist = fold(&song.artist);
-        let album = self
-            .library_albums
-            .iter()
-            .find(|a| {
-                fold(&a.name) == target
-                    && (artist.is_empty()
-                        || fold(&a.artist).contains(&artist)
-                        || artist.contains(&fold(&a.artist)))
-            })
-            .or_else(|| {
-                self.library_albums
-                    .iter()
-                    .find(|a| fold(&a.name) == target)
-            })
-            .cloned();
-        if let Some(album) = album {
+        if let Some(album) = self.library.album_named(album_name, &song.artist) {
             self.open_album(album);
         }
     }
@@ -2111,6 +1861,10 @@ impl App {
     }
 
     fn enter_route(&mut self, route: &Route) {
+        // Large genre and artist lists only belong to the visible route.
+        self.song_view_cache.clear();
+        self.detail_tracks = None;
+        if !matches!(route, Route::Detail(..)) { self.detail = DetailState::default(); }
         self.section_route = route.section().to_string();
         self.ui.page_route = route.clone();
         match route {
@@ -2355,37 +2109,11 @@ impl App {
     }
     pub fn play_album(&mut self, album: &Album) {
         // If songs are already in library, filter them for instant playback.
-        let songs: Vec<Song> = self.library_songs.iter().filter(|s| s.album_id == album.id).cloned().collect();
+        let songs = self.library.album_songs(&album.id);
         if !songs.is_empty() { self.play_list(&songs, 0, false); } else { self.play_album_id(&album.id); }
     }
-    fn song_matches_artist(song: &Song, artist: &Artist) -> bool {
-        let id = artist.id.trim();
-        if !id.is_empty()
-            && (song.artist_id.trim() == id
-                || song.artists.iter().any(|a| a.id.trim() == id))
-        {
-            return true;
-        }
-        let name = artist.name.trim();
-        if name.is_empty() {
-            return false;
-        }
-        song.artist.trim().eq_ignore_ascii_case(name)
-            || song.artists.iter().any(|a| a.name.trim().eq_ignore_ascii_case(name))
-            || song
-                .artist
-                .split(';')
-                .any(|part| part.trim().eq_ignore_ascii_case(name))
-    }
-    pub fn artist_songs(&self, artist: &Artist) -> Vec<Song> {
-        self.library_songs
-            .iter()
-            .filter(|s| Self::song_matches_artist(s, artist))
-            .cloned()
-            .collect()
-    }
     pub fn play_artist(&mut self, artist: &Artist) {
-        let songs = self.artist_songs(artist);
+        let songs = self.library.artist_songs(artist);
         if !songs.is_empty() { self.play_list(&songs, 0, false); return; }
         let Some(client) = self.client.clone() else { return; };
         let name = artist.name.clone(); let tx = self.tx.clone();
@@ -3236,22 +2964,47 @@ impl App {
 
     pub fn reload_library(&mut self) { self.refresh_server(); }
     pub fn clear_cache(&mut self) {
-        for sub in ["api", "covers"] {
-            let dir = self.paths.cache_dir.join(sub);
-            if let Ok(rd) = std::fs::read_dir(&dir) { for e in rd.flatten() { let p = e.path(); if p.is_dir() { let _ = std::fs::remove_dir_all(p); } else { let _ = std::fs::remove_file(p); } } }
-        }
-        if let Ok(rd) = std::fs::read_dir(&self.paths.data_dir) {
-            for e in rd.flatten() {
-                let name = e.file_name();
-                let name = name.to_string_lossy();
-                if name.starts_with("library-") && name.ends_with(".json") {
-                    let _ = std::fs::remove_file(e.path());
-                }
-            }
-        }
+        if self.clearing_cache { return; }
+        self.clearing_cache = true;
+        self.cancel_catalog_sync();
+        self.library = Arc::default();
+        self.library_rev = self.library_rev.wrapping_add(1);
+        self.song_view_cache.clear();
+        self.detail_tracks = None;
+        self.mixes_job_seq = self.mixes_job_seq.wrapping_add(1);
+        self.mixes_loading = false;
         self.audio.clear_cache();
         self.images.clear_cover_memory();
-        self.set_note_success(i18n::t("Cache cleared."));
+        let paths = self.paths.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            for sub in ["api", "covers"] {
+                let dir = paths.cache_dir.join(sub);
+                if let Ok(rd) = std::fs::read_dir(&dir) {
+                    for entry in rd.flatten() {
+                        let path = entry.path();
+                        if path.is_dir() { let _ = std::fs::remove_dir_all(path); }
+                        else { let _ = std::fs::remove_file(path); }
+                    }
+                }
+            }
+            let mut failed = false;
+            if let Ok(rd) = std::fs::read_dir(&paths.data_dir) {
+                for entry in rd.flatten() {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    if !name.starts_with("library-") { continue; }
+                    if name.ends_with(".json") {
+                        failed |= std::fs::remove_file(entry.path()).is_err();
+                    } else if name.ends_with(".sqlite3") {
+                        failed |= crate::library::clear(&entry.path()).is_err();
+                    }
+                }
+            } else {
+                failed = true;
+            }
+            let _ = tx.send(BackendMsg::CacheCleared { failed });
+        });
     }
 
     fn save_downloads_file(&mut self) {
@@ -3415,7 +3168,7 @@ impl App {
         self.save_downloads_file();
     }
     pub fn download_album(&mut self, album: &Album) {
-        let songs: Vec<Song> = self.library_songs.iter().filter(|s| s.album_id == album.id).cloned().collect();
+        let songs = self.library.album_songs(&album.id);
         if !songs.is_empty() {
             for s in &songs { self.download_song(s); }
             return;
@@ -3496,7 +3249,7 @@ impl App {
                 }
                 let ext = raw.as_ref().and_then(|r| r.get("suffix")).and_then(|v| v.as_str()).unwrap_or("mp3");
                 paths.push(self.paths.downloads_dir.join(go_download_filename(&j, ext)));
-                let old_ext = self.library_songs.iter().find(|s| s.id == j.song_id).map(|s| s.suffix.clone()).unwrap_or_else(|| "mp3".into());
+                let old_ext = self.library.song(&j.song_id).map(|s| s.suffix).unwrap_or_else(|| "mp3".into());
                 paths.push(self.paths.downloads_dir.join(format!("{}.{}", j.song_id, old_ext)));
                 for p in paths {
                     let _ = std::fs::remove_file(&p);
@@ -3936,9 +3689,8 @@ impl App {
         self.generate_mixes();
     }
     pub fn generate_mixes(&mut self) {
-        if self.mixes_ready || self.mixes_loading || self.library_songs.is_empty() { return; }
-        let Some(snapshot) = self.library_snapshot.clone() else { return; };
-        if snapshot.songs.is_empty() { return; }
+        if self.mixes_ready || self.mixes_loading || !self.songs_loaded || self.library.song_count() == 0 { return; }
+        let snapshot = Arc::clone(&self.library);
         let mut seed = self.current_server().map(|s| if s.id.is_empty() { s.url.clone() } else { s.id.clone() }).unwrap_or_else(|| "aura".into());
         if self.mixes_nonce > 0 {
             seed = format!("{}:{}", seed, self.mixes_nonce);
@@ -3955,14 +3707,7 @@ impl App {
         let spawned = std::thread::Builder::new()
             .name("aurora-mixes".into())
             .spawn(move || {
-                let mixes = discover::generate(
-                    &snapshot.songs,
-                    &prefs,
-                    &newest,
-                    &recent,
-                    &frequent,
-                    &seed,
-                );
+                let mixes = snapshot.generate_mixes(&prefs, &newest, &recent, &frequent, &seed);
                 let _ = tx.send(BackendMsg::MixesGenerated { seq, nonce, mixes });
             });
         if spawned.is_err() {
@@ -4117,8 +3862,7 @@ impl App {
         self.radar_error.clear();
         let tx = self.tx.clone();
         let generation = self.connect_generation;
-        let songs = self.library_songs.clone();
-        let albums = self.library_albums.clone();
+        let library = Arc::clone(&self.library);
         let records = self.history_records.clone();
         let hidden = self.radar_hidden.clone();
         let unfollowed = self.radar_unfollowed.clone();
@@ -4127,8 +3871,7 @@ impl App {
             .name("aurora-radar-refresh".into())
             .spawn(move || {
                 let result = fetch_radar_releases(
-                    &songs,
-                    &albums,
+                    &library,
                     &records,
                     &hidden,
                     &unfollowed,
@@ -4233,13 +3976,39 @@ impl App {
                         self.apply_radar_store(data);
                     }
                 }
-                BackendMsg::LibraryCacheLoaded { seq, generation, songs, albums } => {
+                BackendMsg::CacheCleared { failed } => {
+                    self.clearing_cache = false;
+                    if self.connected { self.start_prefetch(); }
+                    if failed {
+                        self.set_note_error("Could not clear the library cache.");
+                    } else {
+                        self.set_note_success(i18n::t("Cache cleared."));
+                    }
+                }
+                BackendMsg::LibraryPage { seq, generation, library, changed, complete } => {
                     if generation == self.connect_generation && seq == self.prefetch_seq {
-                        self.library_songs = songs;
-                        self.library_albums = albums;
-                        self.songs_loaded = !self.library_songs.is_empty();
-                        self.albums_loaded = !self.library_albums.is_empty();
+                        self.songs_loaded = complete || library.song_count() > 0;
+                        self.albums_loaded = complete || library.album_count() > 0;
+                        self.artists_loaded = complete || library.artist_count() > 0;
+                        self.library = library;
                         self.library_rev = self.library_rev.wrapping_add(1);
+                        self.song_view_cache.clear();
+                        self.detail_tracks = None;
+                        let superseded = if changed {
+                            self.detail.reconcile(&self.library, &self.route)
+                        } else {
+                            self.detail.update_from_library(&self.library, &self.route)
+                        };
+                        if superseded { self.detail_seq = self.detail_seq.wrapping_add(1); }
+                        if changed {
+                            self.mixes_job_seq = self.mixes_job_seq.wrapping_add(1);
+                            self.mixes_ready = false;
+                            self.mixes_loading = false;
+                            if self.library.song_count() == 0 { self.mixes.clear(); }
+                            if self.route == Route::Wrapped { self.recompute_wrapped(); }
+                            if !self.cfg.offline_mode { self.load_home_impl(true); }
+                        }
+                        if complete { self.generate_mixes(); }
                     }
                 }
                 BackendMsg::PingDone { server_id, generation, result } => {
@@ -4274,9 +4043,6 @@ impl App {
                         }
                     }
                 }
-                BackendMsg::StarredLoaded { generation, starred } => {
-                    if generation == self.connect_generation { self.apply_starred(starred); }
-                }
                 BackendMsg::StarredRefreshed { seq, rev, result } => {
                     if self.favorites_refresh_active == Some(seq) {
                         self.favorites_refresh_active = None;
@@ -4285,12 +4051,6 @@ impl App {
                                 self.apply_starred(s);
                             }
                         }
-                    }
-                }
-                BackendMsg::ArtistsLoaded { generation, artists } => {
-                    if generation == self.connect_generation {
-                        self.library_artists = artists;
-                        self.artists_loaded = true;
                     }
                 }
                 BackendMsg::PlaylistsLoaded { generation, result } => {
@@ -4305,57 +4065,21 @@ impl App {
                         }
                     }
                 }
-                BackendMsg::AlbumsPage { seq, generation, mut albums } => {
-                    if generation == self.connect_generation && seq == self.prefetch_seq {
-                        self.library_albums.append(&mut albums);
-                    }
-                }
-                BackendMsg::LibraryDelta { seq, generation, songs, albums } => {
-                    if generation == self.connect_generation && seq == self.prefetch_seq {
-                        for album in albums {
-                            if !album.id.is_empty() {
-                                if let Some(existing) = self.library_albums.iter_mut().find(|a| a.id == album.id) {
-                                    *existing = album;
-                                    continue;
-                                }
-                            }
-                            self.library_albums.push(album);
-                        }
-                        let mut known: HashSet<String> = self.library_songs.iter().map(|s| s.id.clone()).filter(|id| !id.is_empty()).collect();
-                        for song in songs {
-                            if song.id.is_empty() || known.insert(song.id.clone()) {
-                                self.library_songs.push(song);
-                            }
-                        }
-                        self.library_rev = self.library_rev.wrapping_add(1);
-                    }
-                }
-                BackendMsg::PrefetchAlbumsDone { seq, generation } => {
-                    if generation == self.connect_generation && seq == self.prefetch_seq {
-                        self.albums_loaded = true;
-                    }
-                }
-                BackendMsg::SongsPage { seq, generation, mut songs } => {
-                    if generation == self.connect_generation && seq == self.prefetch_seq {
-                        self.library_songs.append(&mut songs);
-                        self.library_rev = self.library_rev.wrapping_add(1);
-                    }
-                }
-                BackendMsg::PrefetchSongsDone { seq, generation, complete, snapshot, error } => {
-                    let same_server = self
-                        .current_server()
-                        .is_some_and(|server| snapshot.server_key == library_cache_key(&server));
+                BackendMsg::PrefetchSongsDone { seq, generation, server_key, reconciled, error, db_error } => {
+                    let same_server = self.current_server()
+                        .is_some_and(|server| server_key == library_cache_key(&server));
                     if generation == self.connect_generation && seq == self.prefetch_seq && same_server {
                         self.songs_loaded = true;
-                        self.library_snapshot = Some(snapshot.clone());
-                        self.mixes_loading = false;
+                        self.albums_loaded = true;
+                        self.artists_loaded = true;
+                        self.prefetch_started = false;
+                        self.catalog_schedule.finished(Instant::now(), reconciled);
                         self.generate_mixes();
-                        if complete {
-                            self.save_library_cache(snapshot);
-                        }
                         if let Some(raw) = error {
+                            self.append_log(format!("Library sync: {raw}"));
                             self.handle_background_failure(&raw);
                         }
+                        if let Some(err) = db_error { self.set_note_error(format!("Library database: {err}")); }
                     }
                 }
                 BackendMsg::MixesGenerated { seq, nonce, mixes } => {
@@ -4396,22 +4120,12 @@ impl App {
                         }
                     }
                 }
-                BackendMsg::DetailAlbum { generation, id, result } => {
-                    if generation == self.connect_generation && self.detail.id == id {
-                        self.detail.loading = false;
-                        match result { Ok(a) => self.detail.album = Some(a), Err(raw) => { self.detail.error = localize_backend_error(&raw); self.handle_background_failure(&raw); } }
-                    }
-                }
-                BackendMsg::DetailArtist { generation, id, result } => {
-                    if generation == self.connect_generation && self.detail.id == id {
-                        self.detail.loading = false;
-                        match result { Ok(a) => self.detail.artist = Some(a), Err(raw) => { self.detail.error = localize_backend_error(&raw); self.handle_background_failure(&raw); } }
-                    }
-                }
-                BackendMsg::DetailPlaylist { generation, id, result } => {
-                    if generation == self.connect_generation && self.detail.id == id {
-                        self.detail.loading = false;
-                        match result { Ok(p) => self.detail.playlist = Some(p), Err(raw) => { self.detail.error = localize_backend_error(&raw); self.handle_background_failure(&raw); } }
+                BackendMsg::DetailLoaded { generation, seq, result } => {
+                    if generation == self.connect_generation && seq == self.detail_seq
+                        && matches!(self.route, Route::Detail(..))
+                        && let Err(raw) = self.detail.finish(result)
+                    {
+                        self.handle_background_failure(&raw);
                     }
                 }
                 BackendMsg::PlayAlbumLoaded { result, shuffle, .. } => {
@@ -4997,6 +4711,7 @@ impl App {
             self.flush_config();
         }
         self.poll_connection(ctx);
+        self.poll_catalog_sync(ctx);
         // auto-connect once, but wait for the background startup loader so
         // secrets are available before the first ping.
         if !self.initial_connect_done && self.startup_loaded {

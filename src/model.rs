@@ -605,6 +605,12 @@ pub struct AlbumWithSongs {
     #[serde(flatten)] pub album: Album,
     #[serde(default, rename="song")] pub songs: Vec<Song>,
 }
+impl AlbumWithSongs {
+    pub fn has_full_tracklist(&self) -> bool {
+        !self.songs.is_empty()
+            && (self.album.song_count <= 0 || self.songs.len() == self.album.song_count as usize)
+    }
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ArtistWithAlbums {
@@ -676,7 +682,13 @@ pub enum DetailKind { Album, Artist, Playlist }
 impl DetailKind { pub fn as_str(&self) -> &'static str { match self { Self::Album => "album", Self::Artist => "artist", Self::Playlist => "playlist" } } }
 
 #[derive(Clone, Debug, Default)]
-pub struct DetailState { pub kind: Option<DetailKind>, pub id: String, pub album: Option<AlbumWithSongs>, pub artist: Option<ArtistWithAlbums>, pub playlist: Option<PlaylistWithSongs>, pub loading: bool, pub error: String }
+pub struct DetailState {
+    pub album: Option<Arc<AlbumWithSongs>>,
+    pub artist: Option<Arc<ArtistWithAlbums>>,
+    pub playlist: Option<PlaylistWithSongs>,
+    pub loading: bool,
+    pub error: String,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Route {

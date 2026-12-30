@@ -40,7 +40,7 @@ impl ShelfData<'_> {
     }
 }
 
-fn cached_snapshot<T: Send + Sync + 'static>(
+pub(crate) fn cached_snapshot<T: Send + Sync + 'static>(
     ctx: &egui::Context,
     id: egui::Id,
     sig: u64,
@@ -3859,7 +3859,10 @@ fn song_table_block(
 ) -> f32 {
     let mut sorted_storage: Option<Vec<Song>> = None;
     let mut sorted_arc: Option<std::sync::Arc<Vec<Song>>> = None;
-    let songs: &[Song] = if let Some(sort) = app.ui.song_sort.get(sort_key).copied() {
+    let songs: &[Song] = if sort_key == "songs" {
+        // The catalog already sorted this page across the entire library.
+        songs
+    } else if let Some(sort) = app.ui.song_sort.get(sort_key).copied() {
         if songs.len() >= 96 {
             sorted_arc = Some(app.sorted_songs_view(sort_key, sort, songs));
             sorted_arc.as_deref().map(Vec::as_slice).unwrap_or(&[])
@@ -4002,7 +4005,7 @@ fn draw_songs(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
         });
         return;
     }
-    let all_len = app.library_songs.len();
+    let all_len = app.library.song_count();
     let total_pages = ((all_len + SONGS_PAGE_SIZE - 1) / SONGS_PAGE_SIZE).max(1);
     let mut cur = app.ui.page_songs.max(1).min(total_pages);
     app.ui.page_songs = cur;
@@ -4026,15 +4029,8 @@ fn draw_songs(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
     }
     let start = (cur - 1) * SONGS_PAGE_SIZE;
     let end = (start + SONGS_PAGE_SIZE).min(all_len);
-    let slice: Vec<Song> = if start < all_len {
-        if let Some(sort) = app.ui.song_sort.get("songs").copied() {
-            app.sorted_library_page(sort, start, end)
-        } else {
-            app.library_songs[start..end].to_vec()
-        }
-    } else {
-        Vec::new()
-    };
+    let sort = app.ui.song_sort.get("songs").copied();
+    let slice = app.library.song_page(start, end, sort, app.ratings_rev, &app.ratings);
     let content_top = top + header_h + 4.0;
     let key = format!("songs:{}", cur);
     paged_scroll(ui, app, rect, content_top, &key, |app, ui, origin, w| {
@@ -4069,7 +4065,7 @@ fn draw_albums(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
         );
         return;
     }
-    let total = app.library_albums.len();
+    let total = app.library.album_count();
     let total_pages = ((total + ALBUMS_PAGE_SIZE - 1) / ALBUMS_PAGE_SIZE).max(1);
     let mut cur = app.ui.page_albums.max(1).min(total_pages);
     app.ui.page_albums = cur;
@@ -4093,11 +4089,7 @@ fn draw_albums(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
     }
     let start = (cur - 1) * ALBUMS_PAGE_SIZE;
     let end = (start + ALBUMS_PAGE_SIZE).min(total);
-    let slice: Vec<Album> = if start < total {
-        app.library_albums[start..end].to_vec()
-    } else {
-        Vec::new()
-    };
+    let slice = app.library.album_page(start, end);
     let content_top = top + header_h + 4.0;
     let key = format!("albums:{}", cur);
     paged_scroll(ui, app, rect, content_top, &key, |app, ui, origin, w| {
@@ -4134,7 +4126,7 @@ fn draw_artists(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
         );
         return;
     }
-    let total = app.library_artists.len();
+    let total = app.library.artist_count();
     let total_pages = ((total + ARTISTS_PAGE_SIZE - 1) / ARTISTS_PAGE_SIZE).max(1);
     let mut cur = app.ui.page_artists.max(1).min(total_pages);
     app.ui.page_artists = cur;
@@ -4158,11 +4150,7 @@ fn draw_artists(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
     }
     let start = (cur - 1) * ARTISTS_PAGE_SIZE;
     let end = (start + ARTISTS_PAGE_SIZE).min(total);
-    let slice: Vec<Artist> = if start < total {
-        app.library_artists[start..end].to_vec()
-    } else {
-        Vec::new()
-    };
+    let slice = app.library.artist_page(start, end);
     let content_top = top + header_h + 4.0;
     let key = format!("artists:{}", cur);
     paged_scroll(ui, app, rect, content_top, &key, |app, ui, origin, w| {
@@ -4679,7 +4667,7 @@ struct GenresSnapshot {
 fn genres_snapshot(ctx: &egui::Context, app: &App) -> Arc<GenresSnapshot> {
     let mut h = DefaultHasher::new();
     app.library_rev.hash(&mut h);
-    app.library_songs.len().hash(&mut h);
+    app.library.song_count().hash(&mut h);
     app.ui.available_genres.len().hash(&mut h);
     for g in &app.ui.available_genres {
         g.value.hash(&mut h);
@@ -4690,29 +4678,37 @@ fn genres_snapshot(ctx: &egui::Context, app: &App) -> Arc<GenresSnapshot> {
     })
 }
 
-#[derive(Clone, Default)]
-struct GenreSongsSnapshot {
-    songs: Vec<Song>,
-}
-
-fn genre_songs_snapshot(ctx: &egui::Context, app: &App, genre: &str) -> Arc<GenreSongsSnapshot> {
-    let mut h = DefaultHasher::new();
-    app.library_rev.hash(&mut h);
-    app.library_songs.len().hash(&mut h);
-    genre.hash(&mut h);
-    cached_snapshot(
-        ctx,
-        egui::Id::new(("aura_genre_songs_snapshot", genre.to_string())),
-        h.finish(),
-        || GenreSongsSnapshot {
-            songs: app
-                .library_songs
-                .iter()
-                .filter(|s| s.genre.trim().eq_ignore_ascii_case(genre.trim()))
-                .cloned()
-                .collect(),
-        },
-    )
+// These lists support playing the whole selection, not just one page. Decode
+// them on a separate reader and drop the previous selection on navigation.
+fn detail_tracks<F>(
+    ctx: &egui::Context,
+    app: &mut App,
+    key: impl Hash,
+    load: impl FnOnce() -> F,
+) -> Arc<std::sync::OnceLock<Vec<Song>>>
+where
+    F: FnOnce(&crate::library::Library) -> Vec<Song> + Send + 'static,
+{
+    let mut sig = DefaultHasher::new();
+    (app.library_rev, key).hash(&mut sig);
+    let sig = sig.finish();
+    if let Some((old, rows)) = &app.detail_tracks && *old == sig {
+        return rows.clone();
+    }
+    let rows = Arc::new(std::sync::OnceLock::new());
+    app.detail_tracks = Some((sig, rows.clone()));
+    let result = Arc::downgrade(&rows);
+    let library = app.library.clone();
+    let load = load();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let songs = load(&library);
+        if let Some(result) = result.upgrade() {
+            let _ = result.set(songs);
+            ctx.request_repaint();
+        }
+    });
+    rows
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4783,18 +4779,10 @@ fn draw_album_collection_page(
 }
 
 fn genre_counts(app: &App) -> Vec<(String, i32)> {
-    let mut counts: std::collections::HashMap<String, (String, i32)> = std::collections::HashMap::new();
-    if !app.library_songs.is_empty() {
-        for s in &app.library_songs {
-            let name = s.genre.trim();
-            if name.is_empty() {
-                continue;
-            }
-            let key = name.to_lowercase();
-            let e = counts.entry(key).or_insert_with(|| (name.to_string(), 0));
-            e.1 += 1;
-        }
+    let mut out: Vec<(String, i32)> = if app.library.song_count() > 0 {
+        app.library.genres()
     } else {
+        let mut counts: std::collections::HashMap<String, (String, i32)> = std::collections::HashMap::new();
         for g in &app.ui.available_genres {
             let name = g.value.trim();
             if name.is_empty() || g.song_count <= 0 {
@@ -4804,8 +4792,8 @@ fn genre_counts(app: &App) -> Vec<(String, i32)> {
             let e = counts.entry(key).or_insert_with(|| (name.to_string(), 0));
             e.1 = e.1.max(g.song_count);
         }
-    }
-    let mut out: Vec<(String, i32)> = counts.into_values().collect();
+        counts.into_values().collect()
+    };
     out.sort_by(|a, b| cmp_text_folded(&a.0, &b.0));
     out
 }
@@ -4817,7 +4805,7 @@ fn draw_genres_page(
     th: &Theme,
     sc: f32,
 ) {
-    let loading = app.prefetch_started && !app.songs_loaded && app.library_songs.is_empty();
+    let loading = app.prefetch_started && !app.songs_loaded && app.library.song_count() == 0;
     let snap = genres_snapshot(ui.ctx(), app);
     let genres = &snap.genres;
     let mut clicked_genre: Option<String> = None;
@@ -4899,9 +4887,12 @@ fn draw_genre_page(
     sc: f32,
     genre: &str,
 ) {
-    let loading = app.prefetch_started && !app.songs_loaded && app.library_songs.is_empty();
-    let snap = genre_songs_snapshot(ui.ctx(), app, genre);
-    let songs = &snap.songs;
+    let rows = detail_tracks(ui.ctx(), app, genre, || {
+        let genre = genre.to_owned();
+        move |library: &crate::library::Library| library.genre_songs(&genre)
+    });
+    let loading = rows.get().is_none() || (app.prefetch_started && !app.songs_loaded);
+    let songs = rows.get().map(Vec::as_slice).unwrap_or_default();
     let key = format!("genre:{}", genre);
     let title = genre.to_string();
     page_scroll_core(ui, app, rect, 92.0 * sc, &key, |app, ui, origin, w| {
@@ -5480,8 +5471,9 @@ fn album_detail_view(
         album.cover_art.clone()
     };
     let refs = app.artist_refs_for_album(album);
-    let count = if aw.songs.is_empty() {
-        album.song_count.max(0) as usize
+    let incomplete = !aw.has_full_tracklist();
+    let count = if incomplete && album.song_count > 0 {
+        album.song_count as usize
     } else {
         aw.songs.len()
     };
@@ -5519,11 +5511,11 @@ fn album_detail_view(
     let actions_area = Rect::from_min_size(pos2(x, origin.y), vec2(w, header_h));
     abs_ui(ui, actions_area, |ui| {
         let shuffle_rect = Rect::from_min_size(positions[0], Vec2::splat(40.0));
-        if detail_round_button(app, ui, th, shuffle_rect, "shuffle", false, "Shuffle", false) {
+        if detail_round_button(app, ui, th, shuffle_rect, "shuffle", false, "Shuffle", incomplete) {
             clicked = Some(0);
         }
         let play_rect = Rect::from_min_size(positions[1], vec2(118.0, 40.0));
-        if detail_play_pill(app, ui, th, play_rect, "Play", false) {
+        if detail_play_pill(app, ui, th, play_rect, "Play", incomplete) {
             clicked = Some(1);
         }
         let heart_rect = Rect::from_min_size(positions[2], Vec2::splat(40.0));
@@ -5540,7 +5532,7 @@ fn album_detail_view(
             clicked = Some(2);
         }
         let dl_rect = Rect::from_min_size(positions[3], Vec2::splat(40.0));
-        if detail_round_button(app, ui, th, dl_rect, "download", false, "Download Album", false) {
+        if detail_round_button(app, ui, th, dl_rect, "download", false, "Download Album", incomplete) {
             clicked = Some(3);
         }
     });
@@ -5556,7 +5548,9 @@ fn album_detail_view(
             }
         }
         Some(2) => app.toggle_album_favorite(album),
-        Some(3) => app.download_album(album),
+        Some(3) => {
+            for song in &aw.songs { app.download_song(song); }
+        }
         _ => {}
     }
     let mut y = origin.y + header_h - 18.0 + 8.0;
@@ -5567,7 +5561,8 @@ fn album_detail_view(
     );
     y += 8.0;
     if aw.songs.is_empty() {
-        y += draw_empty_msg(ui, x, y, w, "This album has no songs.", th);
+        let msg = if app.detail.loading { "Loading songs..." } else { "This album has no songs." };
+        y += draw_empty_msg(ui, x, y, w, msg, th);
     } else {
         let table_key = format!("detail:album:{}", album.id);
         y += song_table_block(
@@ -5631,7 +5626,11 @@ fn artist_detail_view(
     } else {
         artist.cover_art.clone()
     };
-    let tracks = app.artist_songs(artist);
+    let rows = detail_tracks(ui.ctx(), app, (&artist.id, &artist.name), || {
+        let artist = artist.clone();
+        move |library: &crate::library::Library| library.artist_songs(&artist)
+    });
+    let tracks = rows.get().map(Vec::as_slice).unwrap_or_default();
     let rest = albums_label(aw.albums.len());
     let hero = draw_detail_hero(
         app,
@@ -5679,9 +5678,10 @@ fn artist_detail_view(
     match clicked {
         Some(0) => {
             if !tracks.is_empty() {
-                app.play_list(&tracks, 0, true);
+                app.play_list(tracks, 0, true);
             }
         }
+        Some(1) if can_play => app.play_list(tracks, 0, false),
         Some(1) => app.play_artist(artist),
         Some(2) => app.toggle_artist_favorite(artist),
         _ => {}
@@ -5703,7 +5703,7 @@ fn artist_detail_view(
             th,
             pos2(x, y),
             w,
-            &tracks,
+            tracks,
             false,
             false,
             false,
@@ -5712,12 +5712,13 @@ fn artist_detail_view(
             &table_key,
         );
         y += 18.0;
-    } else if app.prefetch_started && !app.songs_loaded {
+    } else if rows.get().is_none() || (app.prefetch_started && !app.songs_loaded) {
         y += draw_empty_msg(ui, x, y, w, "Loading songs...", th);
         y += 18.0;
     }
     if aw.albums.is_empty() {
-        y += draw_empty_msg(ui, x, y, w, "No albums found yet.", th);
+        let msg = if app.detail.loading { "Loading albums..." } else { "No albums found yet." };
+        y += draw_empty_msg(ui, x, y, w, msg, th);
     } else {
         let mut albums = aw.albums.clone();
         sort_albums_by_release_date(&mut albums);
@@ -5966,33 +5967,30 @@ fn draw_detail(
         };
         let x = origin.x;
         let y = origin.y;
-        if state.loading {
+        if state.waiting_for_content() {
             let h = draw_page_header(ui, x, y, w, header_title, "", th);
-            let msg_h = draw_empty_msg(ui, x, y + h + 20.0, w, "Loading album...", th);
+            let msg = match kind {
+                DetailKind::Album => "Loading album...",
+                DetailKind::Artist => "Loading artist...",
+                DetailKind::Playlist => "Loading playlist...",
+            };
+            let msg_h = draw_empty_msg(ui, x, y + h + 20.0, w, msg, th);
             return h + 20.0 + msg_h;
         }
+        let mut offset = 0.0;
         if !state.error.is_empty() {
-            let h = draw_page_header(ui, x, y, w, header_title, "", th);
-            let err = state.error.clone();
-            let retry = draw_error_banner(app, ui, th, pos2(x, y + h + 16.0), w, &err, "Try again");
-            if retry {
-                if kind == DetailKind::Album {
-                    app.open_album(Album {
-                        id: id.clone(),
-                        ..Default::default()
-                    });
-                } else if kind == DetailKind::Artist {
-                    app.open_artist(Artist {
-                        id: id.clone(),
-                        ..Default::default()
-                    });
-                } else {
-                    app.open_playlist(id.clone());
-                }
+            let missing = state.album.is_none() && state.artist.is_none();
+            if missing {
+                offset = draw_page_header(ui, x, y, w, header_title, "", th) + 16.0;
             }
-            return h + 16.0 + 66.0;
+            if draw_error_banner(app, ui, th, pos2(x, y + offset), w, &state.error, "Try again") {
+                app.load_detail(kind.clone(), id.clone());
+            }
+            offset += 66.0 + 16.0;
+            if missing { return offset; }
         }
-        if kind == DetailKind::Album {
+        let origin = pos2(x, y + offset);
+        offset + if kind == DetailKind::Album {
             if let Some(aw) = state.album.as_ref() {
                 album_detail_view(app, ui, th, aw, origin, w)
             } else {
@@ -7918,8 +7916,8 @@ fn wrapped_top_songs_panel(
             .iter()
             .map(|item| {
                 if !item.id.is_empty() {
-                    if let Some(found) = app.library_songs.iter().find(|s| s.id == item.id) {
-                        return found.clone();
+                    if let Some(found) = app.library.song(&item.id) {
+                        return found;
                     }
                 }
                 Song {

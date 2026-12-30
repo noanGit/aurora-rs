@@ -81,23 +81,6 @@ impl LibraryCache {
     }
 }
 
-/// Shared, immutable library snapshot built and owned off the UI thread. Used
-/// for background mix generation and cache serialization without cloning the
-/// full library on the UI thread.
-#[derive(Clone, Debug, Default)]
-pub struct LibrarySnapshot {
-    pub server_key: String,
-    pub songs: Vec<Song>,
-    pub albums: Vec<Album>,
-}
-
-pub struct SortedLibraryCache {
-    pub sort: SongSort,
-    pub library_rev: u64,
-    pub ratings_rev: u64,
-    pub songs: Vec<Song>,
-}
-
 pub struct SortedSongsViewCache {
     pub sort: SongSort,
     pub ratings_rev: u64,
@@ -332,7 +315,6 @@ pub struct UiState {
     pub search_open: bool,
     pub suggestions: Vec<SearchSuggestion>,
     pub suggest_hidden: bool,
-    pub last_suggest_query: String,
     pub selected_mix_id: String,
     pub radar_release_id: String,
     pub tuner_open: bool,
@@ -416,22 +398,15 @@ pub enum BackendMsg {
     },
     MprisStarted(Option<crate::mpris::MprisServer>),
     RadarStoreLoaded { seq: u64, generation: u64, data: RadarStoreData },
-    LibraryCacheLoaded { seq: u64, generation: u64, songs: Vec<Song>, albums: Vec<Album> },
+    LibraryPage { seq: u64, generation: u64, changed: bool, complete: bool, library: Arc<crate::library::Library> },
+    CacheCleared { failed: bool },
     HomeLoaded { seq: u64, generation: u64, newest: Vec<Album>, recent: Vec<Album>, frequent: Vec<Album>, random: Vec<Album>, error: Option<String> },
-    StarredLoaded { generation: u64, starred: Starred2 },
     StarredRefreshed { seq: u64, rev: u64, result: Result<Starred2, String> },
-    ArtistsLoaded { generation: u64, artists: Vec<Artist> },
     PlaylistsLoaded { generation: u64, result: Result<Vec<Playlist>, String> },
-    AlbumsPage { seq: u64, generation: u64, albums: Vec<Album> },
-    SongsPage { seq: u64, generation: u64, songs: Vec<Song> },
-    LibraryDelta { seq: u64, generation: u64, songs: Vec<Song>, albums: Vec<Album> },
-    PrefetchAlbumsDone { seq: u64, generation: u64 },
-    PrefetchSongsDone { seq: u64, generation: u64, complete: bool, snapshot: Arc<LibrarySnapshot>, error: Option<String> },
+    PrefetchSongsDone { seq: u64, generation: u64, server_key: String, reconciled: bool, error: Option<String>, db_error: Option<String> },
     MixesGenerated { seq: u64, nonce: u64, mixes: Vec<Mix> },
     SearchDone { seq: u64, generation: u64, query: String, result: Result<SearchResult3, String> },
-    DetailAlbum { generation: u64, id: String, result: Result<AlbumWithSongs, String> },
-    DetailArtist { generation: u64, id: String, result: Result<ArtistWithAlbums, String> },
-    DetailPlaylist { generation: u64, id: String, result: Result<PlaylistWithSongs, String> },
+    DetailLoaded { generation: u64, seq: u64, result: Result<DetailState, String> },
     PlayAlbumLoaded { id: String, result: Result<AlbumWithSongs, String>, shuffle: bool },
     PlayArtistLoaded { generation: u64, name: String, result: Result<Vec<Song>, String> },
     ShareLinksLoaded { key: String, links: crate::song_links::ResolvedLinks },
@@ -492,16 +467,15 @@ pub struct App {
     pub history: Vec<Route>,
     pub history_idx: usize,
     pub detail: DetailState,
+    pub detail_seq: u64,
     pub home: HomeState,
     pub home_seq: u64,
-    pub library_albums: Vec<Album>,
-    pub library_artists: Vec<Artist>,
-    pub library_songs: Vec<Song>,
-    pub library_snapshot: Option<Arc<LibrarySnapshot>>,
+    pub library: Arc<crate::library::Library>,
+    pub library_session: Arc<()>,
     pub library_rev: u64,
     pub ratings_rev: u64,
-    pub sorted_library_cache: Option<SortedLibraryCache>,
     pub song_view_cache: HashMap<String, SortedSongsViewCache>,
+    pub detail_tracks: Option<(u64, Arc<std::sync::OnceLock<Vec<Song>>>)>,
     pub starred: Starred2,
     pub albums_loaded: bool,
     pub songs_loaded: bool,
@@ -512,7 +486,9 @@ pub struct App {
     pub favorites_refresh_next: u64,
     pub favorites_rev: u64,
     pub prefetch_started: bool,
+    pub catalog_schedule: crate::library::Schedule,
     pub prefetch_seq: u64,
+    pub clearing_cache: bool,
     pub playlists: Vec<Playlist>,
     pub playlists_loaded: bool,
     pub playlists_loading: bool,
@@ -731,9 +707,7 @@ impl App {
         !artist.starred.is_empty()
     }
     pub fn find_artist_id(&self, name: &str) -> String {
-        let key = name.trim().to_lowercase();
-        for a in &self.library_artists { if a.name.trim().to_lowercase() == key { return a.id.clone(); } }
-        String::new()
+        self.library.artist_id(name)
     }
     pub fn artist_refs_for_album(&self, album: &Album) -> Vec<ArtistRef> {
         if !album.artists.is_empty() { return album.artists.clone(); }
@@ -777,8 +751,8 @@ impl App {
             if let Some(s) = self.current_server() { let n = s.display_name(); if !n.is_empty() { parts.push(n); } }
         }
         if self.cfg.show_stats_on_home {
-            if !self.library_songs.is_empty() { parts.push(i18n::nsongs(self.library_songs.len())); }
-            if !self.library_albums.is_empty() { parts.push(i18n::nalbums(self.library_albums.len())); }
+            if self.library.song_count() > 0 { parts.push(i18n::nsongs(self.library.song_count())); }
+            if self.library.album_count() > 0 { parts.push(i18n::nalbums(self.library.album_count())); }
             if !self.playlists.is_empty() { parts.push(i18n::nplaylists(self.playlists.len())); }
         }
         parts.join(" · ")

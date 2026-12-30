@@ -3,6 +3,7 @@
 mod queries;
 mod records;
 mod store;
+mod sync;
 #[cfg(test)]
 mod tests;
 mod write;
@@ -15,6 +16,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 pub use store::clear;
+pub use sync::{Schedule, Sync as Prefetch};
 
 fn items<T: Record>(
     db: &Connection,

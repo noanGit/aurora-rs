@@ -1858,7 +1858,7 @@ fn pane_downloads(app: &mut App, ui: &mut Ui, theme: &Theme) -> bool {
                     &[BtnSpec {
                         label,
                         kind: BtnKind::Destructive,
-                        enabled: true,
+                        enabled: !app.clearing_cache,
                     }],
                     true,
                 ) {
@@ -1899,19 +1899,11 @@ fn library_genre_counts(app: &App) -> Vec<(String, i32)> {
             .or_insert_with(|| (v.to_string(), 0));
         entry.1 = entry.1.max(g.song_count);
     }
-    if counts.is_empty() {
-        for s in &app.library_songs {
-            let v = s.genre.trim();
-            if v.is_empty() {
-                continue;
-            }
-            let entry = counts
-                .entry(v.to_lowercase())
-                .or_insert_with(|| (v.to_string(), 0));
-            entry.1 += 1;
-        }
-    }
-    let mut out: Vec<(String, i32)> = counts.into_values().collect();
+    let mut out: Vec<(String, i32)> = if counts.is_empty() {
+        app.library.genres()
+    } else {
+        counts.into_values().collect()
+    };
     out.sort_by(|a, b| {
         b.1.cmp(&a.1)
             .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
@@ -3580,9 +3572,9 @@ fn pane_about(app: &mut App, ui: &mut Ui, theme: &Theme) -> bool {
         app.start_update_check();
     }
 
-    let songs = app.library_songs.len();
-    let albums = app.library_albums.len();
-    let artists = app.library_artists.len();
+    let songs = app.library.song_count();
+    let albums = app.library.album_count();
+    let artists = app.library.artist_count();
     let playlists = app.playlists.len();
     card_section(ui, theme, Some("Server Statistics"), None, |ui| {
         row_value(ui, theme, "Songs", &songs.to_string(), false);
