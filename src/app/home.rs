@@ -145,7 +145,7 @@ impl App {
         let Some(server) = self.current_server() else {
             self.home.loading = false;
             self.home.loaded = true;
-            self.home.error = i18n::t("Aura can't reach your server right now.").to_string();
+            self.home.error = i18n::t("Aurora can't reach your server right now.").to_string();
             return;
         };
         let key = library_cache_key(&server);
@@ -178,7 +178,7 @@ impl App {
             }
             if has_local || client.is_none() {
                 let error = (!has_local && !connecting)
-                    .then(|| "Aura can't reach your server right now.".to_string());
+                    .then(|| "Aurora can't reach your server right now.".to_string());
                 let _ = tx.send(shelves.message(seq, generation, error));
             }
             let Some(client) = client else { return };

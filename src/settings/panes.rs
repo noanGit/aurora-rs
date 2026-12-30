@@ -1087,7 +1087,7 @@ fn pane_lyrics(app: &mut App, ui: &mut Ui, theme: &Theme) -> bool {
     let server_on = app.cfg.lyrics_server_enabled;
     let server_footer = if server_on {
         Some(
-            "Navidrome can't write files, so the lyrics go through File Browser on the same machine. Aura uses your server's address and sign-in unless you set others.",
+            "Navidrome can't write files, so the lyrics go through File Browser on the same machine. Aurora uses your server's address and sign-in unless you set others.",
         )
     } else {
         None

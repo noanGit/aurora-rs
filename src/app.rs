@@ -294,7 +294,7 @@ fn friendly_connect_error(raw: &str) -> String {
         ConnectFailureKind::Auth => i18n::t("Server rejected the connection — check your credentials").to_string(),
         ConnectFailureKind::Unreachable => i18n::t("Cannot reach server — is it running?").to_string(),
         ConnectFailureKind::InvalidResponse => i18n::t(
-            "The address answered with something Aura couldn't read. It may be a different app, or a reverse proxy sitting in front of the wrong service.",
+            "The address answered with something Aurora couldn't read. It may be a different app, or a reverse proxy sitting in front of the wrong service.",
         ).to_string(),
         ConnectFailureKind::Other => {
             if raw.is_empty() {
