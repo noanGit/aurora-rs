@@ -12,7 +12,7 @@ use crate::images::{IconColor, ImageCache};
 use crate::model::*;
 use crate::state::{
     App, MenuTarget, Mix, RadarRelease, RadarTrack, ShelfScrollState, SongSort, SongSortColumn,
-    SongSortDir, StatusNote, WrappedAlbum, WrappedArtist, WrappedGenre, WrappedSong, WrappedState,
+    SongSortDir, WrappedAlbum, WrappedArtist, WrappedGenre, WrappedSong, WrappedState,
 };
 use crate::theme::{self, Theme};
 use crate::widgets;
@@ -1922,32 +1922,6 @@ fn artist_grid(app: &mut App, ui: &mut Ui, th: &Theme, artists: &[Artist]) {
     ui.add_space(h);
 }
 
-fn play_playlist_by_id(app: &mut App, id: &str) {
-    if id.is_empty() {
-        return;
-    }
-    let Some(client) = app.client.clone() else {
-        return;
-    };
-    let pid = id.to_string();
-    let tx = app.tx.clone();
-    std::thread::spawn(move || {
-        let result = client.get_playlist(&pid).map(|pw| AlbumWithSongs {
-            album: Album {
-                id: pid.clone(),
-                name: pw.playlist.name,
-                ..Default::default()
-            },
-            songs: pw.entries,
-        });
-        let _ = tx.send(crate::state::BackendMsg::PlayAlbumLoaded {
-            id: pid,
-            result,
-            shuffle: false,
-        });
-    });
-}
-
 fn playlist_card_in(
     app: &mut App,
     ui: &mut Ui,
@@ -2013,7 +1987,7 @@ fn playlist_card_in(
         true,
     );
     if nested_play {
-        play_playlist_by_id(app, &pl.id);
+        app.play_playlist_by_id(&pl.id);
         return;
     }
     if parent.clicked() && !pl.id.is_empty() {
@@ -4941,7 +4915,7 @@ fn draw_genre_page(
 fn draw_search(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
     let state = app.search.clone();
     let q = state.query.clone();
-    let key = format!("search:{}", q);
+    let key = format!("search:{}:{}", q, state.page);
     page_scroll_core(ui, app, rect, 92.0 * sc, &key, |app, ui, origin, w| {
         let x = origin.x;
         let mut y = origin.y;
@@ -5067,9 +5041,29 @@ fn draw_search(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
             let sub = i18n::tf("Searching for \"{}\"...", &[&q]);
             return draw_page_header(ui, x, y, w, "Search", &sub, th);
         }
+        y += draw_page_header(ui, x, y, w, "Search", &q, th);
+        let res = &state.result;
+        if state.page > 0 || res.has_more {
+            let pager = Rect::from_min_size(pos2(x, y), vec2(108.0, 34.0));
+            abs_ui(ui, pager, |ui| {
+                widgets::paint_text(ui, pager, &(state.page + 1).to_string(), widgets::font(13.0), th.text, Align2::CENTER_CENTER, false);
+                for (offset, icon, page) in [
+                    (0.0, "chevron-left", state.page.checked_sub(1)),
+                    (78.0, "chevron-right", res.has_more.then_some(state.page + 1)),
+                ] {
+                    let button = Rect::from_min_size(pos2(x + offset, y + 2.0), Vec2::splat(30.0));
+                    let color = if page.is_some() { th.text_dim } else { th.faint };
+                    if widgets::icon_button(ui, &mut app.images, button, icon, 15.0, IconColor::Custom(color), th, None).clicked()
+                        && let Some(page) = page
+                    {
+                        app.search_page(page);
+                    }
+                }
+            });
+            y += pager.height();
+        }
         if !state.error.is_empty() {
-            let h = draw_page_header(ui, x, y, w, "Search", "", th);
-            y += h + 14.0;
+            y += 14.0;
             if state.error == "not connected" {
                 y += draw_empty_msg(
                     ui,
@@ -5083,16 +5077,12 @@ fn draw_search(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
                 let err = state.error.clone();
                 let retry = draw_error_banner(app, ui, th, pos2(x, y), w, &err, "Try again");
                 if retry {
-                    app.start_search(&q);
+                    app.search_page(state.page);
                 }
                 y += 66.0;
             }
             return y - origin.y;
         }
-        let subtitle = if q.is_empty() { i18n::t("Results") } else { q.as_str() };
-        let h = draw_page_header(ui, x, y, w, "Search", subtitle, th);
-        y += h;
-        let res = state.result.clone();
         if res.artists.is_empty() && res.albums.is_empty() && res.songs.is_empty() {
             y += 14.0;
             y += draw_empty_msg(ui, x, y, w, "No results found. Try a different search.", th);
@@ -5855,7 +5845,7 @@ fn playlist_detail_view(
         } else {
             w
         };
-        let use_remove = table_w < w;
+        let use_remove = table_w < w && app.connected && !app.cfg.offline_mode;
         let table_top = y;
         let table_key = format!("detail:playlist:{}", pl.id);
         let mut sorted_entries: Vec<Song>;
@@ -5901,44 +5891,13 @@ fn playlist_detail_view(
                         th,
                         None,
                     );
-                    if resp.clicked() {
-                        let clicked_id = displayed_entries
-                            .get(idx)
-                            .map(|s| s.id.clone())
-                            .unwrap_or_default();
-                        let mut original_idx = None;
-                        if let Some(detail) = app.detail.playlist.as_mut() {
-                            let oi = if clicked_id.is_empty() {
-                                (idx < detail.entries.len()).then_some(idx)
-                            } else {
-                                detail.entries.iter().position(|s| s.id == clicked_id)
-                            };
-                            if let Some(oi) = oi {
-                                if oi < detail.entries.len() {
-                                    detail.entries.remove(oi);
-                                    detail.playlist.song_count = detail.entries.len() as i32;
-                                }
-                                original_idx = Some(oi);
-                            }
-                        }
-                        if let (Some(client), Some(oi)) = (app.client.clone(), original_idx) {
-                            let pid = pl.id.clone();
-                            let tx = app.tx.clone();
-                            let rem = vec![oi as i32];
-                            std::thread::spawn(move || {
-                                let res = client.update_playlist(&pid, None, None, None, &[], &rem);
-                                let _ = tx.send(crate::state::BackendMsg::PlaylistMutation {
-                                    note: if res.is_ok() {
-                                        StatusNote::success(i18n::t("Removed from playlist."))
-                                    } else {
-                                        StatusNote::error(i18n::tf(
-                                            "Playlist error: {}",
-                                            &[&res.unwrap_err().to_string()],
-                                        ))
-                                    },
-                                    refresh: true,
-                                });
-                            });
+                    if resp.clicked() && let Some(entry) = displayed_entries.get(idx) {
+                        // Stable sorting preserves the relative order of duplicate tracks.
+                        let occurrence = displayed_entries[..idx].iter().filter(|s| s.id == entry.id).count();
+                        if let Some((pos, _)) = pw.entries.iter().enumerate()
+                            .filter(|(_, s)| s.id == entry.id).nth(occurrence)
+                        {
+                            app.remove_playlist_entry(&pl.id, pos, &entry.id);
                         }
                     }
                 }
@@ -5979,7 +5938,7 @@ fn draw_detail(
         }
         let mut offset = 0.0;
         if !state.error.is_empty() {
-            let missing = state.album.is_none() && state.artist.is_none();
+            let missing = state.album.is_none() && state.artist.is_none() && state.playlist.is_none();
             if missing {
                 offset = draw_page_header(ui, x, y, w, header_title, "", th) + 16.0;
             }

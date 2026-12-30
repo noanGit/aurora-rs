@@ -252,7 +252,7 @@ fn suggestion_field_score(lower: &str, needle: &str) -> i32 {
 /// the item's own name or one of its related fields (artist, album). That is
 /// how "artist + track" and "artist + album" queries find the same results
 /// the server search returns after Enter.
-fn suggestion_match_score(primary: &str, extras: &[&str], query: &str) -> i32 {
+pub(crate) fn suggestion_match_score(primary: &str, extras: &[&str], query: &str) -> i32 {
     let primary_lower = primary.trim().to_lowercase();
     if primary_lower.is_empty() || query.is_empty() {
         return 0;

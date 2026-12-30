@@ -1,4 +1,8 @@
 mod detail;
+mod home;
+mod playlist_cache;
+mod playlists;
+mod search;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use std::collections::{HashMap, HashSet};
@@ -1172,10 +1176,10 @@ impl App {
         let mut app = Self {
             paths: paths.clone(), cfg, secrets: HashMap::new(), client: None, connected: false, connecting: false, connect_error: String::new(), note: String::new(), note_level: NoteLevel::Info, note_scope: NoteScope::General, logs: Vec::new(),
             route: Route::Home, section_route: "home".into(), history: vec![Route::Home], history_idx: 0,
-            detail: DetailState::default(), detail_seq: 0, home: HomeState::default(), home_seq: 0,
+            detail: DetailState::default(), detail_seq: 0, home: HomeState::default(), home_seq: 0, home_session: Arc::default(),
             library: Arc::default(), library_session: Arc::default(), library_rev: 0, ratings_rev: 0, song_view_cache: HashMap::new(), detail_tracks: None, starred: Starred2::default(),
             albums_loaded: false, songs_loaded: false, artists_loaded: false, favorites_loaded: false, favorites_refresh_at: None, favorites_refresh_active: None, favorites_refresh_next: 0, favorites_rev: 0, prefetch_started: false, catalog_schedule: Default::default(), prefetch_seq: 0, clearing_cache: false,
-            playlists: vec![], playlists_loaded: false, playlists_loading: false, playlists_error: String::new(),
+            playlists: vec![], playlists_loaded: false, playlists_loading: false, playlists_error: String::new(), playlist_session: Arc::default(), playlists_seq: 0,
             search: SearchState::default(), search_seq: 0,
             fav_overrides: HashMap::new(), album_fav_overrides: HashMap::new(), artist_fav_overrides: HashMap::new(), starred_song_ids: HashSet::new(), starred_album_ids: HashSet::new(), starred_artist_ids: HashSet::new(), ratings: HashMap::new(),
             queue: vec![], queue_original: None, queue_pos: 0, shuffle: false, repeat: "off".into(), current_song: None, playing: false, track_loaded: false, playback_fail_streak: 0,
@@ -1390,6 +1394,8 @@ impl App {
         self.albums_loaded = false; self.songs_loaded = false; self.artists_loaded = false; self.favorites_loaded = false;
         self.cancel_favorites_refresh();
         self.home = HomeState::default();
+        self.home_session = Arc::default();
+        self.playlist_session = Arc::default();
         self.playlists.clear(); self.playlists_loaded = false; self.playlists_loading = false; self.playlists_error.clear();
         self.detail = DetailState::default();
         self.search = SearchState::default();
@@ -1431,6 +1437,8 @@ impl App {
     fn start_connect_attempt(&mut self, server: Server) {
         self.cancel_catalog_sync();
         self.connect_generation = self.connect_generation.wrapping_add(1);
+        self.home_session = Arc::default();
+        self.playlist_session = Arc::default();
         let generation = self.connect_generation;
         let was_connected = self.connected;
         let client = Arc::new(self.make_client(&server));
@@ -1455,6 +1463,19 @@ impl App {
         self.detail.loading = false;
         self.cancel_favorites_refresh();
         self.set_note(String::new());
+        if !self.clearing_cache && !self.songs_loaded {
+            let key = library_cache_key(&server);
+            let path = self.library_cache_path_for_key(&key);
+            let seq = self.prefetch_seq;
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                if let Some(library) = Library::cached(&path, &key) {
+                    let _ = tx.send(BackendMsg::LibraryPage {
+                        seq, generation, library, changed: false, complete: true,
+                    });
+                }
+            });
+        }
         let tx = self.tx.clone();
         let sid = server.id.clone();
         std::thread::spawn(move || {
@@ -1476,6 +1497,7 @@ impl App {
         self.load_radar_store();
         self.resume_waiting_downloads();
         self.load_home();
+        if self.cfg.offline_mode { self.load_playlists(); }
         self.start_prefetch();
         self.maybe_auto_refresh_radar();
     }
@@ -1664,59 +1686,8 @@ impl App {
             client.clear_api_cache();
         }
         self.set_note_info_scoped(i18n::t("Refreshing server..."), NoteScope::Servers);
-        self.load_home();
+        self.load_home_impl(true);
         self.start_prefetch();
-    }
-
-    pub fn load_home(&mut self) {
-        self.load_home_impl(false);
-    }
-
-    fn load_home_impl(&mut self, fresh: bool) {
-        let Some(client) = self.client.clone() else {
-            if self.offline_browsing || self.cfg.offline_mode {
-                self.home.loading = false;
-                if !self.home.loaded || self.home.error.is_empty() {
-                    self.home.loaded = true;
-                    self.home.error = i18n::t("Aura can't reach your server right now.").to_string();
-                }
-            }
-            return;
-        };
-        self.home_seq += 1;
-        let seq = self.home_seq;
-        let generation = self.connect_generation;
-        self.home.loading = true; self.home.error.clear();
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let albums = |kind, size| if fresh {
-                client.get_album_list2_fresh(kind, size, 0)
-            } else {
-                client.get_album_list2(kind, size, 0)
-            };
-            let newest = albums("newest", 12);
-            let recent = albums("recent", 8);
-            let frequent = albums("frequent", 8);
-            // Random must bypass the persistent API response cache, otherwise
-            // pressing Refresh returns the same cached list.
-            let random = client.get_album_list2_fresh("random", 12, 0);
-            let error = newest.as_ref().err().cloned();
-            let _ = tx.send(BackendMsg::HomeLoaded {
-                seq, generation, newest: newest.unwrap_or_default(), recent: recent.unwrap_or_default(), frequent: frequent.unwrap_or_default(), random: random.unwrap_or_default(), error,
-            });
-        });
-    }
-
-    pub fn load_playlists(&mut self) {
-        let Some(client) = self.client.clone() else { return; };
-        if self.playlists_loading { return; }
-        let generation = self.connect_generation;
-        self.playlists_loading = true; self.playlists_error.clear();
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let res = client.get_playlists();
-            let _ = tx.send(BackendMsg::PlaylistsLoaded { generation, result: res });
-        });
     }
 
     fn library_cache_path_for_key(&self, key: &str) -> PathBuf {
@@ -1754,6 +1725,7 @@ impl App {
         match self.catalog_schedule.due(Instant::now()) {
             Err(wait) => ctx.request_repaint_after(wait),
             Ok(full) => {
+                self.load_playlists();
                 self.start_catalog_sync(full, false);
                 ctx.request_repaint_after(Duration::from_millis(250));
             }
@@ -1795,25 +1767,6 @@ impl App {
             self.cfg.search_history.clear();
             self.persist_config();
         }
-    }
-
-    pub fn start_search(&mut self, query: &str) {
-        let q = query.trim().to_string();
-        self.ui.search_query = q.clone();
-        self.search.query = q.clone();
-        self.select_route(Route::Search);
-        self.search_seq += 1;
-        let seq = self.search_seq;
-        if q.is_empty() { self.search.result = SearchResult3::default(); self.search.loading = false; self.search.loaded = false; return; }
-        self.record_search_history(&q);
-        let Some(client) = self.client.clone() else { self.search.error = i18n::t("not connected").into(); return; };
-        let generation = self.connect_generation;
-        self.search.loading = true; self.search.loaded = false; self.search.error.clear();
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let res = client.search3(&q, 10, 20, 50);
-            let _ = tx.send(BackendMsg::SearchDone { seq, generation, query: q, result: res });
-        });
     }
 
     pub fn open_album(&mut self, album: Album) {
@@ -1979,11 +1932,6 @@ impl App {
     pub fn go_forward(&mut self) { self.go_history(1); }
     pub fn can_go_back(&self) -> bool { self.history_idx > 0 }
     pub fn can_go_forward(&self) -> bool { self.history_idx + 1 < self.history.len() }
-    pub fn play_album_shuffle(&mut self, id: &str) {
-        let Some(client) = self.client.clone() else { return; };
-        let id = id.to_string(); let tx = self.tx.clone();
-        std::thread::spawn(move || { let res = client.get_album(&id); let _ = tx.send(BackendMsg::PlayAlbumLoaded { id, result: res, shuffle: true }); });
-    }
     pub fn open_settings(&mut self) { self.select_route(Route::Settings); }
     pub fn close_now_playing(&mut self) { self.ui.now_playing_open = false; }
     pub fn toggle_now_playing(&mut self) {
@@ -2098,20 +2046,7 @@ impl App {
         }
         self.play_current();
     }
-    pub fn play_album_id(&mut self, id: &str) {
-        let Some(client) = self.client.clone() else { return; };
-        let id = id.to_string();
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let res = client.get_album(&id);
-            let _ = tx.send(BackendMsg::PlayAlbumLoaded { id, result: res, shuffle: false });
-        });
-    }
-    pub fn play_album(&mut self, album: &Album) {
-        // If songs are already in library, filter them for instant playback.
-        let songs = self.library.album_songs(&album.id);
-        if !songs.is_empty() { self.play_list(&songs, 0, false); } else { self.play_album_id(&album.id); }
-    }
+    pub fn play_album(&mut self, album: &Album) { self.play_album_id(&album.id); }
     pub fn play_artist(&mut self, artist: &Artist) {
         let songs = self.library.artist_songs(artist);
         if !songs.is_empty() { self.play_list(&songs, 0, false); return; }
@@ -2700,13 +2635,18 @@ impl App {
     }
     pub fn update_server(&mut self, id: &str, friendly: &str, url: &str, user: &str, pass: Option<&str>) -> Result<(), String> {
         let active_id = self.cfg.current_server.clone();
+        let old_key = self.current_server().as_ref().map(library_cache_key);
         crate::config::update_saved_server(&mut self.cfg, &mut self.secrets, id, friendly, url, user, pass)?;
         self.persist_config();
         if self.cfg.current_server == id || active_id == id {
             if let Some(client) = self.client.as_ref() {
                 client.clear_api_cache();
             }
-            if let Some(srv) = self.current_server() { self.start_connect(srv); }
+            if let Some(srv) = self.current_server() {
+                // A saved ID can now point at another account or endpoint.
+                if old_key != Some(library_cache_key(&srv)) { self.logout_cleanup(); }
+                self.start_connect(srv);
+            }
         }
         self.set_note_success_scoped(i18n::t("Server updated."), NoteScope::Servers);
         Ok(())
@@ -2967,6 +2907,19 @@ impl App {
         if self.clearing_cache { return; }
         self.clearing_cache = true;
         self.cancel_catalog_sync();
+        self.home_session = Arc::default();
+        self.home_seq += 1;
+        self.home = HomeState::default();
+        self.playlist_session = Arc::default();
+        self.playlists_seq += 1;
+        self.playlists_loading = false;
+        self.playlists_loaded = false;
+        self.playlists.clear();
+        self.playlists_error.clear();
+        self.detail_seq += 1;
+        self.detail = DetailState::default();
+        self.search_seq += 1;
+        self.search = SearchState::default();
         self.library = Arc::default();
         self.library_rev = self.library_rev.wrapping_add(1);
         self.song_view_cache.clear();
@@ -2996,6 +2949,8 @@ impl App {
                     if !name.starts_with("library-") { continue; }
                     if name.ends_with(".json") {
                         failed |= std::fs::remove_file(entry.path()).is_err();
+                    } else if name.ends_with(".playlists.sqlite3") {
+                        failed |= playlist_cache::clear(&entry.path()).is_err();
                     } else if name.ends_with(".sqlite3") {
                         failed |= crate::library::clear(&entry.path()).is_err();
                     }
@@ -3180,14 +3135,6 @@ impl App {
             if let Ok(a) = client.get_album(&id) { let _ = tx.send(BackendMsg::DownloadSongs { generation, songs: a.songs }); }
         });
     }
-    pub fn download_playlist(&mut self, playlist: &Playlist) {
-        let Some(client) = self.client.clone() else { return; };
-        let id = playlist.id.clone(); let tx = self.tx.clone();
-        let generation = self.connect_generation;
-        std::thread::spawn(move || {
-            if let Ok(pl) = client.get_playlist(&id) { let _ = tx.send(BackendMsg::DownloadSongs { generation, songs: pl.entries }); }
-        });
-    }
     pub fn download_pause(&mut self, id: &str) {
         if let Some(j) = self.downloads.iter_mut().find(|j| j.id == id) {
             if ui_status_to_go(&j.status) == "waiting" || ui_status_to_go(&j.status) == "downloading" {
@@ -3298,16 +3245,18 @@ impl App {
     }
 
     pub fn add_to_playlist(&mut self, playlist_id: &str, song_id: &str) {
-        let Some(client) = self.client.clone() else { return; };
+        let generation = self.connect_generation;
+        let Some(client) = self.playlist_client() else { return; };
         let pid = playlist_id.to_string(); let sid = song_id.to_string(); let tx = self.tx.clone();
         std::thread::spawn(move || {
             let res = client.update_playlist(&pid, None, None, None, &[sid], &[]);
             let note = if res.is_ok() { StatusNote::success(i18n::t("Added to playlist.")) } else { StatusNote::error(i18n::tf("Playlist error: {}", &[&res.unwrap_err().to_string()])) };
-            let _ = tx.send(BackendMsg::PlaylistMutation { note, refresh: true });
+            let _ = tx.send(BackendMsg::PlaylistMutation { generation, note, id: Some(pid) });
         });
     }
     pub fn create_playlist(&mut self, name: impl Into<String>, comment: impl Into<String>, public: bool, song_id: Option<String>) {
-        let Some(client) = self.client.clone() else { return; };
+        let generation = self.connect_generation;
+        let Some(client) = self.playlist_client() else { return; };
         let comment = comment.into();
         let name = name.into().trim().to_string();
         if name.is_empty() { self.set_note_error(i18n::t("Playlist name is required.")); return; }
@@ -3321,29 +3270,31 @@ impl App {
                             let _ = client.update_playlist(&pl.id, None, Some(&comment), Some(public), &[], &[]);
                         }
                     }
-                    let _ = tx.send(BackendMsg::PlaylistMutation { note: StatusNote::success(i18n::t("Playlist created.")), refresh: true });
+                    let _ = tx.send(BackendMsg::PlaylistMutation { note: StatusNote::success(i18n::t("Playlist created.")), generation, id: None });
                 }
-                Err(e) => { let _ = tx.send(BackendMsg::PlaylistMutation { note: StatusNote::error(i18n::tf("Playlist error: {}", &[&e.to_string()])), refresh: true }); }
+                Err(e) => { let _ = tx.send(BackendMsg::PlaylistMutation { note: StatusNote::error(i18n::tf("Playlist error: {}", &[&e.to_string()])), generation, id: None }); }
             }
         });
     }
     pub fn rename_playlist(&mut self, id: &str, name: impl Into<String>, comment: impl Into<String>, public: bool) {
-        let Some(client) = self.client.clone() else { return; };
+        let generation = self.connect_generation;
+        let Some(client) = self.playlist_client() else { return; };
         let name = name.into(); let comment = comment.into();
         let id = id.to_string(); let tx = self.tx.clone();
         std::thread::spawn(move || {
             let res = client.update_playlist(&id, Some(&name), Some(&comment), Some(public), &[], &[]);
             let note = if res.is_ok() { StatusNote::success(i18n::t("Playlist updated.")) } else { StatusNote::error(i18n::tf("Playlist error: {}", &[&res.unwrap_err().to_string()])) };
-            let _ = tx.send(BackendMsg::PlaylistMutation { note, refresh: true });
+            let _ = tx.send(BackendMsg::PlaylistMutation { generation, note, id: Some(id) });
         });
     }
     pub fn delete_playlist(&mut self, id: &str) {
-        let Some(client) = self.client.clone() else { return; };
+        let generation = self.connect_generation;
+        let Some(client) = self.playlist_client() else { return; };
         let id = id.to_string(); let tx = self.tx.clone();
         std::thread::spawn(move || {
             let res = client.delete_playlist(&id);
             let note = if res.is_ok() { StatusNote::success(i18n::t("Playlist deleted.")) } else { StatusNote::error(i18n::tf("Playlist error: {}", &[&res.unwrap_err().to_string()])) };
-            let _ = tx.send(BackendMsg::PlaylistMutation { note, refresh: true });
+            let _ = tx.send(BackendMsg::PlaylistMutation { generation, note, id: Some(id) });
         });
     }
 
@@ -3978,7 +3929,7 @@ impl App {
                 }
                 BackendMsg::CacheCleared { failed } => {
                     self.clearing_cache = false;
-                    if self.connected { self.start_prefetch(); }
+                    if self.connected { self.load_home(); self.start_prefetch(); }
                     if failed {
                         self.set_note_error("Could not clear the library cache.");
                     } else {
@@ -3990,7 +3941,18 @@ impl App {
                         self.songs_loaded = complete || library.song_count() > 0;
                         self.albums_loaded = complete || library.album_count() > 0;
                         self.artists_loaded = complete || library.artist_count() > 0;
+                        let first_complete = complete && !self.library.complete();
                         self.library = library;
+                        // A partial cold scan can contain artists but not their songs yet.
+                        // Restart at page one rather than mixing local and remote offsets.
+                        if first_complete && !self.search.query.is_empty() {
+                            self.search_page(0);
+                        }
+                        if (!self.connected || self.cfg.offline_mode) && complete {
+                            self.offline_browsing = !self.connected;
+                            self.load_home();
+                            self.load_playlists();
+                        }
                         self.library_rev = self.library_rev.wrapping_add(1);
                         self.song_view_cache.clear();
                         self.detail_tracks = None;
@@ -4053,16 +4015,9 @@ impl App {
                         }
                     }
                 }
-                BackendMsg::PlaylistsLoaded { generation, result } => {
-                    if generation == self.connect_generation {
-                        self.playlists_loading = false;
-                        match result {
-                            Ok(p) => { self.playlists = p; self.playlists_loaded = true; self.playlists_error.clear(); },
-                            Err(raw) => {
-                                self.playlists_error = localize_backend_error(&raw);
-                                self.handle_background_failure(&raw);
-                            }
-                        }
+                BackendMsg::PlaylistsLoaded { generation, seq, edited, result } => {
+                    if generation == self.connect_generation && seq == self.playlists_seq {
+                        self.finish_playlists(result, edited);
                     }
                 }
                 BackendMsg::PrefetchSongsDone { seq, generation, server_key, reconciled, error, db_error } => {
@@ -4112,7 +4067,7 @@ impl App {
                     if generation == self.connect_generation && seq == self.search_seq && query == self.search.query {
                         self.search.loading = false; self.search.loaded = true;
                         match result {
-                            Ok(r) => { self.search.result = r; self.search.error.clear(); },
+                            Ok(r) => { self.search.result = Arc::new(r); self.search.error.clear(); },
                             Err(raw) => {
                                 self.search.error = localize_backend_error(&raw);
                                 self.handle_background_failure(&raw);
@@ -4128,8 +4083,13 @@ impl App {
                         self.handle_background_failure(&raw);
                     }
                 }
-                BackendMsg::PlayAlbumLoaded { result, shuffle, .. } => {
-                    if let Ok(a) = result { self.play_list(&a.songs, 0, shuffle); }
+                BackendMsg::PlayAlbumLoaded { generation, result, shuffle, .. } => {
+                    if generation == self.connect_generation {
+                        match result {
+                            Ok(a) => self.play_list(&a.songs, 0, shuffle),
+                            Err(raw) => self.set_note_error(localize_backend_error(&raw)),
+                        }
+                    }
                 }
                 BackendMsg::PlayArtistLoaded { generation, result, .. } => {
                     if generation == self.connect_generation {
@@ -4222,7 +4182,11 @@ impl App {
                         }
                     }
                 }
-                BackendMsg::PlaylistMutation { note, refresh } => { self.apply_status_note(note); if refresh { self.load_playlists(); } }
+                BackendMsg::PlaylistMutation { generation, note, id } => {
+                    if generation == self.connect_generation {
+                        self.finish_playlist_mutation(note, id);
+                    }
+                }
                 BackendMsg::FavoriteDone { generation, kind, id, starred, result } => {
                     if generation == self.connect_generation {
                         match result {

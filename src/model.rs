@@ -640,6 +640,8 @@ pub struct PlaylistWithSongs {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SearchResult3 {
+    #[serde(skip)] pub has_more: bool,
+    #[serde(skip)] pub remote: bool,
     #[serde(default, rename="artist")] pub artists: Vec<Artist>,
     #[serde(default, rename="album")] pub albums: Vec<Album>,
     #[serde(default, rename="song")] pub songs: Vec<Song>,
@@ -675,7 +677,7 @@ pub struct LyricsState {
 pub struct HomeState { pub loaded: bool, pub loading: bool, pub error: String, pub newest: Vec<Album>, pub recent: Vec<Album>, pub frequent: Vec<Album>, pub random: Vec<Album> }
 
 #[derive(Clone, Debug, Default)]
-pub struct SearchState { pub query: String, pub loading: bool, pub loaded: bool, pub error: String, pub result: SearchResult3 }
+pub struct SearchState { pub query: String, pub loading: bool, pub loaded: bool, pub error: String, pub page: usize, pub result: Arc<SearchResult3> }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DetailKind { Album, Artist, Playlist }
@@ -685,7 +687,7 @@ impl DetailKind { pub fn as_str(&self) -> &'static str { match self { Self::Albu
 pub struct DetailState {
     pub album: Option<Arc<AlbumWithSongs>>,
     pub artist: Option<Arc<ArtistWithAlbums>>,
-    pub playlist: Option<PlaylistWithSongs>,
+    pub playlist: Option<Arc<PlaylistWithSongs>>,
     pub loading: bool,
     pub error: String,
 }

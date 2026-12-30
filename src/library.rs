@@ -2,6 +2,7 @@
 //! holds counts and at most one decoded page per list, not a Vec of every song.
 mod queries;
 mod records;
+pub(crate) mod search;
 mod store;
 mod sync;
 #[cfg(test)]

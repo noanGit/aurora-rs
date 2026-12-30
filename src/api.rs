@@ -614,22 +614,29 @@ impl SubsonicClient {
     }
 
     pub fn get_playlists(&self) -> Result<Vec<Playlist>, String> {
-        let resp = self.get_json("getPlaylists", &[])?;
-        let inner = resp.get("playlists").and_then(|v| v.get("playlist"));
-        if inner.is_none()
-            && resp
-                .get("playlists")
-                .is_some_and(|v| v.is_array())
-        {
-            return parse_items(resp.get("playlists"));
+        let resp = self.get_json_fresh("getPlaylists", &[])?;
+        let envelope = &resp["playlists"];
+        // Some servers return a single object instead of an array. A missing
+        // envelope must not invalidate all saved details as an empty list.
+        if envelope["playlist"].is_object() {
+            let item: Playlist = get_key_or_default(envelope, "playlist")?;
+            if item.id.is_empty() { return Err("invalid playlist".into()); }
+            return Ok(vec![item]);
         }
-        parse_items(inner)
+        catalog_rows(envelope, "playlist", "name")
     }
 
     pub fn get_playlist(&self, id: &str) -> Result<PlaylistWithSongs, String> {
         let params = vec![("id", id.to_string())];
-        let resp = self.get_json("getPlaylist", &params)?;
-        get_key_or_default(&resp, "playlist")
+        let resp = self.get_json_fresh("getPlaylist", &params)?;
+        let playlist: PlaylistWithSongs = get_key_or_default(&resp, "playlist")?;
+        if playlist.playlist.id != id || id.is_empty()
+            || usize::try_from(playlist.playlist.song_count).ok() != Some(playlist.entries.len())
+            || playlist.entries.iter().any(|song| song.id.is_empty())
+        {
+            return Err("Incomplete playlist".into());
+        }
+        Ok(playlist)
     }
 
     pub fn can_use_local(&self) -> bool {
@@ -1195,8 +1202,6 @@ fn is_cacheable(endpoint: &str) -> bool {
             | "getAlbum"
             | "getArtists"
             | "getArtist"
-            | "getPlaylists"
-            | "getPlaylist"
             | "search3"
             | "getStarred2"
             | "getGenres"
