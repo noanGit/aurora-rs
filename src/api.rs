@@ -418,11 +418,7 @@ impl SubsonicClient {
         }
 
         let result = if retry {
-            with_retries(
-                MAX_GET_ATTEMPTS,
-                || self.send_api_request(endpoint, params),
-                std::thread::sleep,
-            )
+            self.live_get(endpoint, params)
         } else {
             self.send_api_request(endpoint, params)
         };
@@ -478,6 +474,48 @@ impl SubsonicClient {
         let value = self.get_json_inner(endpoint, params, false, false)?;
         self.invalidate_cache();
         Ok(value)
+    }
+
+    fn live_get(&self, endpoint: &str, params: &[(&str, String)]) -> Result<Value, ApiError> {
+        with_retries(
+            MAX_GET_ATTEMPTS,
+            || self.send_api_request(endpoint, params),
+            std::thread::sleep,
+        )
+    }
+
+    // A snapshot can remove local rows. Never mix cached pages into it or
+    // publish pages from a partially completed scan to the browsing cache.
+    pub fn catalog_albums(&self, kind: &str, size: i32, offset: i32) -> Result<Vec<Album>, String> {
+        let params = [
+            ("type", kind.to_string()),
+            ("size", size.to_string()),
+            ("offset", offset.to_string()),
+        ];
+        let resp = self.live_get("getAlbumList2", &params).map_err(|e| e.message)?;
+        catalog_rows(&resp["albumList2"], "album", "name")
+    }
+
+    pub fn catalog_songs(&self, size: i32, offset: i32) -> Result<Vec<Song>, String> {
+        let params = [
+            ("query", String::new()),
+            ("artistCount", "0".into()),
+            ("albumCount", "0".into()),
+            ("songCount", size.to_string()),
+            ("songOffset", offset.to_string()),
+        ];
+        let resp = self.live_get("search3", &params).map_err(|e| e.message)?;
+        catalog_rows(&resp["searchResult3"], "song", "title")
+    }
+
+    pub fn catalog_artists(&self) -> Result<Vec<Artist>, String> {
+        let resp = self.live_get("getArtists", &[]).map_err(|e| e.message)?;
+        catalog_artist_rows(&resp["artists"])
+    }
+
+    pub fn catalog_album(&self, id: &str) -> Result<AlbumWithSongs, String> {
+        let resp = self.live_get("getAlbum", &[("id", id.to_string())]).map_err(|e| e.message)?;
+        catalog_detail(&resp["album"], id)
     }
 
     pub fn ping(&self) -> Result<(), String> {
@@ -600,7 +638,7 @@ impl SubsonicClient {
 
     pub fn get_artist(&self, id: &str) -> Result<ArtistWithAlbums, String> {
         let params = vec![("id", id.to_string())];
-        let resp = self.get_json("getArtist", &params)?;
+        let resp = self.get_json_fresh("getArtist", &params)?;
         get_key_or_default(&resp, "artist")
     }
 
@@ -1248,6 +1286,71 @@ where
         Some(value) => serde_json::from_value(value.clone())
             .map_err(|e| format!("subsonic: decode {}: {}", key, e)),
     }
+}
+
+fn catalog_rows<T: DeserializeOwned>(
+    envelope: &Value,
+    key: &str,
+    label: &str,
+) -> Result<Vec<T>, String> {
+    // Subsonic may omit an empty list. A missing envelope, unexpected
+    // sibling instead of the list, or invalid row is not an end-of-page.
+    let rows = match envelope {
+        Value::Object(map) if map.is_empty() => return Ok(Vec::new()),
+        Value::Array(_) if key != "song" => envelope,
+        _ => &envelope[key],
+    };
+    let rows = rows.as_array().ok_or_else(|| format!("invalid {key} list"))?;
+    rows.iter().map(|row| {
+        for field in ["id", label] {
+            if row[field].as_str().unwrap_or_default().trim().is_empty() {
+                return Err(format!("missing {key} {field}"));
+            }
+        }
+        // Album::song_count defaults to zero for display. A missing count
+        // cannot establish that an empty search result is authoritative.
+        if key == "album" && row["songCount"].as_u64().is_none() {
+            return Err("invalid album songCount".into());
+        }
+        T::deserialize(row).map_err(|e| format!("invalid {key}: {e}"))
+    }).collect()
+}
+
+fn catalog_artist_rows(artists: &Value) -> Result<Vec<Artist>, String> {
+    let Some(index) = artists.get("index") else {
+        if artists.as_object().is_some_and(|m| m.len() == 1)
+            && artists["ignoredArticles"].is_string()
+        {
+            return Ok(Vec::new());
+        }
+        return catalog_rows(artists, "artist", "name");
+    };
+    let mut out = Vec::new();
+    for group in index.as_array().ok_or("invalid artist index")? {
+        if group.get("artist").is_none() {
+            return Err("missing artists in index".into());
+        }
+        out.extend(catalog_rows::<Artist>(group, "artist", "name")?);
+    }
+    Ok(out)
+}
+
+fn catalog_detail(value: &Value, id: &str) -> Result<AlbumWithSongs, String> {
+    let album = Album::deserialize(value).map_err(|e| format!("invalid album: {e}"))?;
+    if album.id != id || id.trim().is_empty() || album.name.trim().is_empty() {
+        return Err("invalid catalog album".into());
+    }
+    let songs = if value.get("song").is_none() && value["songCount"] == 0 {
+        Vec::new()
+    } else {
+        catalog_rows::<Song>(value, "song", "title")?
+    };
+    if (value.get("songCount").is_some() && songs.len() != album.song_count as usize)
+        || songs.iter().any(|s| !s.album_id.is_empty() && s.album_id != id)
+    {
+        return Err("inconsistent catalog tracklist".into());
+    }
+    Ok(AlbumWithSongs { album, songs })
 }
 
 fn array_values(value: Option<&Value>) -> Vec<Value> {
@@ -2484,6 +2587,38 @@ mod network_tests {
         );
         assert_eq!(calls, 1);
         assert!(sleeps.is_empty());
+    }
+
+    #[test]
+    fn catalog_pages_distinguish_empty_from_corrupt() {
+        use serde_json::json;
+        for page in [json!({}), json!({"song": []})] {
+            assert!(catalog_rows::<Song>(&page, "song", "title").unwrap().is_empty());
+        }
+        let song = json!({"id":"1", "title":"One", "playCount":42});
+        let page = json!({"song":[song]});
+        assert_eq!(catalog_rows::<Song>(&page, "song", "title").unwrap()[0].play_count, 42);
+        for page in [json!(null), json!({"songs":[]}), json!({"song":null}),
+            json!({"song":[song, {"title":"Two"}]}), json!({"song":[{"id":"2"}]})] {
+            assert!(catalog_rows::<Song>(&page, "song", "title").is_err(), "{page}");
+        }
+    }
+
+    #[test]
+    fn catalog_rejects_partial_artist_index_and_tracklist() {
+        use serde_json::json;
+        let mut artists = json!({"index":[{"artist":[{"id":"1","name":"A"}]}]});
+        assert_eq!(catalog_artist_rows(&artists).unwrap()[0].name, "A");
+        artists["index"].as_array_mut().unwrap().push(json!({"name":"B"}));
+        assert!(catalog_artist_rows(&artists).is_err());
+
+        let missing_count = json!({"album":[{"id":"a","name":"A"}]});
+        assert!(catalog_rows::<Album>(&missing_count, "album", "name").is_err());
+        let mut album = json!({"id":"a","name":"A","songCount":1,"song":[{"id":"1","title":"One"}]});
+        assert_eq!(catalog_detail(&album, "a").unwrap().songs.len(), 1);
+        assert!(catalog_detail(&album, "b").is_err());
+        album["songCount"] = json!(2);
+        assert!(catalog_detail(&album, "a").is_err());
     }
 
     #[test]
