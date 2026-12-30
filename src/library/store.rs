@@ -20,6 +20,13 @@ const TABLES: [&str; 6] = [
     "song_aliases",
 ];
 
+pub(super) struct AlbumMismatch {
+    pub id: String,
+    pub declared: i64,
+    pub actual: i64,
+    pub exists: bool,
+}
+
 pub(super) struct Store {
     path: PathBuf,
     db: Connection,
@@ -245,6 +252,95 @@ impl Store {
         )
     }
 
+    // Some servers report a stale album song count in getAlbumList2 while
+    // search3 still returns the actual available tracks. Surface what differs
+    // so the sync worker can verify those albums through getAlbum instead of
+    // rejecting the whole scan or deleting songs blindly.
+    pub fn snapshot_mismatches(&self) -> Result<Vec<AlbumMismatch>> {
+        let mut stmt = self.db.prepare_cached(
+            "SELECT a.id, a.song_count,
+                    (SELECT COUNT(*) FROM stage.songs s WHERE s.album_id = a.id), 1
+             FROM stage.albums a
+             WHERE a.song_count <> (
+                 SELECT COUNT(*) FROM stage.songs s WHERE s.album_id = a.id
+             )
+             UNION ALL
+             SELECT s.album_id, 0, COUNT(*), 0
+             FROM stage.songs s
+             WHERE s.album_id <> ''
+               AND NOT EXISTS (SELECT 1 FROM stage.albums a WHERE a.id = s.album_id)
+             GROUP BY s.album_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(AlbumMismatch {
+                id: row.get(0)?,
+                declared: row.get(1)?,
+                actual: row.get(2)?,
+                exists: row.get::<_, i64>(3)? != 0,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn replace_staged_album(&mut self, album: &Album, songs: &[Song]) -> Result<()> {
+        let mut album = album.clone();
+        album.song_count = songs.len() as i32;
+        self.write(|db| {
+            let id = album.id.as_str();
+            db.execute(
+                "DELETE FROM stage.song_aliases
+                 WHERE song_pos IN (SELECT pos FROM stage.songs WHERE album_id = ?1)",
+                [id],
+            )?;
+            db.execute(
+                "DELETE FROM stage.credits
+                 WHERE song_pos IN (SELECT pos FROM stage.songs WHERE album_id = ?1)",
+                [id],
+            )?;
+            db.execute("DELETE FROM stage.songs WHERE album_id = ?1", [id])?;
+            db.execute(
+                "DELETE FROM stage.album_credits
+                 WHERE album_pos IN (SELECT pos FROM stage.albums WHERE id = ?1)",
+                [id],
+            )?;
+            db.execute("DELETE FROM stage.albums WHERE id = ?1", [id])?;
+            insert_albums(db, std::slice::from_ref(&album), Target::Stage)?;
+            insert_songs(db, songs, Target::Stage)
+        })
+    }
+
+    /// Trust the songs already staged for this album and update its count.
+    /// If the album was missing from the list fetch, recreate it from its songs.
+    pub fn normalize_staged_album(&mut self, id: &str) -> Result<()> {
+        self.write(|db| {
+            let changed = db.execute(
+                "UPDATE stage.albums
+                 SET song_count = (SELECT COUNT(*) FROM stage.songs WHERE album_id = ?1)
+                 WHERE id = ?1",
+                [id],
+            )?;
+            if changed == 0 {
+                db.execute(
+                    "INSERT INTO stage.albums(
+                         id, name, artist, name_key, song_count, artist_id, cover_art,
+                         duration, year, release_date, original_release_date, genre,
+                         starred, created, play_count)
+                     SELECT album_id,
+                            CASE WHEN trim(album) <> '' THEN album ELSE 'Unknown Album' END,
+                            MIN(artist), lower(trim(CASE WHEN trim(album) <> '' THEN album ELSE 'Unknown Album' END)),
+                            COUNT(*), MIN(artist_id), MIN(cover_art),
+                            SUM(duration), MAX(year), '', '', MIN(genre),
+                            MIN(starred), MIN(created), 0
+                     FROM stage.songs
+                     WHERE album_id = ?1
+                     GROUP BY album_id",
+                    [id],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn commit_additions(&mut self, artists: &[Artist]) -> Result<()> {
         self.write(|db| {
             merge(db, "albums", insert_albums)?;
@@ -281,9 +377,12 @@ impl Store {
         if album.id.is_empty() {
             return Ok(false);
         }
+        // Compare identity fields only. Servers can keep reporting a stale
+        // songCount for an album whose tracks were already reconciled; treating
+        // that as a new album would refetch it on every incremental check.
         self.db
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM albums WHERE id=? AND song_count=? AND name=? AND artist=?)")?
-            .query_row(params![album.id, album.song_count, album.name, album.artist], |r| r.get(0))
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM albums WHERE id=? AND name=? AND artist=?)")?
+            .query_row(params![album.id, album.name, album.artist], |r| r.get(0))
     }
 
     pub fn page(&mut self, albums: &[Album], songs: &[Song], incremental: bool) -> Result<()> {

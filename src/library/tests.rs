@@ -680,6 +680,147 @@ fn snapshot_publishes_changes_once_and_rejects_bad_pages() {
 }
 
 #[test]
+fn snapshot_repairs_stale_album_counts_and_missing_album_rows() {
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let album = Album {
+        id: "al0".into(),
+        name: "Record".into(),
+        song_count: 3,
+        ..Default::default()
+    };
+    store.begin_snapshot().unwrap();
+    store.stage(&[album.clone()], &[song(0)]).unwrap();
+    assert!(!store.snapshot_consistent().unwrap());
+    let mismatches = store.snapshot_mismatches().unwrap();
+    assert_eq!(mismatches.len(), 1);
+    assert!(mismatches[0].exists);
+    assert_eq!((mismatches[0].declared, mismatches[0].actual), (3, 1));
+
+    let mut fixed = album.clone();
+    fixed.song_count = 1;
+    store.replace_staged_album(&fixed, &[song(0)]).unwrap();
+    assert!(store.snapshot_consistent().unwrap());
+    store.commit_snapshot(&[]).unwrap();
+    assert_eq!(store.view().unwrap().album("al0").unwrap().song_count, 1);
+
+    // A song pointing at an album omitted from the album listing keeps its
+    // track and gets a synthetic album row instead of invalidating the scan.
+    store.begin_snapshot().unwrap();
+    let orphan = Song {
+        album_id: "missing-album".into(),
+        album: "Missing Album".into(),
+        ..song(2)
+    };
+    store.stage(&[], &[orphan]).unwrap();
+    let mismatches = store.snapshot_mismatches().unwrap();
+    assert_eq!(mismatches.len(), 1);
+    assert!(!mismatches[0].exists);
+    store.normalize_staged_album("missing-album").unwrap();
+    assert!(store.snapshot_consistent().unwrap());
+}
+
+#[test]
+fn sync_repairs_stale_album_counts_from_getalbum() {
+    use crate::api::SubsonicClient;
+    use crate::model::Server;
+    use crate::state::BackendMsg;
+    use serde_json::json;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    store
+        .page(
+            &[Album {
+                id: "al0".into(),
+                name: "Record".into(),
+                song_count: 3,
+                ..Default::default()
+            }],
+            &[song(0)],
+            false,
+        )
+        .unwrap();
+    store.finish().unwrap();
+    drop(store);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = SubsonicClient::new(
+        Server {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            ..Default::default()
+        },
+        Some(fixture.root.clone()),
+    );
+    let server = std::thread::spawn(move || {
+        let pages = vec![
+            (
+                "getArtists",
+                json!({"artists":{"index":[{"artist":[{"id":"ar0","name":"Singer"}]}]}}),
+            ),
+            (
+                "getAlbumList2",
+                json!({"albumList2":{"album":[{"id":"al0","name":"Record","songCount":3}]}}),
+            ),
+            ("offset=1", json!({"albumList2":{}})),
+            (
+                "songOffset=0",
+                json!({"searchResult3":{"song":[{"id":"s0","title":"Fixed","albumId":"al0"}]}}),
+            ),
+            ("search3", json!({"searchResult3":{}})),
+            (
+                "getAlbum?",
+                json!({"album":{"id":"al0","name":"Record","songCount":3,
+                    "song":[{"id":"s0","title":"Fixed","albumId":"al0"}]}}),
+            ),
+        ];
+        for (request, mut body) in pages {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.contains(request), "expected {request}, got {line}");
+            while {
+                line.clear();
+                reader.read_line(&mut line).unwrap() > 0 && line != "\r\n"
+            } {}
+            body["status"] = json!("ok");
+            let payload = json!({"subsonic-response":body}).to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            )
+            .unwrap();
+        }
+    });
+    let (tx, rx) = mpsc::channel();
+    Prefetch {
+        client: &client,
+        tx: &tx,
+        seq: 1,
+        generation: 1,
+        active: Arc::downgrade(&fixture.session),
+    }
+    .run(&fixture.path(), "endpoint\0user".into(), true, false);
+    let msgs: Vec<_> = rx.try_iter().collect();
+    server.join().unwrap();
+    assert!(matches!(
+        msgs.as_slice(),
+        [
+            BackendMsg::LibraryPage { changed: true, .. },
+            BackendMsg::PrefetchSongsDone { error: None, reconciled: true, .. }
+        ]
+    ));
+    let view = fixture.open().view().unwrap();
+    assert_eq!(view.album("al0").unwrap().song_count, 1);
+    assert_eq!(view.song("s0").unwrap().title, "Fixed");
+}
+
+#[test]
 fn failed_snapshot_replacement_rolls_back_the_previous_catalog() {
     let fixture = Fixture::new();
     let mut store = fixture.open();
@@ -771,6 +912,11 @@ fn sync_keeps_cached_rows_until_all_live_pages_agree() {
                 pages.push(("songOffset=1", second.clone()));
             }
             pages.push(("search3", json!({"searchResult3":{}})));
+            if truncated {
+                // Repair verification cannot confirm the missing track, so
+                // the incomplete snapshot must still be rejected.
+                pages.push(("getAlbum?", json!({"album": {}})));
+            }
         }
         pages.push((
             "newest",

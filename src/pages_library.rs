@@ -11,8 +11,9 @@ use crate::i18n;
 use crate::images::{IconColor, ImageCache};
 use crate::model::*;
 use crate::state::{
-    App, MenuTarget, Mix, RadarRelease, RadarTrack, ShelfScrollState, SongSort, SongSortColumn,
-    SongSortDir, WrappedAlbum, WrappedArtist, WrappedGenre, WrappedSong, WrappedState,
+    App, MenuTarget, Mix, PlayRecord, RadarRelease, RadarTrack, ShelfScrollState, SongSort,
+    SongSortColumn, SongSortDir, WrappedAlbum, WrappedArtist, WrappedGenre, WrappedSong,
+    WrappedState,
 };
 use crate::theme::{self, Theme};
 use crate::widgets;
@@ -5596,6 +5597,28 @@ fn sort_albums_by_release_date(albums: &mut [Album]) {
     });
 }
 
+fn local_top_artist_songs(records: &[PlayRecord], tracks: &[Song]) -> Vec<Song> {
+    let mut plays: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for rec in records {
+        if !rec.song_id.is_empty() {
+            *plays.entry(rec.song_id.as_str()).or_default() += 1;
+        }
+    }
+    let mut ranked: Vec<(usize, usize, &Song)> = tracks
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, song)| {
+            plays
+                .get(song.id.as_str())
+                .copied()
+                .filter(|&count| count > 0)
+                .map(|count| (count, idx, song))
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    ranked.into_iter().take(10).map(|(_, _, song)| song.clone()).collect()
+}
+
 fn artist_detail_view(
     app: &mut App,
     ui: &mut Ui,
@@ -5684,7 +5707,37 @@ fn artist_detail_view(
     );
     y += 10.0;
     if !tracks.is_empty() {
+        let top_tracks = local_top_artist_songs(&app.history_records, tracks);
         y += draw_section_title(ui, th, x, y, "Top Songs");
+        y += 8.0;
+        if top_tracks.is_empty() {
+            y += draw_empty_msg(
+                ui,
+                x,
+                y,
+                w,
+                "No local listening history for this artist yet.",
+                th,
+            );
+        } else {
+            let top_key = format!("detail:artist:{}:top", artist.id);
+            y += song_table_block(
+                app,
+                ui,
+                th,
+                pos2(x, y),
+                w,
+                &top_tracks,
+                false,
+                false,
+                false,
+                false,
+                true,
+                &top_key,
+            );
+        }
+        y += 18.0;
+        y += draw_section_title(ui, th, x, y, "Songs");
         y += 8.0;
         let table_key = format!("detail:artist:{}", artist.id);
         y += song_table_block(
@@ -8943,44 +8996,27 @@ fn radar_list_body(
         false,
     );
     y += line_h + 10.0;
-    let specs = [
-        ActionSpec {
-            label: "Play",
-            icon: Some("play"),
-            icon_size: 15.0,
-            w: 104.0,
-            accent: true,
-            flat: false,
-            disabled: false,
-            text_size: 15.0,
-        },
-        ActionSpec {
-            label: "Shuffle",
-            icon: Some("shuffle"),
-            icon_size: 15.0,
-            w: 136.0,
-            accent: false,
-            flat: false,
-            disabled: false,
-            text_size: 15.0,
-        },
-    ];
-    let (ah, clicked) = styled_action_flow(
-        app,
-        ui,
-        th,
-        "radar:list-actions",
-        pos2(origin.x, y),
-        w,
-        38.0,
-        &specs,
-    );
+    let specs = [40.0_f32, 118.0_f32];
+    let (positions, actions_h) =
+        detail_actions_flow(origin.x, y, w, &specs);
+    let mut clicked: Option<usize> = None;
+    let actions_area = Rect::from_min_size(pos2(origin.x, y), vec2(w, actions_h));
+    abs_ui(ui, actions_area, |ui| {
+        let shuffle_rect = Rect::from_min_size(positions[0], Vec2::splat(40.0));
+        if detail_round_button(app, ui, th, shuffle_rect, "shuffle", false, "Shuffle", false) {
+            clicked = Some(0);
+        }
+        let play_rect = Rect::from_min_size(positions[1], vec2(118.0, 40.0));
+        if detail_play_pill(app, ui, th, play_rect, "Play", false) {
+            clicked = Some(1);
+        }
+    });
     if let Some(0) = clicked {
-        play_radar_previews(app, false);
-    } else if let Some(1) = clicked {
         play_radar_previews(app, true);
+    } else if let Some(1) = clicked {
+        play_radar_previews(app, false);
     }
-    y += ah + 16.0;
+    y += actions_h + 16.0;
     let list_h = radar_release_list_panel(app, ui, th, pos2(origin.x, y), w, releases);
     y += list_h;
     y - origin.y

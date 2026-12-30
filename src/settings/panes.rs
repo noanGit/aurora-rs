@@ -2542,7 +2542,7 @@ fn pane_radar(app: &mut App, ui: &mut Ui, theme: &Theme) -> bool {
                 ui,
                 theme,
                 "radar:enabled",
-                "Show Radar on Home",
+                "Enable Radar",
                 "",
                 app.cfg.radar_enabled,
                 true,
@@ -3204,7 +3204,7 @@ fn pane_developer(app: &mut App, ui: &mut Ui, theme: &Theme) -> bool {
             theme,
             "dev:beta",
             "Developer Options",
-            "Get It on the radar, Soulseek and lyrics saved to the server",
+            "",
             app.cfg.beta_features_enabled,
             false,
         ) {

@@ -76,9 +76,9 @@ impl Shelves {
         let mut error = None;
         for (kind, size, shelf) in [
             ("newest", 12, &mut self.newest),
-            ("recent", 8, &mut self.recent),
-            ("frequent", 8, &mut self.frequent),
-            ("random", 12, &mut self.random),
+            ("recent", 30, &mut self.recent),
+            ("frequent", 30, &mut self.frequent),
+            ("random", 20, &mut self.random),
         ] {
             if kind == "random" && local_random {
                 continue;
@@ -97,9 +97,9 @@ fn random_albums(library: &Library) -> Vec<Album> {
     let count = library.album_count();
     let mut rng = SplitMix64(shuffle_seed());
     let mut positions = Vec::new();
-    // Floyd's sampling algorithm: at most twelve indexed reads, even for
+    // Floyd's sampling algorithm: at most twenty indexed reads, even for
     // catalogs too large to materialize or shuffle in memory.
-    for i in count.saturating_sub(12)..count {
+    for i in count.saturating_sub(20)..count {
         let pos = rng.next() as usize % (i + 1);
         positions.push(if positions.contains(&pos) { i } else { pos });
     }

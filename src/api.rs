@@ -518,6 +518,14 @@ impl SubsonicClient {
         catalog_detail(&resp["album"], id)
     }
 
+    // Used by catalog repair when an album's reported songCount disagrees with
+    // the song listing: getAlbum's track list is still authoritative for which
+    // tracks exist, even if its count metadata is stale.
+    pub fn catalog_album_for_repair(&self, id: &str) -> Result<AlbumWithSongs, String> {
+        let resp = self.live_get("getAlbum", &[("id", id.to_string())]).map_err(|e| e.message)?;
+        catalog_detail_trusting_tracklist(&resp["album"], id)
+    }
+
     pub fn ping(&self) -> Result<(), String> {
         self.get_json("ping", &[])?;
         Ok(())
@@ -1326,6 +1334,28 @@ fn catalog_detail(value: &Value, id: &str) -> Result<AlbumWithSongs, String> {
     {
         return Err("inconsistent catalog tracklist".into());
     }
+    Ok(AlbumWithSongs { album, songs })
+}
+
+fn catalog_detail_trusting_tracklist(value: &Value, id: &str) -> Result<AlbumWithSongs, String> {
+    let mut album = Album::deserialize(value).map_err(|e| format!("invalid album: {e}"))?;
+    if album.id != id || id.trim().is_empty() || album.name.trim().is_empty() {
+        return Err("invalid catalog album".into());
+    }
+    let mut songs = if value.get("song").is_none() && value["songCount"] == 0 {
+        Vec::new()
+    } else {
+        catalog_rows::<Song>(value, "song", "title")?
+    };
+    for song in &mut songs {
+        if song.album_id.trim().is_empty() {
+            song.album_id = id.to_string();
+        }
+    }
+    if songs.iter().any(|s| s.album_id != id) {
+        return Err("inconsistent catalog tracklist".into());
+    }
+    album.song_count = songs.len() as i32;
     Ok(AlbumWithSongs { album, songs })
 }
 
@@ -2595,6 +2625,9 @@ mod network_tests {
         assert!(catalog_detail(&album, "b").is_err());
         album["songCount"] = json!(2);
         assert!(catalog_detail(&album, "a").is_err());
+        let repaired = catalog_detail_trusting_tracklist(&album, "a").unwrap();
+        assert_eq!(repaired.album.song_count, 1);
+        assert_eq!(repaired.songs.len(), 1);
     }
 
     #[test]

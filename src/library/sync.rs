@@ -136,7 +136,7 @@ impl Sync<'_> {
                     continue;
                 }
                 self.check_active()?;
-                let detail = self.client.catalog_album(&album.id)?;
+                let detail = self.client.catalog_album_for_repair(&album.id)?;
                 store.stage(&[detail.album], &detail.songs)?;
                 found = true;
                 changed = true;
@@ -196,10 +196,51 @@ impl Sync<'_> {
             }
         }
         if !store.snapshot_consistent()? {
+            self.repair_snapshot(store)?;
+            if !store.snapshot_consistent()? {
+                return Err(Failure::Server(
+                    "Incomplete library scan: album and song listings disagree".into(),
+                ));
+            }
+        }
+        Ok(store.commit_snapshot(&artists)?)
+    }
+
+    fn repair_snapshot(&self, store: &mut Store) -> Result<(), Failure> {
+        const MAX_REPAIR_FETCHES: usize = 200;
+        let mismatches = store.snapshot_mismatches()?;
+        let need_fetch = mismatches
+            .iter()
+            .filter(|m| m.exists && m.actual < m.declared)
+            .count();
+        if need_fetch > MAX_REPAIR_FETCHES {
             return Err(Failure::Server(
                 "Incomplete library scan: album and song listings disagree".into(),
             ));
         }
-        Ok(store.commit_snapshot(&artists)?)
+        for m in mismatches {
+            self.check_active()?;
+            if !m.exists || m.actual >= m.declared {
+                // No tracks are missing from the staged list; either the
+                // server's count is stale/high or the album row is absent.
+                store.normalize_staged_album(&m.id)?;
+                continue;
+            }
+            // An existing album claims more tracks than search3 returned.
+            // Verify through getAlbum so a genuinely truncated listing adds
+            // the missing songs while stale count metadata is corrected.
+            match self.client.catalog_album_for_repair(&m.id) {
+                Ok(detail) if detail.songs.len() as i64 >= m.actual => {
+                    store.replace_staged_album(&detail.album, &detail.songs)?;
+                }
+                Ok(_) => store.normalize_staged_album(&m.id)?,
+                Err(_) => {
+                    return Err(Failure::Server(
+                        "Incomplete library scan: album and song listings disagree".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 }
