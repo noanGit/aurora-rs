@@ -312,6 +312,8 @@ pub struct UiState {
     pub np_alpha: f32,
     pub np_last_time: f64,
     pub np_blur: Option<(String, Vec<egui::Color32>)>,
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub idle_memory: crate::idle_memory::IdleMemory,
     pub search_query: String,
     pub search_open: bool,
     pub suggestions: Vec<SearchSuggestion>,

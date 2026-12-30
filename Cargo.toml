@@ -22,6 +22,7 @@ rodio = { version = "0.23.0", default-features = false, features = ["playback", 
 wgpu = { version = "29.0.0", default-features = false, features = ["vulkan", "dx12", "wgsl"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 eframe = { version = "0.34.3", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
 x11rb = { version = "0.13", default-features = false, features = ["allow-unsafe-code", "dl-libxcb", "randr", "resource_manager"] }
 zbus = "5"

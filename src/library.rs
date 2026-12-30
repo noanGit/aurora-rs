@@ -277,6 +277,12 @@ impl Library {
                 seed,
             )))
         });
+        // Release startup allocations promptly, even if playback prevents idle.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            static TRIM: std::sync::Once = std::sync::Once::new();
+            TRIM.call_once(crate::idle_memory::trim);
+        }
         mixes
     }
 

@@ -564,6 +564,11 @@ impl Drop for ImageCache {
 }
 
 impl ImageCache {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     pub fn new(paths: Paths) -> Self {
         let (tx, rx) = mpsc::channel();
         let queue = JobQueue::new();

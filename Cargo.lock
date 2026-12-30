@@ -281,6 +281,7 @@ dependencies = [
  "eframe",
  "egui",
  "image",
+ "libc",
  "md5",
  "raw-window-handle",
  "reqwest",

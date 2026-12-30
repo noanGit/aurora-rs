@@ -4690,6 +4690,10 @@ impl App {
         }
         self.poll_connection(ctx);
         self.poll_catalog_sync(ctx);
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        self.ui.idle_memory.poll(ctx, self.playing || self.connecting || self.prefetch_started
+            || self.mixes_loading || self.home.loading || self.search.loading || self.detail.loading
+            || self.lyrics.loading || self.playlists_loading || (!minimized && self.images.has_pending()));
         // auto-connect once, but wait for the background startup loader so
         // secrets are available before the first ping.
         if !self.initial_connect_done && self.startup_loaded {

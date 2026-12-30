@@ -15,6 +15,8 @@ mod font_fallback;
 mod glass;
 mod i18n;
 mod i18n_data;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod idle_memory;
 mod images;
 mod library;
 mod lyrics;
