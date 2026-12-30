@@ -33,5 +33,5 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globa
 
 [profile.release]
 opt-level = 2
-lto = "thin"
+lto = "fat"
 strip = true
