@@ -311,6 +311,7 @@ pub struct UiState {
     pub now_playing_open: bool,
     pub np_alpha: f32,
     pub np_last_time: f64,
+    pub np_blur: Option<(String, Vec<egui::Color32>)>,
     pub search_query: String,
     pub search_open: bool,
     pub suggestions: Vec<SearchSuggestion>,

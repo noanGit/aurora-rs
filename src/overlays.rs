@@ -366,25 +366,12 @@ fn lyric_opacity_at(active: usize, idx: usize) -> f32 {
 // Fullscreen Now Playing overlay
 // ===========================================================================
 
-/// Returns a heavily blurred 384x384 texture of the cover (the Go
-/// `downsampleBlur(384, 20, 3)` backdrop). The texture is cached in egui temp
-/// memory and rebuilt when the cover changes.
-fn blurred_backdrop_texture(
+/// Intermediate 384x384 pixels for the final backdrop, not a second GPU texture.
+fn blurred_backdrop_pixels(
     app: &mut App,
     ctx: &egui::Context,
     cover_id: &str,
-) -> Option<egui::TextureId> {
-    if cover_id.is_empty() {
-        return None;
-    }
-    let key = Id::new(("aura_np_blur_tex", cover_id));
-    if let Some((cached_id, handle)) =
-        ctx.data(|d| d.get_temp::<(String, egui::TextureHandle)>(key))
-    {
-        if cached_id == cover_id {
-            return Some(handle.id());
-        }
-    }
+) -> Option<Vec<Color32>> {
     let mut source = None;
     // Prefer the largest cached rendition for the blurred backdrop. Current
     // covers are stored at canonical sizes 72/168/640/1024; older caches may
@@ -417,19 +404,7 @@ fn blurred_backdrop_texture(
     let (w, h) = blurred.dimensions();
     let color =
         egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], blurred.as_raw());
-    let raw_pixels: Arc<Vec<Color32>> = Arc::new(color.pixels.clone());
-    let handle = ctx.load_texture(
-        format!("aura_np_blur_{}", cover_id),
-        color,
-        egui::TextureOptions::LINEAR,
-    );
-    let tex = handle.id();
-    ctx.data_mut(|d| {
-        d.insert_temp(key, (cover_id.to_string(), handle));
-        d.insert_temp(Id::new(("aura_np_blur_raw", cover_id)), raw_pixels);
-    });
-    ctx.request_repaint();
-    Some(tex)
+    Some(color.pixels)
 }
 
 fn srgb_to_linear(v: f32) -> f32 {
@@ -449,14 +424,6 @@ fn baked_backdrop_texture(
     h: f32,
 ) -> Option<egui::TextureId> {
     if cover_id.is_empty() || w <= 1.0 || h <= 1.0 { return None; }
-    let raw_key = Id::new(("aura_np_blur_raw", cover_id));
-    let mut raw = ctx.data(|d| d.get_temp::<Arc<Vec<Color32>>>(raw_key));
-    if raw.is_none() {
-        let _ = blurred_backdrop_texture(app, ctx, cover_id);
-        raw = ctx.data(|d| d.get_temp::<Arc<Vec<Color32>>>(raw_key));
-    }
-    let raw = raw?;
-    if raw.len() < 384 * 384 { return None; }
     // Bake at full opacity; the fade alpha is applied when the texture is
     // drawn so fade steps never re-bake or reallocate the backdrop texture.
     let sig = format!("{}|{}|{}", cover_id, w.round() as i32, h.round() as i32);
@@ -464,6 +431,13 @@ fn baked_backdrop_texture(
     if let Some((cached_sig, handle)) = ctx.data(|d| d.get_temp::<(String, egui::TextureHandle)>(state_key)) {
         if cached_sig == sig { return Some(handle.id()); }
     }
+    // Only the current cover needs to survive a resize. Per-cover egui temp
+    // keys otherwise keep 576 KiB of pixels for every song until exit.
+    if !app.ui.np_blur.as_ref().is_some_and(|(id, _)| id == cover_id) {
+        let pixels = blurred_backdrop_pixels(app, ctx, cover_id)?;
+        app.ui.np_blur = Some((cover_id.to_owned(), pixels));
+    }
+    let (_, raw) = app.ui.np_blur.as_ref()?;
     const OUT_W: usize = 192;
     const OUT_H: usize = 96;
     let src = 384.0_f32;

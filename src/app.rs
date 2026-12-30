@@ -4467,6 +4467,7 @@ impl App {
         let target = if self.ui.now_playing_open { 1.0 } else { 0.0 };
         if self.ui.np_alpha < target { self.ui.np_alpha = (self.ui.np_alpha + dt / 0.28).min(1.0); }
         else if self.ui.np_alpha > target { self.ui.np_alpha = (self.ui.np_alpha - dt / 0.28).max(0.0); }
+        if self.ui.np_alpha == 0.0 { self.ui.np_blur = None; }
         if !minimized && (self.ui.np_alpha - target).abs() > 0.001 {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
