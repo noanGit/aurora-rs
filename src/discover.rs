@@ -7,9 +7,39 @@ use sha2::{Digest, Sha256};
 use crate::model::{Album, MixPreferences, Song};
 use crate::state::Mix;
 
-struct Entry<'a> {
-    song: &'a Song,
+pub struct Candidate {
+    pos: i64,
     key: Arc<str>,
+    artist: Box<str>,
+    album_id: Box<str>,
+    genre: Box<str>,
+    energy: f64,
+    play_count: i32,
+    user_rating: i32,
+    starred: bool,
+}
+
+impl Candidate {
+    pub fn new(pos: i64, song: &Song) -> Self {
+        let artist = if !song.artist_id.trim().is_empty() {
+            format!("id:{}", song.artist_id.trim().to_lowercase())
+        } else if !song.artist.trim().is_empty() {
+            format!("name:{}", song.artist.trim().to_lowercase())
+        } else {
+            String::new()
+        };
+        Self {
+            pos,
+            key: song_key(song).into(),
+            artist: artist.into(),
+            album_id: song.album_id.as_str().into(),
+            genre: song.genre.as_str().into(),
+            energy: energy_score(song),
+            play_count: song.play_count,
+            user_rating: song.user_rating,
+            starred: !song.starred.trim().is_empty(),
+        }
+    }
 }
 
 struct Ranked<'a> {
@@ -192,9 +222,9 @@ fn energy_fit(band: (f64, f64), energy: f64) -> f64 {
     1.5 * (1.0 - distance)
 }
 
-fn affinity_bonus(song: &Song) -> f64 {
+fn affinity_bonus(song: &Candidate) -> f64 {
     let mut bonus = 0.0;
-    if !song.starred.trim().is_empty() { bonus += 0.05; }
+    if song.starred { bonus += 0.05; }
     if song.user_rating > 0 { bonus += song.user_rating.min(5) as f64 * 0.006; }
     let plays = song.play_count.min(10).max(0) as f64;
     bonus += plays * 0.002;
@@ -215,17 +245,9 @@ fn sort_ranked<'a>(mut items: Vec<Ranked<'a>>, descending: bool) -> Vec<Ranked<'
     items
 }
 
-fn pick_ranked(scored: Vec<Ranked<'_>>, limit: usize, descending: bool, entries: &[Entry<'_>]) -> Vec<Song> {
-    let limit = if limit == 0 { 50 } else { limit };
-    let sorted = sort_ranked(scored, descending);
-    let mut seen = HashSet::new();
-    let mut songs = Vec::new();
-    for item in sorted.into_iter().take(limit) {
-        if seen.insert(item.key) {
-            songs.push(entries[item.idx].song.clone());
-        }
-    }
-    songs
+fn pick_ranked(scored: Vec<Ranked<'_>>, limit: usize, entries: &[Candidate], load: &impl Fn(i64) -> Option<Song>) -> Vec<Song> {
+    sort_ranked(scored, true).into_iter().take(limit)
+        .filter_map(|item| load(entries[item.idx].pos)).collect()
 }
 
 fn new_mix(id: &str, kind: &str, title: &str, subtitle: &str, category: &str, template_seed: &str, songs: Vec<Song>) -> Mix {
@@ -265,21 +287,29 @@ fn time_bucket(hour: u32) -> (&'static str, &'static str, &'static str, (f64, f6
 }
 
 pub fn generate(songs: &[Song], prefs: &MixPreferences, newest: &[Album], recent: &[Album], frequent: &[Album], seed: &str) -> Vec<Mix> {
+    let candidates = songs.iter().enumerate().map(|(i, s)| Candidate::new(i as i64, s)).collect();
+    generate_from_catalog(candidates, |pos| songs.get(pos as usize).cloned(), prefs, newest, recent, frequent, seed)
+}
+
+/// Supply candidates in catalog order and load positions from the same snapshot.
+pub fn generate_from_catalog(
+    mut candidates: Vec<Candidate>,
+    load: impl Fn(i64) -> Option<Song>,
+    prefs: &MixPreferences,
+    newest: &[Album],
+    recent: &[Album],
+    frequent: &[Album],
+    seed: &str,
+) -> Vec<Mix> {
     let seed = normalized_seed(seed);
     let newest_ids: HashSet<String> = newest.iter().map(|a| a.id.trim().to_string()).filter(|s| !s.is_empty()).collect();
     let recent_ids: HashSet<String> = recent.iter().map(|a| a.id.trim().to_string()).filter(|s| !s.is_empty()).collect();
     let frequent_ids: HashSet<String> = frequent.iter().map(|a| a.id.trim().to_string()).filter(|s| !s.is_empty()).collect();
 
-    let mut seen: HashSet<Arc<str>> = HashSet::new();
-    let mut entries: Vec<Entry> = Vec::new();
-    for s in songs {
-        // Build borrowed entries directly from the library slice; only the
-        // per-song key string is allocated once (shared cheaply across seen/entries).
-        let key: Arc<str> = song_key(s).into();
-        if !seen.insert(key.clone()) { continue; }
-        if is_excluded_genre(&s.genre, &prefs.excluded_genres) { continue; }
-        entries.push(Entry { song: s, key });
-    }
+    let mut seen = HashSet::new();
+    candidates.retain(|e| seen.insert(e.key.clone()) && !is_excluded_genre(&e.genre, &prefs.excluded_genres));
+    drop(seen);
+    let entries = candidates;
     if entries.is_empty() { return Vec::new(); }
 
     let size = if prefs.length <= 0 { 50 } else { prefs.length.clamp(25, 100) } as usize;
@@ -291,11 +321,10 @@ pub fn generate(songs: &[Song], prefs: &MixPreferences, newest: &[Album], recent
         let (key, title, subtitle, band) = time_bucket(hour);
         let mix_id = format!("time_{}", key);
         let scored: Vec<Ranked> = entries.iter().enumerate().map(|(i, e)| {
-            let energy = energy_score(e.song);
-            let score = energy_fit(band, energy) + affinity_bonus(e.song) + hash_unit(&[&seed, &mix_id, "pick", e.key.as_ref()]) * 0.35;
+            let score = energy_fit(band, e.energy) + affinity_bonus(e) + hash_unit(&[&seed, &mix_id, "pick", e.key.as_ref()]) * 0.35;
             Ranked { idx: i, score, hash: hash_unit(&[&seed, &mix_id, "tie", e.key.as_ref()]), key: e.key.as_ref() }
         }).collect();
-        let songs = pick_ranked(scored, size, true, &entries);
+        let songs = pick_ranked(scored, size, &entries, &load);
         if !songs.is_empty() {
             mixes.push(new_mix(&mix_id, "time", title, subtitle, "Time of Day", key, songs));
         }
@@ -312,12 +341,12 @@ pub fn generate(songs: &[Song], prefs: &MixPreferences, newest: &[Album], recent
             if !enabled { continue; }
             let mix_id = format!("mood_{}", raw);
             let scored: Vec<Ranked> = entries.iter().enumerate().map(|(i, e)| {
-                let mut score = energy_fit(band, energy_score(e.song)) + affinity_bonus(e.song);
-                if mood_genre_match(&e.song.genre, genres) { score += 0.45; }
+                let mut score = energy_fit(band, e.energy) + affinity_bonus(e);
+                if mood_genre_match(&e.genre, genres) { score += 0.45; }
                 score += hash_unit(&[&seed, &mix_id, "pick", e.key.as_ref()]) * 0.35;
                 Ranked { idx: i, score, hash: hash_unit(&[&seed, &mix_id, "tie", e.key.as_ref()]), key: e.key.as_ref() }
             }).collect();
-            let songs = pick_ranked(scored, size, true, &entries);
+            let songs = pick_ranked(scored, size, &entries, &load);
             if !songs.is_empty() {
                 mixes.push(new_mix(&mix_id, "mood", title, subtitle, "Mood", raw, songs));
             }
@@ -328,19 +357,19 @@ pub fn generate(songs: &[Song], prefs: &MixPreferences, newest: &[Album], recent
         struct Stat { spellings: HashMap<String, i32>, count: i32, plays: i32, display: String }
         let mut stats: HashMap<String, Stat> = HashMap::new();
         for e in &entries {
-            for token in normalize_genres(&e.song.genre) {
+            for token in normalize_genres(&e.genre) {
                 let key = token.to_lowercase();
                 let st = stats.entry(key).or_insert_with(|| Stat { spellings: HashMap::new(), count: 0, plays: 0, display: String::new() });
                 *st.spellings.entry(token.to_string()).or_insert(0) += 1;
                 st.count += 1;
-                st.plays += e.song.play_count;
+                st.plays += e.play_count;
             }
         }
         for st in stats.values_mut() {
             let mut best = String::new();
             let mut best_count = -1;
             for (spelling, count) in &st.spellings {
-                if *count > best_count || (*count == best_count && spelling.to_lowercase() < best.to_lowercase()) {
+                if *count > best_count || (*count == best_count && spelling < &best) {
                     best = spelling.clone();
                     best_count = *count;
                 }
@@ -368,11 +397,11 @@ pub fn generate(songs: &[Song], prefs: &MixPreferences, newest: &[Album], recent
         }
         for (_key, display) in targets {
             let mix_id = format!("genre_{}", genre_slug(&display));
-            let scored: Vec<Ranked> = entries.iter().enumerate().filter(|(_, e)| song_matches_genre(&e.song.genre, &display)).map(|(i, e)| {
+            let scored: Vec<Ranked> = entries.iter().enumerate().filter(|(_, e)| song_matches_genre(&e.genre, &display)).map(|(i, e)| {
                 let score = hash_unit(&[&seed, &mix_id, "pick", e.key.as_ref()]);
                 Ranked { idx: i, score, hash: hash_unit(&[&seed, &mix_id, "tie", e.key.as_ref()]), key: e.key.as_ref() }
             }).collect();
-            let songs = pick_ranked(scored, size, true, &entries);
+            let songs = pick_ranked(scored, size, &entries, &load);
             if !songs.is_empty() {
                 let subtitle = format!("Your {} favorites", display.to_lowercase());
                 mixes.push(new_mix(&mix_id, "genre", &format!("{} Mix", display), &subtitle, "Genre", &display, songs));
@@ -384,33 +413,29 @@ pub fn generate(songs: &[Song], prefs: &MixPreferences, newest: &[Album], recent
         let mix_id = "discovery";
         let mut unheard = 0;
         let scored: Vec<Ranked> = entries.iter().enumerate().map(|(i, e)| {
-            let song = e.song;
-            if song.play_count == 0 { unheard += 1; }
-            let mut base = song.play_count as f64 * 30.0;
-            if !song.starred.trim().is_empty() { base += 40.0; }
-            if song.user_rating > 0 { base += song.user_rating as f64 * 3.0; }
-            if (!song.album_id.is_empty()) && (newest_ids.contains(&song.album_id) || recent_ids.contains(&song.album_id)) { base -= 8.0; }
+            if e.play_count == 0 { unheard += 1; }
+            let mut base = e.play_count as f64 * 30.0;
+            if e.starred { base += 40.0; }
+            if e.user_rating > 0 { base += e.user_rating as f64 * 3.0; }
+            if newest_ids.contains(e.album_id.as_ref()) || recent_ids.contains(e.album_id.as_ref()) { base -= 8.0; }
             let score = base + hash_unit(&[&seed, mix_id, "pick", e.key.as_ref()]) * 8.0;
             Ranked { idx: i, score, hash: hash_unit(&[&seed, mix_id, "tie", e.key.as_ref()]), key: e.key.as_ref() }
         }).collect();
         let ranked = sort_ranked(scored, false);
         let mut selected = Vec::new();
-        let mut artist_counts: HashMap<String, i32> = HashMap::new();
+        let mut artist_counts: HashMap<&str, i32> = HashMap::new();
         for item in ranked {
             if selected.len() >= size { break; }
-            let song = entries[item.idx].song;
-            let artist = if !song.artist_id.trim().is_empty() {
-                format!("id:{}", song.artist_id.trim().to_lowercase())
-            } else if !song.artist.trim().is_empty() {
-                format!("name:{}", song.artist.trim().to_lowercase())
-            } else {
-                format!("song:{}", item.key)
-            };
-            let c = artist_counts.entry(artist).or_insert(0);
-            if *c >= 2 { continue; }
-            *c += 1;
-            selected.push(song.clone());
+            let candidate = &entries[item.idx];
+            // Unknown artists are unique per song; entries are already deduplicated.
+            if !candidate.artist.is_empty() {
+                let c = artist_counts.entry(&candidate.artist).or_insert(0);
+                if *c >= 2 { continue; }
+                *c += 1;
+            }
+            selected.push(candidate.pos);
         }
+        let selected: Vec<Song> = selected.into_iter().filter_map(&load).collect();
         if !selected.is_empty() {
             let subtitle = if unheard == 0 { "Songs you know less well" } else { "Fresh songs you haven't played yet" };
             mixes.push(new_mix(mix_id, "discovery", "New Discoveries", subtitle, "Discovery", "discovery", selected));
@@ -421,15 +446,14 @@ pub fn generate(songs: &[Song], prefs: &MixPreferences, newest: &[Album], recent
     {
         let mix_id = "retrospective";
         let scored: Vec<Ranked> = entries.iter().enumerate().map(|(i, e)| {
-            let song = e.song;
-            let mut base = song.play_count as f64 * 12.0;
-            if !song.starred.trim().is_empty() { base += 35.0; }
-            if song.user_rating > 0 { base += song.user_rating as f64 * 5.0; }
-            if !song.album_id.is_empty() && frequent_ids.contains(&song.album_id) { base += 6.0; }
+            let mut base = e.play_count as f64 * 12.0;
+            if e.starred { base += 35.0; }
+            if e.user_rating > 0 { base += e.user_rating as f64 * 5.0; }
+            if frequent_ids.contains(e.album_id.as_ref()) { base += 6.0; }
             let score = base + hash_unit(&[&seed, mix_id, "pick", e.key.as_ref()]) * 3.0;
             Ranked { idx: i, score, hash: hash_unit(&[&seed, mix_id, "tie", e.key.as_ref()]), key: e.key.as_ref() }
         }).collect();
-        let songs = pick_ranked(scored, size, true, &entries);
+        let songs = pick_ranked(scored, size, &entries, &load);
         if !songs.is_empty() {
             mixes.push(new_mix(mix_id, "retrospective", "Retrospective Mix", "Your most played and favorite songs", "Retrospective", "retrospective", songs));
         }
