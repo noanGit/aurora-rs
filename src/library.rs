@@ -265,9 +265,9 @@ impl Library {
         recent: &[Album],
         frequent: &[Album],
         seed: &str,
-    ) -> Vec<crate::state::Mix> {
+    ) -> Option<Vec<crate::state::Mix>> {
         let mixes = self.background_read(|db| {
-            Ok(crate::discover::generate_from_catalog(
+            Ok(Some(crate::discover::generate_from_catalog(
                 Self::mix_candidates(db)?,
                 |pos| Self::song_at(db, pos),
                 prefs,
@@ -275,7 +275,7 @@ impl Library {
                 recent,
                 frequent,
                 seed,
-            ))
+            )))
         });
         mixes
     }

@@ -1183,7 +1183,7 @@ impl App {
             search: SearchState::default(), search_seq: 0,
             fav_overrides: HashMap::new(), album_fav_overrides: HashMap::new(), artist_fav_overrides: HashMap::new(), starred_song_ids: HashSet::new(), starred_album_ids: HashSet::new(), starred_artist_ids: HashSet::new(), ratings: HashMap::new(),
             queue: vec![], queue_original: None, queue_pos: 0, shuffle: false, repeat: "off".into(), current_song: None, playing: false, track_loaded: false, playback_fail_streak: 0,
-            position_ms: 0, duration_ms: 0, pitch_semitones: 0, pitch_algorithm, lyrics: LyricsState::default(), lyrics_loading_seq: 0, downloads: vec![], download_raw: HashMap::new(), download_cancel: HashMap::new(), mixes: vec![], mixes_ready: false, mixes_loading: false, mixes_nonce: 0, mixes_job_seq: 0, share_links_cache: HashMap::new(), share_links_loading: HashSet::new(), pending_copy_share_key: None,
+            position_ms: 0, duration_ms: 0, pitch_semitones: 0, pitch_algorithm, lyrics: LyricsState::default(), lyrics_loading_seq: 0, downloads: vec![], download_raw: HashMap::new(), download_cancel: HashMap::new(), mixes: vec![], mixes_ready: false, mixes_loading: false, mixes_nonce: 0, mixes_session: Arc::default(), share_links_cache: HashMap::new(), share_links_loading: HashSet::new(), pending_copy_share_key: None,
             wrapped: WrappedState::default(), radar_releases: vec![], radar_loaded: false, radar_loading: false, radar_auto_requested: false, radar_error: String::new(), radar_refresh_seq: 0, radar_refresh_cancel: None, radar_in_library: HashSet::new(), radar_hidden: HashSet::new(), radar_unfollowed: Vec::new(), lyrics_server_testing: false, lyrics_server_test_seq: 0, lyrics_server_check_ok: false, lyrics_server_check_error: String::new(), lastfm_ping_seq: 0, gemini_ping_seq: 0, radar_track_lists: HashMap::new(), radar_track_loading: HashSet::new(), radar_track_errors: HashMap::new(), radar_store_seq: 0, startup_loaded: false, history_records: vec![], play_history_path: paths.data_dir.join("play-history.json"),
             images, audio, ui, tx, rx, connect_started: false, initial_connect_done: false,
             connect_generation: 0, connect_attempt: 0, reconnect_at: None, connect_started_at: None,
@@ -1228,6 +1228,8 @@ impl App {
         let wrapped_year = app.ui.wrapped_ref_year;
         let wrapped_month = app.ui.wrapped_ref_month;
         let startup_paths = app.paths.clone();
+        let mix_path = app.mix_cache_path();
+        let mix_prefs = app.cfg.mix_preferences.clone();
         let startup_tx = app.tx.clone();
         let _ = std::thread::Builder::new()
             .name("aurora-startup".into())
@@ -1237,7 +1239,9 @@ impl App {
                 let (downloads, download_raw) = load_downloads_state(&startup_paths);
                 let radar = load_radar_store_data(&radar_path);
                 let wrapped = App::compute_wrapped(&history_records, &wrapped_kind, wrapped_year, wrapped_month);
+                let mixes = mix_path.and_then(|path| home::read_mixes(&path, &mix_prefs)).unwrap_or_default();
                 let _ = startup_tx.send(BackendMsg::StartupData {
+                    mixes,
                     secrets,
                     history_records,
                     downloads,
@@ -1401,7 +1405,7 @@ impl App {
         self.search = SearchState::default();
         self.mixes.clear(); self.mixes_ready = false; self.mixes_loading = false;
         self.mixes_nonce = self.mixes_nonce.wrapping_add(1);
-        self.mixes_job_seq = self.mixes_job_seq.wrapping_add(1);
+        self.mixes_session = Arc::default();
         self.radar_auto_requested = false;
         self.radar_hidden.clear(); self.radar_unfollowed.clear();
         self.radar_store_seq = self.radar_store_seq.wrapping_add(1);
@@ -2924,7 +2928,9 @@ impl App {
         self.library_rev = self.library_rev.wrapping_add(1);
         self.song_view_cache.clear();
         self.detail_tracks = None;
-        self.mixes_job_seq = self.mixes_job_seq.wrapping_add(1);
+        self.mixes_session = Arc::default();
+        self.mixes.clear();
+        self.mixes_ready = false;
         self.mixes_loading = false;
         self.audio.clear_cache();
         self.images.clear_cover_memory();
@@ -3635,20 +3641,19 @@ impl App {
         self.mixes_nonce = self.mixes_nonce.wrapping_add(1);
         self.mixes_ready = false;
         self.mixes_loading = false;
-        self.mixes.clear();
-        // Cancels any older in-flight result before requesting a fresh one.
+        self.mixes_session = Arc::default();
         self.generate_mixes();
     }
     pub fn generate_mixes(&mut self) {
-        if self.mixes_ready || self.mixes_loading || !self.songs_loaded || self.library.song_count() == 0 { return; }
+        if self.mixes_ready || self.mixes_loading || !self.songs_loaded || (!self.library.complete() && self.library.song_count() == 0) { return; }
         let snapshot = Arc::clone(&self.library);
         let mut seed = self.current_server().map(|s| if s.id.is_empty() { s.url.clone() } else { s.id.clone() }).unwrap_or_else(|| "aura".into());
         if self.mixes_nonce > 0 {
             seed = format!("{}:{}", seed, self.mixes_nonce);
         }
-        self.mixes_job_seq = self.mixes_job_seq.wrapping_add(1);
-        let seq = self.mixes_job_seq;
-        let nonce = self.mixes_nonce;
+        self.mixes_session = Arc::default();
+        let active = Arc::downgrade(&self.mixes_session);
+        let path = self.mix_cache_path();
         let prefs = self.cfg.mix_preferences.clone();
         let newest = self.home.newest.clone();
         let recent = self.home.recent.clone();
@@ -3659,7 +3664,10 @@ impl App {
             .name("aurora-mixes".into())
             .spawn(move || {
                 let mixes = snapshot.generate_mixes(&prefs, &newest, &recent, &frequent, &seed);
-                let _ = tx.send(BackendMsg::MixesGenerated { seq, nonce, mixes });
+                if snapshot.complete() && let (Some(path), Some(items)) = (path, &mixes) {
+                    let _ = home::save_mixes(&path, &prefs, items, &active);
+                }
+                let _ = tx.send(BackendMsg::MixesGenerated { active, mixes });
             });
         if spawned.is_err() {
             self.mixes_loading = false;
@@ -3912,7 +3920,10 @@ impl App {
         let had_msgs = !msgs.is_empty();
         for msg in msgs {
             match msg {
-                BackendMsg::StartupData { secrets, history_records, downloads, download_raw, wrapped, radar } => {
+                BackendMsg::StartupData { secrets, history_records, downloads, download_raw, wrapped, radar, mixes } => {
+                    // Restore before auto-connect can publish the first Home shelves.
+                    // Leave mixes_ready false so the catalog still triggers regeneration.
+                    if self.connect_generation == 0 && !self.clearing_cache { self.mixes = mixes; }
                     self.secrets = secrets;
                     self.history_records = history_records;
                     self.downloads = downloads;
@@ -3963,7 +3974,7 @@ impl App {
                         };
                         if superseded { self.detail_seq = self.detail_seq.wrapping_add(1); }
                         if changed {
-                            self.mixes_job_seq = self.mixes_job_seq.wrapping_add(1);
+                            self.mixes_session = Arc::default();
                             self.mixes_ready = false;
                             self.mixes_loading = false;
                             if self.library.song_count() == 0 { self.mixes.clear(); }
@@ -4037,11 +4048,13 @@ impl App {
                         if let Some(err) = db_error { self.set_note_error(format!("Library database: {err}")); }
                     }
                 }
-                BackendMsg::MixesGenerated { seq, nonce, mixes } => {
-                    if seq == self.mixes_job_seq && nonce == self.mixes_nonce {
-                        self.mixes = mixes;
-                        self.mixes_ready = true;
+                BackendMsg::MixesGenerated { active, mixes } => {
+                    if active.upgrade().is_some() {
                         self.mixes_loading = false;
+                        if let Some(mixes) = mixes {
+                            self.mixes = mixes;
+                            self.mixes_ready = true;
+                        }
                     }
                 }
                 BackendMsg::ShareLinksLoaded { key, links } => {
@@ -4687,6 +4700,7 @@ impl App {
                         self.persist_config();
                     }
                     self.start_connect(server);
+                    self.warm_mix_covers(ctx);
                 }
             }
         }

@@ -6654,16 +6654,44 @@ fn mix_art(app: &mut App, ui: &mut Ui, th: &Theme, rect: Rect, mix: &Mix, radius
     let bot = theme::lerp_color(c2, th.base, 0.56);
     theme::gradient_rrect(&painter, rect, radius, top, bot);
     let title = mix_display_title(mix);
-    let arts: Vec<&str> = mix
+    let mut arts: Vec<&str> = mix
         .cover_ids
         .iter()
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
+        .take(4)
         .collect();
+    let cell = (rect.width().min(rect.height()) / 2.0).floor().max(1.0);
+    // Remember IDs only: ImageCache owns texture lifetimes and can evict them.
+    let previous;
+    if let Some(client) = &app.client {
+        let server = client.server();
+        // The single time-of-day slot changes mix ID as the day progresses.
+        let slot = (mix.kind != "time").then_some(&mix.id);
+        let id = egui::Id::new(("mix_art_ids", &server.id, &server.url, &server.local_url, &server.username, slot));
+        previous = ui.data(|data| data.get_temp::<Arc<[String]>>(id));
+        if previous.as_deref().is_none_or(|old| old != arts.as_slice()) {
+            let target = if arts.len() >= 2 {
+                Rect::from_min_size(rect.min, Vec2::splat(cell))
+            } else {
+                rect
+            };
+            let width = widgets::snap_cover_rect(ui.ctx(), target).width();
+            // Queue every cell, even when the first one isn't ready yet.
+            let mut ready = true;
+            for cover in &arts {
+                ready &= app.images.cover(ui.ctx(), cover, width).is_some();
+            }
+            if ready {
+                let ids: Arc<[String]> = arts.iter().map(|id| (*id).to_owned()).collect();
+                ui.data_mut(|data| data.insert_temp(id, ids));
+            } else if let Some(old) = previous.as_ref().filter(|ids| !ids.is_empty()) {
+                arts = old.iter().map(String::as_str).collect();
+            }
+        }
+    }
     if arts.len() >= 2 {
-        let size = rect.width().min(rect.height());
         let gap = 0.0f32;
-        let cell = (size / 2.0).floor().max(1.0);
         let palette = [c0, c1, c2];
         for i in 0..4usize {
             let col = (i % 2) as f32;
@@ -7258,7 +7286,7 @@ fn mix_detail_view(app: &mut App, ui: &mut Ui, th: &Theme, origin: Pos2, w: f32,
 fn draw_made(app: &mut App, ui: &mut Ui, rect: Rect, th: &Theme, sc: f32) {
     let snap = made_snapshot(ui.ctx(), app);
     let mixes = &snap.mixes;
-    let mixes_ready = app.mixes_ready;
+    let mixes_ready = app.mixes_ready || !mixes.is_empty();
     let mixes_loading = app.mixes_loading;
     let songs_loaded = app.songs_loaded;
     let selected_nonempty = !app.ui.selected_mix_id.is_empty();

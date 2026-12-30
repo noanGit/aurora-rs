@@ -624,7 +624,9 @@ fn browse_catalog() {
     );
     // Exercise the post-sync worker with the catalog and its decoded page
     // still live.
-    let mixes = view.generate_mixes(&Default::default(), &[], &[], &[], "benchmark");
+    let mixes = view
+        .generate_mixes(&Default::default(), &[], &[], &[], "benchmark")
+        .unwrap();
     assert!(!mixes.is_empty());
     assert!(
         mixes

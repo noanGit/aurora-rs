@@ -12,30 +12,49 @@ struct Shelves {
     random: Vec<Album>,
 }
 
+// Publish only while the matching Home refresh or mix job is current.
+fn save_snapshot(
+    path: &Path,
+    snapshot: &impl serde::Serialize,
+    active: &Weak<()>,
+) -> std::io::Result<()> {
+    // Serialize the session check and publication, not the HTTP requests.
+    static WRITER: Mutex<()> = Mutex::new(());
+    let bytes = serde_json::to_vec(snapshot)?;
+    let _guard = WRITER.lock().unwrap();
+    if active.upgrade().is_none() {
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension(format!("{}.tmp", make_id()));
+    let result = std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
+}
+
+pub(super) fn save_mixes(
+    path: &Path,
+    prefs: &MixPreferences,
+    mixes: &[Mix],
+    active: &Weak<()>,
+) -> std::io::Result<()> {
+    save_snapshot(path, &(prefs, mixes), active)
+}
+
+pub(super) fn read_mixes(path: &Path, prefs: &MixPreferences) -> Option<Vec<Mix>> {
+    let (saved, mixes): (MixPreferences, Vec<Mix>) =
+        serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    (saved == *prefs).then_some(mixes)
+}
+
 impl Shelves {
     fn read(path: &Path) -> Option<Self> {
         serde_json::from_slice(&std::fs::read(path).ok()?).ok()
     }
-
-    fn save(&self, path: &Path, active: &Weak<()>) -> std::io::Result<()> {
-        // Serialize the session check and publication, not the HTTP requests.
-        static WRITER: Mutex<()> = Mutex::new(());
-        let bytes = serde_json::to_vec(self)?;
-        let _guard = WRITER.lock().unwrap();
-        if active.upgrade().is_none() {
-            return Ok(());
-        }
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension(format!("{}.tmp", make_id()));
-        let result = std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, path));
-        if result.is_err() {
-            let _ = std::fs::remove_file(tmp);
-        }
-        result
-    }
-
     fn message(&self, seq: u64, generation: u64, error: Option<String>) -> BackendMsg {
         BackendMsg::HomeLoaded {
             seq,
@@ -92,6 +111,32 @@ fn random_albums(library: &Library) -> Vec<Album> {
 }
 
 impl App {
+    pub(super) fn mix_cache_path(&self) -> Option<PathBuf> {
+        let key = library_cache_key(&self.current_server()?);
+        Some(
+            self.paths
+                .cache_dir
+                .join("api")
+                .join(format!("mixes-{:x}.json", md5::compute(key.as_bytes()))),
+        )
+    }
+
+    // Start decoding the first row while the startup connection is pending.
+    pub(super) fn warm_mix_covers(&mut self, ctx: &egui::Context) {
+        let size = self.cover_size().shelf_dp();
+        let visible = (ctx.content_rect().width() / size).ceil() as usize;
+        for mix in self.mixes.iter().take(visible) {
+            let cell = if mix.cover_ids.len() > 1 {
+                (size / 2.0).floor()
+            } else {
+                size
+            };
+            for id in &mix.cover_ids {
+                self.images.cover(ctx, id, cell);
+            }
+        }
+    }
+
     pub fn load_home(&mut self) {
         self.load_home_impl(false);
     }
@@ -156,7 +201,7 @@ impl App {
                 || !shelves.frequent.is_empty()
                 || !shelves.random.is_empty()
             {
-                let _ = shelves.save(&path, &active);
+                let _ = save_snapshot(&path, &shelves, &active);
             }
             let _ = tx.send(shelves.message(seq, generation, error));
         });
@@ -203,11 +248,43 @@ mod tests {
             newest: vec![album("b"), album("a")],
             ..Default::default()
         };
-        shelves.save(&path, &Arc::downgrade(&session)).unwrap();
-        Shelves::default().save(&path, &Weak::new()).unwrap();
+        save_snapshot(&path, &shelves, &Arc::downgrade(&session)).unwrap();
+        save_snapshot(&path, &Shelves::default(), &Weak::new()).unwrap();
         let restored = Shelves::read(&path).unwrap();
         std::fs::remove_file(path).unwrap();
         assert_eq!(restored.newest[0].id, "b");
         assert_eq!(restored.newest[1].id, "a");
+    }
+
+    #[test]
+    fn startup_restores_playable_mixes_only_for_matching_preferences() {
+        let path = PathBuf::from("target").join(format!("mixes-{}.json", make_id()));
+        let session = Arc::new(());
+        let mut prefs = MixPreferences::default();
+        let songs = ["b", "a"].map(|id| Song {
+            id: id.into(),
+            cover_art: format!("art-{id}"),
+            ..Default::default()
+        });
+        let mixes = [Mix {
+            id: "morning".into(),
+            cover_ids: songs.iter().map(Song::cover_id).collect(),
+            songs: songs.into(),
+            ..Default::default()
+        }];
+        save_mixes(&path, &prefs, &mixes, &Arc::downgrade(&session)).unwrap();
+        let restored = read_mixes(&path, &prefs).unwrap();
+        assert_eq!(restored[0].cover_ids, ["art-b", "art-a"]);
+        assert_eq!(
+            restored[0]
+                .songs
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            ["b", "a"]
+        );
+        prefs.time_of_day = false;
+        assert!(read_mixes(&path, &prefs).is_none());
+        std::fs::remove_file(path).unwrap();
     }
 }

@@ -24,7 +24,7 @@ pub struct DownloadJob {
     pub error: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Mix {
     pub id: String,
     pub kind: String,
@@ -395,6 +395,7 @@ pub enum BackendMsg {
         download_raw: HashMap<String, serde_json::Value>,
         wrapped: WrappedState,
         radar: RadarStoreData,
+        mixes: Vec<Mix>,
     },
     MprisStarted(Option<crate::mpris::MprisServer>),
     RadarStoreLoaded { seq: u64, generation: u64, data: RadarStoreData },
@@ -404,7 +405,7 @@ pub enum BackendMsg {
     StarredRefreshed { seq: u64, rev: u64, result: Result<Starred2, String> },
     PlaylistsLoaded { edited: Option<String>, seq: u64, generation: u64, result: Result<Vec<Playlist>, String> },
     PrefetchSongsDone { seq: u64, generation: u64, server_key: String, reconciled: bool, error: Option<String>, db_error: Option<String> },
-    MixesGenerated { seq: u64, nonce: u64, mixes: Vec<Mix> },
+    MixesGenerated { active: std::sync::Weak<()>, mixes: Option<Vec<Mix>> },
     SearchDone { seq: u64, generation: u64, query: String, result: Result<SearchResult3, String> },
     DetailLoaded { generation: u64, seq: u64, result: Result<DetailState, String> },
     PlayAlbumLoaded { generation: u64, result: Result<AlbumWithSongs, String>, shuffle: bool },
@@ -529,7 +530,7 @@ pub struct App {
     pub mixes_ready: bool,
     pub mixes_loading: bool,
     pub mixes_nonce: u64,
-    pub mixes_job_seq: u64,
+    pub mixes_session: Arc<()>,
     pub share_links_cache: HashMap<String, crate::song_links::ResolvedLinks>,
     pub share_links_loading: HashSet<String>,
     pub pending_copy_share_key: Option<String>,

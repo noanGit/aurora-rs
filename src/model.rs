@@ -66,7 +66,7 @@ pub struct Secret {
     pub lyrics_server_password: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MixPreferences {
     #[serde(default = "yes")]
     pub time_of_day: bool,
