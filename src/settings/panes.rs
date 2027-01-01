@@ -2066,6 +2066,53 @@ fn pane_made(app: &mut App, ui: &mut Ui, theme: &Theme) -> bool {
         },
     );
 
+    let less_artists = app.cfg.suggested_less_artists.clone();
+    card_section(
+        ui,
+        theme,
+        Some("Suggested Less"),
+        Some("These artists are left out of Random and Made For You mixes."),
+        |ui| {
+            if less_artists.is_empty() {
+                row_raw(
+                    ui,
+                    theme,
+                    i18n::t("Use Suggest Less on a track, album or artist to hide them here."),
+                    "",
+                    true,
+                    Vec2::ZERO,
+                    |_, _| (),
+                );
+            } else {
+                let mut remove: Option<usize> = None;
+                for (i, artist) in less_artists.iter().enumerate() {
+                    let label = if artist.name.trim().is_empty() {
+                        artist.id.trim()
+                    } else {
+                        artist.name.trim()
+                    };
+                    let last = i + 1 == less_artists.len();
+                    if removable_row(
+                        ui,
+                        theme,
+                        &mut app.images,
+                        &format!("made:suggested_less:{}:{}", i, artist.id),
+                        label,
+                        last,
+                    ) {
+                        remove = Some(i);
+                    }
+                }
+                if let Some(i) = remove {
+                    app.cfg.suggested_less_artists.remove(i);
+                    app.suggested_less_changed();
+                    app.regenerate_mixes();
+                    dirty = true;
+                }
+            }
+        },
+    );
+
     let mut regen = false;
     card_section(
         ui,

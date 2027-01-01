@@ -2043,6 +2043,10 @@ fn draw_menu_icon(
                 color,
             );
         }
+        "suggest_less" => {
+            p.circle_stroke(rect.center(), w * 0.40, stroke);
+            p.line_segment([pt(0.30, 0.50), pt(0.70, 0.50)], stroke);
+        }
         "check-circle" => {
             p.circle_filled(rect.center(), w * 0.5, color);
             p.add(egui::Shape::line(
@@ -2637,6 +2641,11 @@ fn track_menu_rows(app: &App, song: &Song, ctx: &egui::Context) -> Vec<MenuRow> 
     rows.push(menu_item("info", "Song Info…", move |app| {
         app.ui.menu = Some(MenuTarget::TrackInfo(s11.clone()));
     }));
+    let s_less = s.clone();
+    rows.push(menu_item("suggest_less", "Suggest Less", move |app| {
+        app.suggest_less_song(&s_less);
+        app.ui.menu = None;
+    }));
     rows.push(MenuRow::Divider);
 
     let completed_job = if song.id.is_empty() {
@@ -2751,6 +2760,11 @@ fn album_menu_rows(app: &App, album: &Album) -> Vec<MenuRow> {
             app.ui.menu = None;
         }));
     }
+    let a_less = album.clone();
+    rows.push(menu_item("suggest_less", "Suggest Less", move |app| {
+        app.suggest_less_album(&a_less);
+        app.ui.menu = None;
+    }));
 
     rows
 }
@@ -2805,6 +2819,11 @@ fn artist_menu_rows(app: &App, artist: &Artist) -> Vec<MenuRow> {
     let a_share = artist.clone();
     rows.push(menu_item("share", "Share", move |app| {
         app.ui.menu = Some(MenuTarget::ShareArtist(a_share.clone()));
+    }));
+    let a_less = artist.clone();
+    rows.push(menu_item("suggest_less", "Suggest Less", move |app| {
+        app.suggest_less_artist(&a_less);
+        app.ui.menu = None;
     }));
     rows
 }

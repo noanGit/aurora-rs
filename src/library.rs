@@ -266,10 +266,11 @@ impl Library {
         frequent: &[Album],
         seed: &str,
         favorites: Option<&std::collections::HashSet<String>>,
+        excluded_artists: &[crate::model::ArtistRef],
     ) -> Option<Vec<crate::state::Mix>> {
         let mixes = self.background_read(|db| {
             let mut mixes = crate::discover::generate_from_catalog(
-                Self::mix_candidates(db, favorites)?,
+                Self::mix_candidates(db, favorites, excluded_artists)?,
                 |pos| Self::song_at(db, pos),
                 prefs,
                 newest,
@@ -316,21 +317,30 @@ impl Library {
     fn mix_candidates(
         db: &Connection,
         favorites: Option<&std::collections::HashSet<String>>,
+        excluded_artists: &[crate::model::ArtistRef],
     ) -> rusqlite::Result<Vec<crate::discover::Candidate>> {
         // Ranking uses only the primary artist. Don't hydrate every credit
         // list and playback field during the full-library scan.
-        db.prepare("SELECT pos,id,title,album,album_id,artist,artist_id,genre,plays,rating,starred,path FROM songs ORDER BY pos")?
-            .query_map([], |row| {
-                let song=Song {
-                    id:row.get(1)?,title:row.get(2)?,album:row.get(3)?,album_id:row.get(4)?,artist:row.get(5)?,artist_id:row.get(6)?,genre:row.get(7)?,play_count:row.get(8)?,user_rating:row.get(9)?,starred:row.get(10)?,path:row.get(11)?,..Default::default()
-                };
-                let mut candidate = crate::discover::Candidate::new(row.get(0)?, &song);
-                if let Some(set) = favorites {
-                    candidate.set_starred(set.contains(&song.id));
-                }
-                Ok(candidate)
-            })?
-            .collect()
+        let mut stmt = db.prepare("SELECT pos,id,title,album,album_id,artist,artist_id,genre,plays,rating,starred,path FROM songs ORDER BY pos")?;
+        let rows = stmt.query_map([], |row| {
+            let song=Song {
+                id:row.get(1)?,title:row.get(2)?,album:row.get(3)?,album_id:row.get(4)?,artist:row.get(5)?,artist_id:row.get(6)?,genre:row.get(7)?,play_count:row.get(8)?,user_rating:row.get(9)?,starred:row.get(10)?,path:row.get(11)?,..Default::default()
+            };
+            Ok((row.get::<_, i64>(0)?, song))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (pos, song) = row?;
+            if song.matches_suggested_less(excluded_artists) {
+                continue;
+            }
+            let mut candidate = crate::discover::Candidate::new(pos, &song);
+            if let Some(set) = favorites {
+                candidate.set_starred(set.contains(&song.id));
+            }
+            out.push(candidate);
+        }
+        Ok(out)
     }
 
     fn song_at(db: &Connection, pos: i64) -> Option<Song> {

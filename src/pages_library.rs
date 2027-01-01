@@ -138,17 +138,24 @@ fn home_snapshot(ctx: &egui::Context, app: &App) -> Arc<HomeSnapshot> {
         p.public.hash(&mut h);
     }
     app.cfg.home_section_order.hash(&mut h);
+    for a in &app.cfg.suggested_less_artists {
+        a.id.hash(&mut h);
+        a.name.hash(&mut h);
+    }
     let sig = h.finish();
-    cached_snapshot(ctx, egui::Id::new("aura_home_snapshot"), sig, || HomeSnapshot {
-        newest: app.home.newest.clone(),
-        recent: app.home.recent.clone(),
-        frequent: app.home.frequent.clone(),
-        random: app.home.random.clone(),
-        fav_artists: app.starred.artists.clone(),
-        fav_songs: app.starred.songs.clone(),
-        playlists: app.playlists.clone(),
-        order: app.cfg.home_section_order.clone(),
-        error: app.home.error.clone(),
+    cached_snapshot(ctx, egui::Id::new("aura_home_snapshot"), sig, || {
+        let excluded = &app.cfg.suggested_less_artists;
+        HomeSnapshot {
+            newest: app.home.newest.iter().filter(|a| !a.matches_suggested_less(excluded)).cloned().collect(),
+            recent: app.home.recent.iter().filter(|a| !a.matches_suggested_less(excluded)).cloned().collect(),
+            frequent: app.home.frequent.iter().filter(|a| !a.matches_suggested_less(excluded)).cloned().collect(),
+            random: app.home.random.iter().filter(|a| !a.matches_suggested_less(excluded)).cloned().collect(),
+            fav_artists: app.starred.artists.iter().filter(|a| !crate::model::artist_is_suggested_less(&ArtistRef { id: a.id.clone(), name: a.name.clone() }, excluded)).cloned().collect(),
+            fav_songs: app.starred.songs.iter().filter(|s| !s.matches_suggested_less(excluded)).cloned().collect(),
+            playlists: app.playlists.clone(),
+            order: app.cfg.home_section_order.clone(),
+            error: app.home.error.clone(),
+        }
     })
 }
 

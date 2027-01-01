@@ -70,6 +70,7 @@ impl Shelves {
     fn refresh(
         &mut self,
         local_random: bool,
+        excluded_artists: &[crate::model::ArtistRef],
         mut fetch: impl FnMut(&str, i32) -> Result<Vec<Album>, String>,
     ) -> Option<String> {
         // A successful empty shelf is authoritative, a failed request isn't.
@@ -84,7 +85,11 @@ impl Shelves {
                 continue;
             }
             match fetch(kind, size) {
-                Ok(albums) => *shelf = albums,
+                Ok(mut albums) => {
+                    albums.retain(|a| !a.matches_suggested_less(excluded_artists));
+                    albums.truncate(size as usize);
+                    *shelf = albums;
+                }
                 Err(raw) if kind == "newest" => error = Some(raw),
                 Err(_) => (),
             }
@@ -93,21 +98,26 @@ impl Shelves {
     }
 }
 
-fn random_albums(library: &Library) -> Vec<Album> {
+fn random_albums(library: &Library, excluded: &[crate::model::ArtistRef]) -> Vec<Album> {
     let count = library.album_count();
-    let mut rng = SplitMix64(shuffle_seed());
-    let mut positions = Vec::new();
-    // Floyd's sampling algorithm: at most twenty indexed reads, even for
-    // catalogs too large to materialize or shuffle in memory.
-    for i in count.saturating_sub(20)..count {
-        let pos = rng.next() as usize % (i + 1);
-        positions.push(if positions.contains(&pos) { i } else { pos });
+    if count == 0 {
+        return Vec::new();
     }
-    shuffle_indices(&mut positions, &mut rng);
-    positions
-        .into_iter()
-        .filter_map(|pos| library.album_page(pos, pos + 1).first().cloned())
-        .collect()
+    let mut rng = SplitMix64(shuffle_seed());
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    while out.len() < 20 && seen.len() < count {
+        let pos = rng.next() as usize % count;
+        if !seen.insert(pos) {
+            continue;
+        }
+        if let Some(album) = library.album_page(pos, pos + 1).first() {
+            if !album.matches_suggested_less(excluded) {
+                out.push(album.clone());
+            }
+        }
+    }
+    out
 }
 
 impl App {
@@ -158,6 +168,7 @@ impl App {
             self.connected && !self.cfg.offline_mode && library_cache_key(client.server()) == key
         });
         let library = self.library.clone();
+        let excluded_artists = self.cfg.suggested_less_artists.clone();
         let connecting = self.connecting;
         self.home_session = Arc::default();
         let active = Arc::downgrade(&self.home_session);
@@ -169,10 +180,14 @@ impl App {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let cached = Shelves::read(&path);
-            let random = random_albums(&library);
+            let random = random_albums(&library, &excluded_artists);
             let local_random = !random.is_empty();
             let has_local = cached.is_some() || local_random;
             let mut shelves = cached.unwrap_or_default();
+            shelves.newest.retain(|a| !a.matches_suggested_less(&excluded_artists));
+            shelves.recent.retain(|a| !a.matches_suggested_less(&excluded_artists));
+            shelves.frequent.retain(|a| !a.matches_suggested_less(&excluded_artists));
+            shelves.random.retain(|a| !a.matches_suggested_less(&excluded_artists));
             if local_random {
                 shelves.random = random;
             }
@@ -182,14 +197,21 @@ impl App {
                 let _ = tx.send(shelves.message(seq, generation, error));
             }
             let Some(client) = client else { return };
-            let error = shelves.refresh(local_random, |kind, size| {
+            let error = shelves.refresh(local_random, &excluded_artists, |kind, size| {
                 if active.upgrade().is_none() {
                     return Err(String::new());
                 }
-                if fresh || kind == "random" {
-                    client.get_album_list2_fresh(kind, size, 0)
+                let request_size = if kind == "random" { 100 } else { (size * 4).max(40) };
+                if kind == "random" || fresh {
+                    let mut albums = client.get_album_list2_fresh(kind, request_size, 0)?;
+                    albums.retain(|a| !a.matches_suggested_less(&excluded_artists));
+                    albums.truncate(size as usize);
+                    Ok(albums)
                 } else {
-                    client.get_album_list2(kind, size, 0)
+                    let mut albums = client.get_album_list2(kind, request_size, 0)?;
+                    albums.retain(|a| !a.matches_suggested_less(&excluded_artists));
+                    albums.truncate(size as usize);
+                    Ok(albums)
                 }
             });
             if active.upgrade().is_none() {
@@ -227,7 +249,7 @@ mod tests {
             random: vec![album("local")],
             ..Default::default()
         };
-        let error = shelves.refresh(true, |kind, _| match kind {
+        let error = shelves.refresh(true, &[], |kind, _| match kind {
             "newest" => Err("unavailable".into()),
             "recent" => Ok(vec![album("played")]),
             "frequent" => Ok(vec![]),

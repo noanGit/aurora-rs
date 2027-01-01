@@ -2296,6 +2296,71 @@ impl App {
             ctx.request_repaint();
         });
     }
+    pub fn suggest_less_song(&mut self, song: &Song) {
+        let artists = crate::model::song_artist_refs(song);
+        self.add_suggested_less_artists(&artists);
+    }
+    pub fn suggest_less_album(&mut self, album: &Album) {
+        let artists = self.artist_refs_for_album(album);
+        self.add_suggested_less_artists(&artists);
+    }
+    pub fn suggest_less_artist(&mut self, artist: &Artist) {
+        let artists = vec![ArtistRef { id: artist.id.clone(), name: artist.name.clone() }];
+        self.add_suggested_less_artists(&artists);
+    }
+    pub fn add_suggested_less_artists(&mut self, artists: &[ArtistRef]) {
+        let mut changed = false;
+        for artist in artists {
+            let id = artist.id.trim();
+            let name = artist.name.trim();
+            if id.is_empty() && name.is_empty() {
+                continue;
+            }
+            let candidate = ArtistRef {
+                id: id.to_string(),
+                name: if name.is_empty() { id.to_string() } else { name.to_string() },
+            };
+            if crate::model::artist_is_suggested_less(&candidate, &self.cfg.suggested_less_artists) {
+                continue;
+            }
+            self.cfg.suggested_less_artists.push(candidate);
+            changed = true;
+        }
+        if changed {
+            self.persist_config();
+            self.suggested_less_changed();
+            self.set_note_info(i18n::t("We'll suggest less of this artist.").to_string());
+        }
+    }
+    fn filter_mixes_for_suggested_less(mixes: &mut [Mix], excluded: &[crate::model::ArtistRef]) {
+        if excluded.is_empty() {
+            return;
+        }
+        for mix in mixes {
+            let before = mix.songs.len();
+            mix.songs.retain(|song| !song.matches_suggested_less(excluded));
+            if mix.songs.len() != before {
+                mix.duration_seconds = mix.songs.iter().map(|song| song.duration).sum();
+                mix.cover_candidates = crate::discover::cover_artists_ranked(&mix.songs);
+                mix.cover_artist_cover.clear();
+            }
+        }
+    }
+
+    pub fn suggested_less_changed(&mut self) {
+        let excluded = self.cfg.suggested_less_artists.clone();
+        // Only strip the excluded artist's tracks from the current mixes;
+        // don't rebuild the whole list (keeps the mix page and order intact).
+        Self::filter_mixes_for_suggested_less(&mut self.mixes, &excluded);
+        if let Some(path) = self.mix_cache_path() {
+            let active = Arc::downgrade(&self.mixes_session);
+            let _ = home::save_mixes(&path, &self.cfg.mix_preferences, &self.mixes, &active);
+        }
+        // Keep the current Random/Home shelves as they are; the exclusion
+        // takes effect on the next Home/Random refresh instead of yanking
+        // items out from under the user right away.
+    }
+
     pub fn toggle_favorite(&mut self, song: &Song) {
         let target = !self.is_song_starred(song);
         self.fav_overrides.insert(song.id.clone(), target);
@@ -3725,6 +3790,7 @@ impl App {
         let newest = self.home.newest.clone();
         let recent = self.home.recent.clone();
         let frequent = self.home.frequent.clone();
+        let excluded_artists = self.cfg.suggested_less_artists.clone();
         let favorites: Option<std::collections::HashSet<String>> = if self.favorites_loaded {
             let mut set = self.starred_song_ids.clone();
             for (id, on) in &self.fav_overrides {
@@ -3750,6 +3816,7 @@ impl App {
                     &frequent,
                     &seed,
                     favorites.as_ref(),
+                    &excluded_artists,
                 );
                 if snapshot.complete() && let (Some(path), Some(items)) = (path, &mixes) {
                     let _ = home::save_mixes(&path, &prefs, items, &active);
@@ -4007,10 +4074,16 @@ impl App {
         let had_msgs = !msgs.is_empty();
         for msg in msgs {
             match msg {
-                BackendMsg::StartupData { secrets, history_records, downloads, download_raw, wrapped, radar, mixes } => {
+                BackendMsg::StartupData { secrets, history_records, downloads, download_raw, wrapped, radar, mut mixes } => {
                     // Restore before auto-connect can publish the first Home shelves.
                     // Leave mixes_ready false so the catalog still triggers regeneration.
-                    if self.connect_generation == 0 && !self.clearing_cache { self.mixes = mixes; }
+                    if self.connect_generation == 0 && !self.clearing_cache {
+                        Self::filter_mixes_for_suggested_less(
+                            &mut mixes,
+                            &self.cfg.suggested_less_artists,
+                        );
+                        self.mixes = mixes;
+                    }
                     self.secrets = secrets;
                     self.history_records = history_records;
                     self.downloads = downloads;
@@ -4138,7 +4211,11 @@ impl App {
                 BackendMsg::MixesGenerated { active, mixes } => {
                     if active.upgrade().is_some() {
                         self.mixes_loading = false;
-                        if let Some(mixes) = mixes {
+                        if let Some(mut mixes) = mixes {
+                            Self::filter_mixes_for_suggested_less(
+                                &mut mixes,
+                                &self.cfg.suggested_less_artists,
+                            );
                             self.mixes = mixes;
                             self.mixes_ready = true;
                         }

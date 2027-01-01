@@ -152,6 +152,8 @@ pub struct Config {
     /// Route keys of sidebar navigation tabs hidden by the user.
     #[serde(default)] pub sidebar_hidden: Vec<String>,
     #[serde(default)] pub selected_music_folder_ids: Vec<i32>,
+    /// Artists the user asked to see less of; left out of Random and mixes.
+    #[serde(default)] pub suggested_less_artists: Vec<ArtistRef>,
     #[serde(default = "large")] pub cover_size: String,
     #[serde(default)] pub mix_preferences: MixPreferences,
     #[serde(default)] pub lyrics_server_enabled: bool,
@@ -281,7 +283,7 @@ impl Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            current_server: String::new(), servers: vec![], volume: 1.0, accent: default_accent(), appearance: dark(), motion: standard(), startup_animation_enabled: true, language: crate::i18n::normalize_language_setting("").to_string(), stream_quality: lossless(), max_bitrate: normalize_stream_quality("lossless").1, shuffle: false, repeat: off(), fade_ms: 50, crossfade: false, crossfade_sec: 3, preload_tracks: preload_tracks(), output_sample_rate: 0, output_buffer_ms: output_buffer(), last_queue: vec![], last_queue_original: vec![], last_track: 0, search_history: vec![], replay_gain: false, scrobble_enabled: true, scrobble_threshold: 0.5, beta_karaoke_lyrics: true, translate_lyrics: false, lyrics_offset: 0.0, download_quality: high(), offline_mode: false, cache_enabled: true, cache_max_size_mb: 2048, beta_features_enabled: false, debug_overlay_enabled: false, external_service_url: ext_url(), external_service_port: 5030, slskd_username: slskd(), lastfm_username: String::new(), listenbrainz_username: String::new(), wrapped_show_on_home: false, radar_enabled: true, home_title_style: server_style(), home_custom_title: String::new(), show_stats_on_home: true, home_section_order: home_order(), sidebar_hidden: vec![], selected_music_folder_ids: vec![], cover_size: large(), mix_preferences: MixPreferences::default(), lyrics_server_enabled: false, lyrics_server_address: String::new(), lyrics_server_user: String::new(), discord_enabled: true, discord_rpc_enabled: true, discord_client_id: String::new(), eq_preset: eq_default(), eq_custom_bands: eq_bands(), window_width: 1440, window_height: 900, window_mode: windowed(), window_x: None, window_y: None, zoom_factor: 1.0, mac_titlebar: false, pitch_algorithm: repitch(),
+            current_server: String::new(), servers: vec![], volume: 1.0, accent: default_accent(), appearance: dark(), motion: standard(), startup_animation_enabled: true, language: crate::i18n::normalize_language_setting("").to_string(), stream_quality: lossless(), max_bitrate: normalize_stream_quality("lossless").1, shuffle: false, repeat: off(), fade_ms: 50, crossfade: false, crossfade_sec: 3, preload_tracks: preload_tracks(), output_sample_rate: 0, output_buffer_ms: output_buffer(), last_queue: vec![], last_queue_original: vec![], last_track: 0, search_history: vec![], replay_gain: false, scrobble_enabled: true, scrobble_threshold: 0.5, beta_karaoke_lyrics: true, translate_lyrics: false, lyrics_offset: 0.0, download_quality: high(), offline_mode: false, cache_enabled: true, cache_max_size_mb: 2048, beta_features_enabled: false, debug_overlay_enabled: false, external_service_url: ext_url(), external_service_port: 5030, slskd_username: slskd(), lastfm_username: String::new(), listenbrainz_username: String::new(), wrapped_show_on_home: false, radar_enabled: true, home_title_style: server_style(), home_custom_title: String::new(), show_stats_on_home: true, home_section_order: home_order(), sidebar_hidden: vec![], selected_music_folder_ids: vec![], suggested_less_artists: vec![], cover_size: large(), mix_preferences: MixPreferences::default(), lyrics_server_enabled: false, lyrics_server_address: String::new(), lyrics_server_user: String::new(), discord_enabled: true, discord_rpc_enabled: true, discord_client_id: String::new(), eq_preset: eq_default(), eq_custom_bands: eq_bands(), window_width: 1440, window_height: 900, window_mode: windowed(), window_x: None, window_y: None, zoom_factor: 1.0, mac_titlebar: false, pitch_algorithm: repitch(),
         }
     }
 }
@@ -473,6 +475,56 @@ fn migrate_legacy_temp_streams() {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ArtistRef { #[serde(default)] pub id: String, #[serde(default)] pub name: String }
+
+pub fn artist_matches(a: &ArtistRef, b: &ArtistRef) -> bool {
+    let aid = a.id.trim();
+    let bid = b.id.trim();
+    let aname = a.name.trim();
+    let bname = b.name.trim();
+    (!aid.is_empty() && !bid.is_empty() && aid.eq_ignore_ascii_case(bid))
+        || (!aname.is_empty() && !bname.is_empty() && aname.eq_ignore_ascii_case(bname))
+}
+
+pub fn artist_is_suggested_less(a: &ArtistRef, excluded: &[ArtistRef]) -> bool {
+    excluded.iter().any(|x| artist_matches(a, x))
+}
+
+pub fn song_artist_refs(song: &Song) -> Vec<ArtistRef> {
+    if !song.artists.is_empty() {
+        return song.artists.clone();
+    }
+    let name = song.artist.trim();
+    if name.is_empty() {
+        return Vec::new();
+    }
+    let parts: Vec<&str> = name.split(';').map(str::trim).filter(|p| !p.is_empty()).collect();
+    if parts.len() <= 1 {
+        return vec![ArtistRef { id: song.artist_id.trim().to_string(), name: name.to_string() }];
+    }
+    parts
+        .into_iter()
+        .map(|part| ArtistRef { id: String::new(), name: part.to_string() })
+        .collect()
+}
+
+impl Song {
+    pub fn matches_suggested_less(&self, excluded: &[ArtistRef]) -> bool {
+        !excluded.is_empty()
+            && song_artist_refs(self)
+                .iter()
+                .any(|a| artist_is_suggested_less(a, excluded))
+    }
+}
+
+impl Album {
+    pub fn matches_suggested_less(&self, excluded: &[ArtistRef]) -> bool {
+        !excluded.is_empty()
+            && self
+                .artists_refs()
+                .iter()
+                .any(|a| artist_is_suggested_less(a, excluded))
+    }
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ReplayGainInfo { #[serde(default, rename="trackGain")] pub track_gain: f64, #[serde(default, rename="albumGain")] pub album_gain: f64 }
