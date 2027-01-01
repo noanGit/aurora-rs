@@ -4076,12 +4076,14 @@ impl App {
             match msg {
                 BackendMsg::StartupData { secrets, history_records, downloads, download_raw, wrapped, radar, mut mixes } => {
                     // Restore before auto-connect can publish the first Home shelves.
-                    // Leave mixes_ready false so the catalog still triggers regeneration.
+                    // Fresh cached mixes stay active; library changes or the 8h /
+                    // time-of-day expiry in read_mixes will trigger regeneration.
                     if self.connect_generation == 0 && !self.clearing_cache {
                         Self::filter_mixes_for_suggested_less(
                             &mut mixes,
                             &self.cfg.suggested_less_artists,
                         );
+                        self.mixes_ready = !mixes.is_empty();
                         self.mixes = mixes;
                     }
                     self.secrets = secrets;

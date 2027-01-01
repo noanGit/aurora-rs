@@ -260,6 +260,35 @@ fn artists_line(
     None
 }
 
+/// The cover image actually painted behind an editorial mix card.
+pub fn cover_id(library: &crate::library::Library, mix: &Mix) -> String {
+    let candidates: Vec<ArtistRef> = if !mix.cover_candidates.is_empty() {
+        mix.cover_candidates.clone()
+    } else {
+        crate::discover::cover_artists_ranked(&mix.songs)
+    };
+    let mut cover_id = mix.cover_artist_cover.trim().to_string();
+    if cover_id.is_empty() {
+        if let Some(lead) = candidates.first() {
+            if !lead.id.is_empty() {
+                if let Some(artist) = library.artist(&lead.id) {
+                    cover_id = if artist.cover_art.trim().is_empty() {
+                        artist.id
+                    } else {
+                        artist.cover_art
+                    };
+                }
+            }
+        }
+    }
+    if cover_id.is_empty() {
+        if let Some(song) = mix.songs.first() {
+            cover_id = song.cover_id();
+        }
+    }
+    cover_id
+}
+
 pub fn paint(app: &mut App, ui: &mut Ui, th: &Theme, rect: Rect, mix: &Mix, radius: f32) {
     let s = rect.width().min(rect.height());
     if s <= 1.0 {
@@ -276,25 +305,7 @@ pub fn paint(app: &mut App, ui: &mut Ui, th: &Theme, rect: Rect, mix: &Mix, radi
     } else {
         crate::discover::cover_artists_ranked(&mix.songs)
     };
-    let mut cover_id = mix.cover_artist_cover.trim().to_string();
-    if cover_id.is_empty() {
-        if let Some(lead) = candidates.first() {
-            if !lead.id.is_empty() {
-                if let Some(artist) = app.library.artist(&lead.id) {
-                    cover_id = if artist.cover_art.trim().is_empty() {
-                        artist.id
-                    } else {
-                        artist.cover_art
-                    };
-                }
-            }
-        }
-    }
-    if cover_id.is_empty() {
-        if let Some(song) = mix.songs.first() {
-            cover_id = song.cover_id();
-        }
-    }
+    let cover_id = cover_id(&app.library, mix);
     let photo = if cover_id.is_empty() {
         None
     } else {

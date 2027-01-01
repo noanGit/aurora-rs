@@ -48,7 +48,28 @@ pub(super) fn save_mixes(
 pub(super) fn read_mixes(path: &Path, prefs: &MixPreferences) -> Option<Vec<Mix>> {
     let (saved, mixes): (MixPreferences, Vec<Mix>) =
         serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    (saved == *prefs).then_some(mixes)
+    if saved != *prefs {
+        return None;
+    }
+    // Mixes are refreshed every eight hours, when the time-of-day bucket
+    // changes, or when the library changes. Restarting the app alone must
+    // keep the persisted mixes (and their cover images) in place.
+    let fresh = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < Duration::from_secs(8 * 60 * 60));
+    if !fresh {
+        return None;
+    }
+    if prefs.time_of_day {
+        let current = format!("time_{}", crate::discover::current_time_bucket_key());
+        let has_time_mix = mixes.iter().any(|m| m.id.starts_with("time_"));
+        if has_time_mix && !mixes.iter().any(|m| m.id == current) {
+            return None;
+        }
+    }
+    Some(mixes)
 }
 
 impl Shelves {
@@ -136,13 +157,9 @@ impl App {
         let size = self.cover_size().shelf_dp();
         let visible = (ctx.content_rect().width() / size).ceil() as usize;
         for mix in self.mixes.iter().take(visible) {
-            let cell = if mix.cover_ids.len() > 1 {
-                (size / 2.0).floor()
-            } else {
-                size
-            };
-            for id in &mix.cover_ids {
-                self.images.cover(ctx, id, cell);
+            let id = crate::mix_cover::cover_id(&self.library, mix);
+            if !id.is_empty() {
+                self.images.cover(ctx, &id, size);
             }
         }
     }
