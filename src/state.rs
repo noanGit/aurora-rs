@@ -37,6 +37,10 @@ pub struct Mix {
     pub duration_seconds: i32,
     pub palette: [String; 3],
     pub accent: String,
+    #[serde(default)]
+    pub cover_candidates: Vec<ArtistRef>,
+    #[serde(default)]
+    pub cover_artist_cover: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

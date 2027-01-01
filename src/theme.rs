@@ -38,6 +38,9 @@ pub struct Theme {
 pub fn heading_family() -> FontFamily { FontFamily::Name(Arc::from("heading")) }
 pub fn bold_family() -> FontFamily { FontFamily::Name(Arc::from("bold")) }
 pub fn medium_family() -> FontFamily { FontFamily::Name(Arc::from("medium")) }
+pub fn cover_title_family() -> FontFamily { FontFamily::Name(Arc::from("cover_title")) }
+pub fn cover_label_family() -> FontFamily { FontFamily::Name(Arc::from("cover_label")) }
+pub fn cover_wide_family() -> FontFamily { FontFamily::Name(Arc::from("cover_wide")) }
 
 
 /// Identity key for the current egui font atlas. Cached galleys embed glyph
@@ -85,10 +88,25 @@ pub fn install_fonts(ctx: &egui::Context) {
     if let Some(go_medium) = crate::assets::asset_bytes("fonts/Go-Medium.ttf") {
         fonts.font_data.insert("go_medium".into(), Arc::new(FontData::from_static(go_medium)));
     }
+    if let Some(archivo) = crate::assets::asset_bytes("fonts/ArchivoXCondBlack.ttf") {
+        fonts.font_data.insert("archivo_xcond_black".into(), Arc::new(FontData::from_static(archivo)));
+    }
+    if let Some(archivo) = crate::assets::asset_bytes("fonts/ArchivoExpBlack.ttf") {
+        fonts.font_data.insert("archivo_exp_black".into(), Arc::new(FontData::from_static(archivo)));
+    }
+    if let Some(archivo) = crate::assets::asset_bytes("fonts/ArchivoExpBold.ttf") {
+        fonts.font_data.insert("archivo_exp_bold".into(), Arc::new(FontData::from_static(archivo)));
+    }
     let heading = FontFamily::Name(Arc::from("heading"));
     fonts.families.insert(heading.clone(), vec!["vavin_reg".into(), "go_reg".into()]);
     fonts.families.insert(bold_family(), vec!["go_bold".into(), "go_reg".into()]);
     fonts.families.insert(medium_family(), vec!["go_medium".into(), "go_reg".into()]);
+    let cover_title = cover_title_family();
+    fonts.families.insert(cover_title.clone(), vec!["archivo_xcond_black".into(), "go_bold".into(), "go_reg".into()]);
+    let cover_label = cover_label_family();
+    fonts.families.insert(cover_label.clone(), vec!["archivo_exp_bold".into(), "go_bold".into(), "go_reg".into()]);
+    let cover_wide = cover_wide_family();
+    fonts.families.insert(cover_wide.clone(), vec!["archivo_exp_black".into(), "go_bold".into(), "go_reg".into()]);
     if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
         list.clear();
         list.push("go_reg".into());
@@ -105,6 +123,9 @@ pub fn install_fonts(ctx: &egui::Context) {
     if let Some(cjk_bold) = crate::assets::asset_bytes("fonts/SourceHanSansJP-Bold.otf") {
         fonts.font_data.insert("cjk_bold".into(), Arc::new(FontData::from_static(cjk_bold)));
         if let Some(list) = fonts.families.get_mut(&bold_family()) { list.push("cjk_bold".into()); }
+        for fam in [cover_title, cover_label, cover_wide] {
+            if let Some(list) = fonts.families.get_mut(&fam) { list.push("cjk_bold".into()); }
+        }
     } else if let Some(list) = fonts.families.get_mut(&bold_family()) {
         list.push("cjk".into());
     }

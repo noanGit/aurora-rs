@@ -3725,12 +3725,32 @@ impl App {
         let newest = self.home.newest.clone();
         let recent = self.home.recent.clone();
         let frequent = self.home.frequent.clone();
+        let favorites: Option<std::collections::HashSet<String>> = if self.favorites_loaded {
+            let mut set = self.starred_song_ids.clone();
+            for (id, on) in &self.fav_overrides {
+                if *on {
+                    set.insert(id.clone());
+                } else {
+                    set.remove(id);
+                }
+            }
+            Some(set)
+        } else {
+            None
+        };
         let tx = self.tx.clone();
         self.mixes_loading = true;
         let spawned = std::thread::Builder::new()
             .name("aurora-mixes".into())
             .spawn(move || {
-                let mixes = snapshot.generate_mixes(&prefs, &newest, &recent, &frequent, &seed);
+                let mixes = snapshot.generate_mixes(
+                    &prefs,
+                    &newest,
+                    &recent,
+                    &frequent,
+                    &seed,
+                    favorites.as_ref(),
+                );
                 if snapshot.complete() && let (Some(path), Some(items)) = (path, &mixes) {
                     let _ = home::save_mixes(&path, &prefs, items, &active);
                 }

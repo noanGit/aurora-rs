@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
-use crate::model::{Album, MixPreferences, Song};
+use crate::model::{Album, ArtistRef, MixPreferences, Song};
 use crate::state::Mix;
 
 pub struct Candidate {
@@ -20,6 +20,10 @@ pub struct Candidate {
 }
 
 impl Candidate {
+    pub fn set_starred(&mut self, starred: bool) {
+        self.starred = starred;
+    }
+
     pub fn new(pos: i64, song: &Song) -> Self {
         let artist = if !song.artist_id.trim().is_empty() {
             format!("id:{}", song.artist_id.trim().to_lowercase())
@@ -250,6 +254,56 @@ fn pick_ranked(scored: Vec<Ranked<'_>>, limit: usize, entries: &[Candidate], loa
         .filter_map(|item| load(entries[item.idx].pos)).collect()
 }
 
+pub fn cover_artists_ranked(songs: &[Song]) -> Vec<ArtistRef> {
+    let mut order: Vec<ArtistRef> = Vec::new();
+    let mut counts: Vec<usize> = Vec::new();
+    for song in songs {
+        let lead = song
+            .artists
+            .first()
+            .filter(|a| !a.id.trim().is_empty())
+            .cloned()
+            .or_else(|| {
+                let id = song.artist_id.trim();
+                let name = song.artist.trim();
+                if id.is_empty() && name.is_empty() {
+                    None
+                } else {
+                    Some(ArtistRef {
+                        id: id.to_string(),
+                        name: name.to_string(),
+                    })
+                }
+            });
+        let Some(lead) = lead else { continue };
+        let key = if !lead.id.is_empty() {
+            format!("id:{}", lead.id.trim().to_string())
+        } else {
+            format!("name:{}", lead.name.trim().to_lowercase())
+        };
+        let existing = order.iter().position(|a| {
+            if !a.id.is_empty() {
+                format!("id:{}", a.id.trim()) == key
+            } else {
+                format!("name:{}", a.name.trim().to_lowercase()) == key
+            }
+        });
+        if let Some(i) = existing {
+            counts[i] += 1;
+        } else {
+            order.push(lead);
+            counts.push(1);
+        }
+    }
+    let mut ranked: Vec<(usize, usize, ArtistRef)> = order
+        .into_iter()
+        .enumerate()
+        .map(|(i, a)| (counts[i], i, a))
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    ranked.into_iter().map(|(_, _, a)| a).collect()
+}
+
 fn new_mix(id: &str, kind: &str, title: &str, subtitle: &str, category: &str, template_seed: &str, songs: Vec<Song>) -> Mix {
     let mut duration = 0;
     let mut covers: Vec<String> = Vec::new();
@@ -262,6 +316,7 @@ fn new_mix(id: &str, kind: &str, title: &str, subtitle: &str, category: &str, te
         }
     }
     let palette = palette_for(id);
+    let cover_candidates = cover_artists_ranked(&songs);
     Mix {
         id: id.to_string(),
         kind: kind.to_string(),
@@ -274,6 +329,8 @@ fn new_mix(id: &str, kind: &str, title: &str, subtitle: &str, category: &str, te
         duration_seconds: duration,
         accent: palette[0].clone(),
         palette,
+        cover_candidates,
+        cover_artist_cover: String::new(),
     }
 }
 
@@ -315,6 +372,41 @@ pub fn generate_from_catalog(
 
     let size = if prefs.length <= 0 { 50 } else { prefs.length.clamp(25, 100) } as usize;
     let mut mixes = Vec::new();
+
+    // Nonstop: every favorite in a fresh random order.
+    let nonstop_songs: Vec<Song> = {
+        let mut ranked: Vec<(f64, &str, &Candidate)> = entries
+            .iter()
+            .filter(|e| e.starred)
+            .map(|e| {
+                (
+                    hash_unit(&[&seed, "aura.nonstop", "pick", e.key.as_ref()]),
+                    e.key.as_ref(),
+                    e,
+                )
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            a.0.partial_cmp(&b.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(b.1))
+        });
+        ranked
+            .into_iter()
+            .filter_map(|(_, _, e)| load(e.pos))
+            .collect()
+    };
+    if !nonstop_songs.is_empty() {
+        mixes.push(new_mix(
+            "aura.nonstop",
+            "nonstop",
+            "Nonstop",
+            "Your favorites in random order",
+            "Nonstop",
+            "nonstop",
+            nonstop_songs,
+        ));
+    }
 
     if prefs.time_of_day {
         use chrono::Timelike;
@@ -521,5 +613,6 @@ mod tests {
             assert!(mix.songs.iter().filter(|s| s.id == "1").count() <= 1);
             assert!(mix.songs.iter().all(|s| s.title != "Omega Duplicate"));
         }
+        assert!(a.iter().any(|m| m.id == "aura.nonstop" && m.kind == "nonstop"));
     }
 }

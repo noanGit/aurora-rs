@@ -6431,6 +6431,7 @@ fn mix_kind_label(kind: &str) -> &'static str {
         "genre" => "Genres",
         "discovery" => "Discover",
         "retrospective" => "Retrospective",
+        "nonstop" => "Nonstop",
         _ => "Mixes",
     })
 }
@@ -6765,109 +6766,9 @@ fn mix_art(app: &mut App, ui: &mut Ui, th: &Theme, rect: Rect, mix: &Mix, radius
     let hovered = hover > 0.001;
     let hover_id = egui::Id::new(("mix_art_hover", &mix.id, rect.min.x.to_bits()));
     let hover_anim = theme::animate_hover(ui.ctx(), hover_id, hovered);
-    let (c0, c1, c2) = mix_palette(mix);
+    crate::mix_cover::paint(app, ui, th, rect, mix, radius);
     let painter = ui.painter().clone();
-    let top = theme::lerp_color(c0, th.base, 0.28);
-    let bot = theme::lerp_color(c2, th.base, 0.56);
-    theme::gradient_rrect(&painter, rect, radius, top, bot);
-    let title = mix_display_title(mix);
-    let mut arts: Vec<&str> = mix
-        .cover_ids
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .take(4)
-        .collect();
-    let cell = (rect.width().min(rect.height()) / 2.0).floor().max(1.0);
-    // Remember IDs only: ImageCache owns texture lifetimes and can evict them.
-    let previous;
-    if let Some(client) = &app.client {
-        let server = client.server();
-        // The single time-of-day slot changes mix ID as the day progresses.
-        let slot = (mix.kind != "time").then_some(&mix.id);
-        let id = egui::Id::new(("mix_art_ids", &server.id, &server.url, &server.local_url, &server.username, slot));
-        previous = ui.data(|data| data.get_temp::<Arc<[String]>>(id));
-        if previous.as_deref().is_none_or(|old| old != arts.as_slice()) {
-            let target = if arts.len() >= 2 {
-                Rect::from_min_size(rect.min, Vec2::splat(cell))
-            } else {
-                rect
-            };
-            let width = widgets::snap_cover_rect(ui.ctx(), target).width();
-            // Queue every cell, even when the first one isn't ready yet.
-            let mut ready = true;
-            for cover in &arts {
-                ready &= app.images.cover(ui.ctx(), cover, width).is_some();
-            }
-            if ready {
-                let ids: Arc<[String]> = arts.iter().map(|id| (*id).to_owned()).collect();
-                ui.data_mut(|data| data.insert_temp(id, ids));
-            } else if let Some(old) = previous.as_ref().filter(|ids| !ids.is_empty()) {
-                arts = old.iter().map(String::as_str).collect();
-            }
-        }
-    }
-    if arts.len() >= 2 {
-        let gap = 0.0f32;
-        let palette = [c0, c1, c2];
-        for i in 0..4usize {
-            let col = (i % 2) as f32;
-            let row = (i / 2) as f32;
-            let rr = Rect::from_min_size(
-                pos2(
-                    rect.left() + col * (cell + gap),
-                    rect.top() + row * (cell + gap),
-                ),
-                Vec2::splat(cell),
-            );
-            let corners = match i {
-                0 => [radius, 0.0, 0.0, 0.0],
-                1 => [0.0, radius, 0.0, 0.0],
-                2 => [0.0, 0.0, 0.0, radius],
-                _ => [0.0, 0.0, radius, 0.0],
-            };
-            if i < arts.len() {
-                let key = format!("{}:art:{}", mix.id, i);
-                paint_mix_cell(ui, &mut app.images, rr, &title, &key, arts[i], corners);
-            } else {
-                let fill = theme::lerp_color(palette[i % palette.len()], th.base, 0.42);
-                painter.rect_filled(rr, corner_radius_from(corners), fill);
-            }
-        }
-    } else if arts.len() == 1 {
-        let key = format!("{}:art", mix.id);
-        widgets::paint_cover_salted(
-            ui,
-            &mut app.images,
-            rect,
-            &title,
-            &key,
-            arts[0],
-            radius,
-            hover,
-            egui::Id::new(("mix_art_cover", &mix.id)),
-            true,
-        );
-    } else {
-        let category = mix_category_label(mix);
-        let label = if category.trim().is_empty() {
-            title.as_str()
-        } else {
-            category.as_str()
-        };
-        let ini = widgets::initials(label);
-        let fsize = rect.width().min(rect.height()) * 0.34;
-        widgets::paint_text(
-            ui,
-            rect,
-            &ini,
-            widgets::heading_font(fsize),
-            Color32::from_white_alpha(0xD8),
-            Align2::CENTER_CENTER,
-            false,
-        );
-    }
-    if arts.len() != 1 && hover_anim > 0.001 {
+    if hover_anim > 0.001 {
         let amount = hover_anim.clamp(0.0, 1.0);
         painter.rect_filled(
             rect,
@@ -7029,7 +6930,7 @@ fn mix_grid(
 }
 
 fn mix_groups<'a>(mixes: &'a [Mix]) -> Vec<(String, &'static str, Vec<&'a Mix>)> {
-    let order = ["time", "mood", "genre", "discovery", "retrospective"];
+    let order = ["nonstop", "time", "mood", "genre", "discovery", "retrospective"];
     let mut groups: Vec<(String, &'static str, Vec<&'a Mix>)> = Vec::new();
     for kind in order {
         let matches: Vec<&Mix> = mixes.iter().filter(|m| m.kind.trim() == kind).collect();

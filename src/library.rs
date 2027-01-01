@@ -265,17 +265,44 @@ impl Library {
         recent: &[Album],
         frequent: &[Album],
         seed: &str,
+        favorites: Option<&std::collections::HashSet<String>>,
     ) -> Option<Vec<crate::state::Mix>> {
         let mixes = self.background_read(|db| {
-            Ok(Some(crate::discover::generate_from_catalog(
-                Self::mix_candidates(db)?,
+            let mut mixes = crate::discover::generate_from_catalog(
+                Self::mix_candidates(db, favorites)?,
                 |pos| Self::song_at(db, pos),
                 prefs,
                 newest,
                 recent,
                 frequent,
                 seed,
-            )))
+            );
+            for mix in &mut mixes {
+                let mut cover = String::new();
+                for artist in &mix.cover_candidates {
+                    if artist.id.trim().is_empty() {
+                        continue;
+                    }
+                    let row: Option<String> = db
+                        .query_row(
+                            "SELECT cover_art FROM artists WHERE id = ?1 LIMIT 1",
+                            [artist.id.trim()],
+                            |r| r.get(0),
+                        )
+                        .ok();
+                    if let Some(c) = row {
+                        if !c.trim().is_empty() {
+                            cover = c;
+                            break;
+                        }
+                    }
+                }
+                if cover.is_empty() {
+                    cover = mix.songs.first().map(|s| s.cover_id()).unwrap_or_default();
+                }
+                mix.cover_artist_cover = cover;
+            }
+            Ok(Some(mixes))
         });
         // Release startup allocations promptly, even if playback prevents idle.
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -286,7 +313,10 @@ impl Library {
         mixes
     }
 
-    fn mix_candidates(db: &Connection) -> rusqlite::Result<Vec<crate::discover::Candidate>> {
+    fn mix_candidates(
+        db: &Connection,
+        favorites: Option<&std::collections::HashSet<String>>,
+    ) -> rusqlite::Result<Vec<crate::discover::Candidate>> {
         // Ranking uses only the primary artist. Don't hydrate every credit
         // list and playback field during the full-library scan.
         db.prepare("SELECT pos,id,title,album,album_id,artist,artist_id,genre,plays,rating,starred,path FROM songs ORDER BY pos")?
@@ -294,7 +324,11 @@ impl Library {
                 let song=Song {
                     id:row.get(1)?,title:row.get(2)?,album:row.get(3)?,album_id:row.get(4)?,artist:row.get(5)?,artist_id:row.get(6)?,genre:row.get(7)?,play_count:row.get(8)?,user_rating:row.get(9)?,starred:row.get(10)?,path:row.get(11)?,..Default::default()
                 };
-                Ok(crate::discover::Candidate::new(row.get(0)?, &song))
+                let mut candidate = crate::discover::Candidate::new(row.get(0)?, &song);
+                if let Some(set) = favorites {
+                    candidate.set_starred(set.contains(&song.id));
+                }
+                Ok(candidate)
             })?
             .collect()
     }

@@ -20,6 +20,7 @@ mod idle_memory;
 mod images;
 mod library;
 mod lyrics;
+mod mix_cover;
 mod model;
 mod mpris;
 mod overlays;

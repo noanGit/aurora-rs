@@ -12,6 +12,9 @@ pub fn font(size: f32) -> FontId { FontId::new(size, FontFamily::Proportional) }
 pub fn heading_font(size: f32) -> FontId { FontId::new(size, heading_family()) }
 pub fn bold_font(size: f32) -> FontId { FontId::new(size, bold_family()) }
 pub fn medium_font(size: f32) -> FontId { FontId::new(size, theme::medium_family()) }
+pub fn cover_title_font(size: f32) -> FontId { FontId::new(size, theme::cover_title_family()) }
+pub fn cover_label_font(size: f32) -> FontId { FontId::new(size, theme::cover_label_family()) }
+pub fn cover_wide_font(size: f32) -> FontId { FontId::new(size, theme::cover_wide_family()) }
 
 // Text measurement/truncation caches. Text labels are re-measured every frame
 // in immediate mode; caching the results keeps the hot paint paths free of
