@@ -1,6 +1,6 @@
 [package]
 name = "aurora"
-version = "0.10.54-egui"
+version = "0.10.55-egui"
 edition = "2024"
 description = "Aurora. Based on Aura. An unofficial cross-platform Rust + egui port of Aura."
 

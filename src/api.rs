@@ -19,9 +19,10 @@ const CACHE_TTL_SECS: f64 = 20.0 * 60.0;
 const LYRICS_USER_AGENT: &str =
     concat!("Aurora/", env!("CARGO_PKG_VERSION"), " (https://github.com/noanGit/aurora-rs)");
 
-// For reqwest's blocking client, `timeout` bounds each connect/read/write
-// operation (not a whole transfer), so large downloads are not cut off as long
-// as data keeps flowing, while stalled connections still fail promptly.
+// The blocking client's client-level timeout bounds each send/read operation
+// (not the whole transfer), so idle connections fail while active transfers
+// keep running. Request-level `.timeout(...)` is applied by reqwest as a total
+// deadline covering the entire response body, so downloads must not set it.
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const COVER_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -276,12 +277,16 @@ pub struct SubsonicClient {
     pub server: Server,
     pub cache_dir: Option<PathBuf>,
     pub http: reqwest::blocking::Client,
+    /// Separate client for audio downloads: its timeout resets on every read,
+    /// so it only fires when a transfer actually stalls.
+    pub download_http: reqwest::blocking::Client,
 }
 
 impl SubsonicClient {
     pub fn new(server: Server, cache_dir: Option<PathBuf>) -> Self {
         let http = build_http_client(HTTP_CONNECT_TIMEOUT, API_REQUEST_TIMEOUT);
-        Self { server, cache_dir, http }
+        let download_http = build_http_client(HTTP_CONNECT_TIMEOUT, DOWNLOAD_READ_TIMEOUT);
+        Self { server, cache_dir, http, download_http }
     }
 
     pub fn server(&self) -> &Server {
@@ -1067,7 +1072,7 @@ impl SubsonicClient {
         use std::io::{Read, Write as IoWrite};
         let _ = max_bitrate;
         let url = self.download_url_for_quality(song_id, suffix, quality)?;
-        let mut req = self.http.get(&url).timeout(DOWNLOAD_READ_TIMEOUT);
+        let mut req = self.download_http.get(&url);
         for (k, v) in &self.server.headers {
             req = req.header(k.as_str(), v.as_str());
         }
@@ -1152,7 +1157,7 @@ impl SubsonicClient {
         let url = self.download_url_for_quality(song_id, suffix, quality)?;
         let mut existing = fs::metadata(partial).map(|m| m.len()).unwrap_or(0);
         let send = |range_from: u64| -> Result<reqwest::blocking::Response, ApiError> {
-            let mut req = self.http.get(&url).timeout(DOWNLOAD_READ_TIMEOUT);
+            let mut req = self.download_http.get(&url);
             for (k, v) in &self.server.headers {
                 req = req.header(k.as_str(), v.as_str());
             }
@@ -2728,6 +2733,66 @@ mod network_tests {
         let repaired = catalog_detail_trusting_tracklist(&album, "a").unwrap();
         assert_eq!(repaired.album.song_count, 1);
         assert_eq!(repaired.songs.len(), 1);
+    }
+
+    fn spawn_http_test_server(chunks: Vec<(Duration, Vec<u8>)>) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = stream.read(&mut req);
+            let total: usize = chunks.iter().map(|(_, c)| c.len()).sum();
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                total
+            );
+            if stream.write_all(header.as_bytes()).is_err() {
+                return;
+            }
+            let _ = stream.flush();
+            for (delay, chunk) in chunks {
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                if stream.write_all(&chunk).is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{}", addr), handle)
+    }
+
+    #[test]
+    fn slow_but_progressing_download_is_not_cut_off_by_total_timeout() {
+        use std::io::Read as _;
+        let chunks: Vec<_> = (0..6)
+            .map(|_| (Duration::from_millis(140), vec![b'x']))
+            .collect();
+        let (url, server) = spawn_http_test_server(chunks);
+        let client = build_http_client(Duration::from_secs(1), Duration::from_millis(300));
+        let mut resp = client.get(&url).send().unwrap();
+        let mut body = Vec::new();
+        resp.read_to_end(&mut body).unwrap();
+        assert_eq!(body.len(), 6);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn stalled_download_times_out_after_idle_period() {
+        use std::io::Read as _;
+        let (url, server) = spawn_http_test_server(vec![
+            (Duration::ZERO, vec![b'x']),
+            (Duration::from_millis(900), vec![b'y']),
+        ]);
+        let client = build_http_client(Duration::from_secs(1), Duration::from_millis(250));
+        let mut resp = client.get(&url).send().unwrap();
+        let mut body = Vec::new();
+        let err = resp.read_to_end(&mut body).unwrap_err();
+        assert_eq!(classify_io_error(&err), ApiErrorKind::Timeout);
+        server.join().unwrap();
     }
 
     #[test]
