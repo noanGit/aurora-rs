@@ -359,8 +359,6 @@ pub static RU: &[(&str, &str)] = &[
     ("Morning", "Утро"),
     ("Morning Mix", "Утренний микс"),
     ("Music Folders", "Музыкальные папки"),
-    ("Musixmatch request failed", "Ошибка запроса Musixmatch"),
-    ("Musixmatch token unavailable", "Токен Musixmatch недоступен"),
     ("Navidrome can't write files, so the lyrics go through File Browser on the same machine. Aurora uses your server's address and sign-in unless you set others.", "Navidrome не умеет записывать файлы, поэтому тексты идут через File Browser на той же машине. Aurora использует адрес и вход вашего сервера, если вы не укажете другие."),
     ("New Discoveries", "Новые открытия"),
     ("New Playlist", "Новый плейлист"),
